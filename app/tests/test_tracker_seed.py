@@ -133,19 +133,21 @@ class TestSeed(Stubs):
                 {"title": "y", "link": "https://c.example/abcd/3"},
                 {"title": "z", "link": "https://d.example/a_b-c.d.e/4"},
             ], "mega": [
-                {"url": "https://s.leakshaven.com/fk0001", "title": "m1", "match_source": "alias", "match_term": "abcde"},
+                {"url": "https://s.leakshaven.com/fk0001", "title": "m1", "match_source": "alias", "match_term": "a.b-c_d.e"},
+                {"url": "https://s.leakshaven.com/fk0005", "title": "m5", "match_source": "alias", "match_term": "violet"},
                 {"url": "https://s.leakshaven.com/fk0002", "title": "m2", "match_source": "alias", "match_term": "abcd"},
                 {"url": "https://s.leakshaven.com/fk0003", "title": "m3", "match_source": "name", "match_term": "abcde"},
                 {"url": "https://s.leakshaven.com/fk0004", "title": "m4", "match_source": "handle", "match_term": "abc"},
             ]}
-        w = self.watch(self.tenant(), username="abc", aliases=["abcd", "A.B-C_D.E"], seeded=False)
+        w = self.watch(self.tenant(), username="abc", aliases=["abcd", "A.B-C_D.E", "Violet"], seeded=False)
         with mock.patch.object(tracker_seed, "_quick_candidates", return_value=cand):
             r = tracker_seed.run(w)
         self.assertEqual(set(self.leaks(w)), {"https://d.example/a_b-c.d.e/4", "https://s.leakshaven.com/fk0001"})
         self.assertEqual({p["url"] for p in self.rows("SELECT url FROM pending_hits")},
                          {"https://b.example/2", "https://c.example/abcd/3", "https://s.leakshaven.com/fk0002",
-                          "https://s.leakshaven.com/fk0003", "https://s.leakshaven.com/fk0004"})
-        self.assertEqual((r["admitted"], r["pending"]), (2, 5))
+                          "https://s.leakshaven.com/fk0003", "https://s.leakshaven.com/fk0004",
+                          "https://s.leakshaven.com/fk0005"})
+        self.assertEqual((r["admitted"], r["pending"]), (2, 6))
 
     def test_failed_seed_retried_by_the_next_daily_pass(self):
         self.cse.cse_fault = "429"

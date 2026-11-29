@@ -5,7 +5,7 @@ the lanes share.
 Dropped first: hosts the host rules skip (tracker_rules.host_class: the Creator's own OnlyFans / Instagram / X, every
 other excluded or never-a-leak host, fake_aggregators.txt), then the Mega index aggregator (leakshaven.VIA) and the
 service's own hosts (public_app.CORS_ORIGINS), subdomains included. Needles are norm()ed: the handle (>= HANDLE_MIN),
-strong aliases, Instagram and X (>= STRONG_MIN), weak ones (HANDLE_MIN .. STRONG_MIN - 1). A URL holding the handle or a strong alias,
+strong aliases (strong_alias), Instagram and X (>= STRONG_MIN), weak ones (the other aliases >= HANDLE_MIN). A URL holding the handle or a strong alias,
 or a weak alias while the title holds the handle -> Leak; a title holding the handle or a strong alias -> Pending hit;
 anything else -> None. The display name is never a needle.
 
@@ -21,13 +21,19 @@ import leakshaven
 import tracker_db as tdb
 import tracker_rules as rules
 
-HANDLE_MIN, STRONG_MIN = 4, 5
+HANDLE_MIN, STRONG_MIN, NAME_MAX = 4, 5, 8
 MEDIA = {"images": "google_images", "videos": "google_videos"}
 GOOGLE = ("google_web", *MEDIA.values())
 
 
 def norm(s):
     return re.sub(r"[_.\-]", "", unquote(s or "").lower())
+
+
+def strong_alias(a):
+    """An alias searched and matched alone: norm() >= STRONG_MIN and not a plain first name. One letters-only word of at
+    most NAME_MAX letters ("Violet") finds every Violet alone (owner 2026-11-29), so it is weak like a short one."""
+    return len(norm(a)) >= STRONG_MIN and not re.fullmatch(rf"[^\W\d_]{{1,{NAME_MAX}}}", a.strip())
 
 
 def app_attr(name):
@@ -44,9 +50,11 @@ def needles(w):
     handle = norm(w["username"])
     handle = handle if len(handle) >= HANDLE_MIN else ""
     socials = [w[f] for f in ("instagram", "x") if f in w.keys() and isinstance(w[f], str)]
-    aliases = dict.fromkeys(norm(a) for a in json.loads(w["aliases_json"] or "[]") + socials if isinstance(a, str))
-    strong = [handle] * bool(handle) + [a for a in aliases if len(a) >= STRONG_MIN and a != handle]
-    return handle, strong, [a for a in aliases if HANDLE_MIN <= len(a) < STRONG_MIN]
+    aliases = [a for a in json.loads(w["aliases_json"] or "[]") if isinstance(a, str)]
+    strong = dict.fromkeys([handle] * bool(handle) + [norm(a) for a in aliases if strong_alias(a)]
+                           + [n for n in map(norm, socials) if len(n) >= STRONG_MIN])
+    weak = dict.fromkeys(n for n in map(norm, aliases + socials) if len(n) >= HANDLE_MIN and n not in strong)
+    return handle, list(strong), list(weak)
 
 
 def _verdict(w, url, title, host, kind):

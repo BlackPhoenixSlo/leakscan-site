@@ -15,7 +15,7 @@ import tracker_seed
 
 
 WORST = {"username": "mia_vale", "platform": "onlyfans", "instagram": "mia.vale.ig", "x": "miavale_x",
-         "aliases_json": json.dumps(["rowanash", "vale.mia", "mia-official", "miavee", "rowan_mia"])}  # 34 loads
+         "aliases_json": json.dumps(["rowan_ash", "vale.mia", "mia-official", "miavee_x", "rowan_mia"])}  # 34 loads
 
 
 class AdmissionBase(Base):
@@ -139,7 +139,7 @@ class TestEdits(AdmissionBase):
             got = self.rows("SELECT watch_id, weekly_slot, plan_loads, paused FROM watches ORDER BY watch_id")
             self.assertEqual(got, [{"watch_id": "w_ash_00002", "weekly_slot": 1, "plan_loads": 50, "paused": 0},
                                    {"watch_id": "w_mia_00001", "weekly_slot": 0, "plan_loads": 9, "paused": 0}])
-            self.assertEqual(self.put("w_mia_00001", aliases=["rowanash"])[0], 200)
+            self.assertEqual(self.put("w_mia_00001", aliases=["rowanash1"])[0], 200)
             self.assertEqual(self.rows("SELECT weekly_slot, plan_loads FROM watches WHERE watch_id = 'w_mia_00001'"),
                              [{"weekly_slot": 0, "plan_loads": 13}])
 

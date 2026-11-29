@@ -6,8 +6,8 @@ mega_lookup, listing_recheck and google_full; registry_crawl is listed (tracker_
 run_carry runs only a pending carry's pages on its day, never while a scan of the watch is in flight. A paused or deleted watch runs no lane (tracker_view reads its
 lanes `paused`). One lane failing never stops the next.
 
-Mega lookup ($0, no reservation): the Mega index client (leakshaven) with the handle and the strong aliases (tracker_judge
-norm() length >= STRONG_MIN) and names=(), so a display-name title match can never pick the Creator; the index's
+Mega lookup ($0, no reservation): the Mega index client (leakshaven) with the handle and the strong aliases
+(tracker_judge.strong_alias) and names=(), so a display-name title match can never pick the Creator; the index's
 deleted packs come back too. A new live pack is admitted like the seed's (tracker_seed.admit_mega); a never-known
 deleted one is skipped. A known pack is a probe result for its probe_state (tracker_probe.record: deleted = dead,
 otherwise live), so two deleted lookups in a row turn it gone and a live one turns it live (pill Listed again), each
@@ -199,7 +199,7 @@ def _full_lane(w, day, serps, whole):
 def _mega(w, at):
     wid, handle = w["watch_id"], tracker_judge.norm(w["username"])
     strong = [a for a in json.loads(w["aliases_json"] or "[]")
-              if isinstance(a, str) and len(tracker_judge.norm(a)) >= tracker_judge.STRONG_MIN]
+              if isinstance(a, str) and tracker_judge.strong_alias(a)]
     items, reason = leakshaven.result(leakshaven.start(w["username"], strong, (), source=True, deleted=True),
                                       leakshaven.TIMEOUT)
     if reason not in _MEGA_OK:

@@ -12,7 +12,7 @@ import tracker_plan as tp
 from tracker_plan import QuerySpec
 
 H = '"mia_vale"'
-STRONG = ["rowanash", "vale.mia", "mia-official", "miavee", "rowan_mia"]
+STRONG = ["rowanash1", "vale.mia", "mia-official", "miavee2", "rowan_mia"]
 
 
 def ident(aliases=(), instagram=None, x=None, username="mia_vale", display_name="Juniper Sol"):
@@ -43,12 +43,12 @@ class TestBuild(unittest.TestCase):
                 ("handle only", ident(), 9),
                 ("instagram", ident(instagram="mia.vale.ig"), 13),
                 ("instagram + x", ident(instagram="mia.vale.ig", x="miavale_x"), 14),
-                ("1 strong", ident(["rowanash"]), 13),
+                ("1 strong", ident(["rowanash1"]), 13),
                 ("1 weak", ident(["miav"]), 10),
                 ("5 strong", ident(STRONG), 29),
                 ("5 strong + ig + x", FULL, 34),
                 ("5 weak + ig + x", ident(["miav", "mvee", "rowa", "ashm", "valm"], "mia.vale.ig", "miavale_x"), 19),
-                ("3 strong 2 weak + ig + x", ident(["rowanash", "miav", "miavee", "mvee", "vale.mia"], "ig_mia", "x_mia"), 28),
+                ("3 strong 2 weak + ig + x", ident(["rowanash1", "miav", "miavee2", "mvee", "vale.mia"], "ig_mia", "x_mia"), 28),
                 ("username = ig = x", ident(instagram="mia_vale", x="mia_vale"), 9),
                 ("ig, x norm()-equal handle", ident(instagram="mia.vale", x="MiaVale"), 9),
                 ("x = ig", ident(instagram="rowan_ash", x="rowanash"), 13),
@@ -60,9 +60,9 @@ class TestBuild(unittest.TestCase):
                 self.assertLessEqual(loads, tracker_admission.PLAN_MAX)
 
     def test_strong_alias_alone_in_web_images_videos(self):
-        p = tp.build(ident(["rowanash"]), "onlyfans")
-        self.assertEqual(rows(p)[7:], [("web", '"rowanash"', 1, "alias:0"), ("web", '"rowanash" leaked', 1, "alias:0"),
-                                       ("images", '"rowanash"', 1, "alias:0"), ("videos", '"rowanash"', 1, "alias:0")])
+        p = tp.build(ident(["rowanash1"]), "onlyfans")
+        self.assertEqual(rows(p)[7:], [("web", '"rowanash1"', 1, "alias:0"), ("web", '"rowanash1" leaked', 1, "alias:0"),
+                                       ("images", '"rowanash1"', 1, "alias:0"), ("videos", '"rowanash1"', 1, "alias:0")])
 
     def test_handle_or_alias_reading_as_words_is_qualified_in_images_and_videos(self):
         p = tp.build(ident(["Rowan Ash"], username="mia.vale"), "fansly")
@@ -81,7 +81,7 @@ class TestBuild(unittest.TestCase):
                 self.assertTrue(all(H in q.text for q in p.queries if alias in q.text))
 
     def test_instagram_searched_like_a_strong_alias_right_after_the_handle_x_in_web_only(self):
-        p = tp.build(ident(["rowanash"], instagram="mia.vale.ig", x="miavale_x"), "onlyfans")
+        p = tp.build(ident(["rowanash1"], instagram="mia.vale.ig", x="miavale_x"), "onlyfans")
         self.assertEqual(rows(p)[7:11], [("web", '"mia.vale.ig"', 1, "instagram"), ("web", '"mia.vale.ig" leaked', 1, "instagram"),
                                          ("images", '"mia.vale.ig" onlyfans', 1, "instagram"),
                                          ("videos", '"mia.vale.ig" onlyfans', 1, "instagram")])
@@ -151,10 +151,15 @@ class TestTrim(unittest.TestCase):
         self.assertEqual(t.cut[-1], QuerySpec("google_full", "web", H, 1, "handle"))
 
     def test_weak_and_strong_aliases_drop_last_added_first(self):
-        p = tp.build(ident(["rowanash", "miav", "miavee"]), "onlyfans")
+        p = tp.build(ident(["rowanash1", "miav", "miavee2"]), "onlyfans")
         self.assertEqual(p.loads, 18)
-        self.assertEqual(p.trim(14).dropped, [{"field": "alias:2", "value": "miavee"}])
-        self.assertEqual(p.trim(13).dropped, [{"field": "alias:2", "value": "miavee"}, {"field": "alias:1", "value": "miav"}])
+        self.assertEqual(p.trim(14).dropped, [{"field": "alias:2", "value": "miavee2"}])
+        self.assertEqual(p.trim(13).dropped, [{"field": "alias:2", "value": "miavee2"}, {"field": "alias:1", "value": "miav"}])
+
+    def test_first_name_alias_only_beside_handle(self):
+        p = tp.build(ident(["Violet", "Gabriella", "Violet Rose", "Kay9"]), "onlyfans")
+        self.assertEqual([r for r in rows(p) if r[3] == "alias:0"], [("web", '"mia_vale" "Violet"', 1, "alias:0")])
+        self.assertEqual([len([r for r in rows(p) if r[3] == f"alias:{i}"]) for i in (1, 2, 3)], [4, 4, 1])
 
     def test_trim_keeps_plan_order(self):
         t = tp.build(FULL, "onlyfans").trim(19)

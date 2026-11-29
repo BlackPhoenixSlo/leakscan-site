@@ -3,7 +3,7 @@
 
 Admission: needles are lowercased with `_`, `.`, `-` removed (URLs percent-decoded first). A Google item passes the
 host rules (tracker_rules.host_class "skip" is never a Leak nor a Pending hit) and its URL holds the handle (>= 4) or
-a strong alias (>= 5). A Mega item needs its aggregator match from the handle (>= 4) or a strong alias, never a name.
+a strong alias (tracker_judge.strong_alias). A Mega item needs its aggregator match from the handle (>= 4) or a strong alias, never a name.
 Any other item naming the handle or an alias (>= 4) in its title or URL is a Pending hit. The display name is unused.
 Needles, norm() and the Leak / Pending hit writes are tracker_judge's; this rule is Phase 1's, not tracker_judge.admission."""
 import contextlib
@@ -85,9 +85,9 @@ def admit_mega(c, watch_id, it, handle, at, first_scan=True):
     """One Mega index item (leakshaven start(source=True)) -> (admitted, pending) 0/1 counts: a Leak when its aggregator
     match came from the handle (>= HANDLE_MIN) or a strong alias, else a Pending hit. handle is norm()ed."""
     url, title, how = it.get("url") or "", it.get("title") or "", it.get("match_source")
-    key, term = rules.url_key(url), tracker_judge.norm(it.get("match_term"))
+    key = rules.url_key(url)
     if (how == "handle" and len(handle) >= tracker_judge.HANDLE_MIN) or (
-            how == "alias" and len(term) >= tracker_judge.STRONG_MIN):
+            how == "alias" and tracker_judge.strong_alias(it.get("match_term") or "")):
         return int(tracker_judge.admit(c, watch_id, url, key, MEGA_SITE, "mega", title, "mega_index", at,
                                        first_scan)[1]), 0
     return 0, tracker_judge.pend(c, watch_id, url, key, title, "mega_index", at)
