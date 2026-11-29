@@ -1,7 +1,8 @@
 """Watch purge (spec "Purge (service)"): a deleted watch whose purge_after has passed loses its row and every row keyed
-by its watch_id, one transaction per watch, and its id goes to deleted_ids (never pruned). Never touches the Quick
-scan tables or tenants."""
+by its watch_id, one transaction per watch, and its id goes to deleted_ids (never pruned). Never touches tenants, nor the Quick scan
+tables but the watch's own site-link rows (tracker_sitelink)."""
 import tracker_budget
+import tracker_sitelink
 import tracker_db as tdb
 from tracker_probe import log
 
@@ -19,6 +20,7 @@ def due(now=None):
 
 def _purge(c, watch_id, now):
     tenant = c.execute("SELECT tenant_id FROM watches WHERE watch_id = ?", (watch_id,)).fetchone()[0]
+    slugs = tracker_sitelink.drop(c, watch_id)
     for t in _LEAK_TABLES:
         c.execute(f"DELETE FROM {t} WHERE leak_id IN (SELECT leak_id FROM leaks WHERE watch_id = ?)", (watch_id,))
     c.execute("DELETE FROM leaks WHERE watch_id = ?", (watch_id,))
@@ -28,6 +30,7 @@ def _purge(c, watch_id, now):
     c.execute("DELETE FROM watches WHERE watch_id = ?", (watch_id,))
     c.execute("INSERT OR REPLACE INTO deleted_ids (watch_id, tenant_id, deleted_at) VALUES (?,?,?)",
               (watch_id, tenant, now))
+    return slugs
 
 
 def run(now=None, dry_run=False):
@@ -41,7 +44,8 @@ def run(now=None, dry_run=False):
     for wid in ids:
         try:
             with tdb.db() as c:
-                _purge(c, wid, now)
+                slugs = _purge(c, wid, now)
+            tracker_sitelink.purge_public(slugs)
             out["deleted_ids"].append(wid)
         except Exception as e:
             out["errors"] += 1

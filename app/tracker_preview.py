@@ -1,7 +1,8 @@
 """Media Leak previews (ticket 70, cadence-previews "Service slice B"): a `media` Leak keeps the https thumbnail URL
 Google's results page served for its tile (leaks.thumb_url / thumb_query_id / thumb_seen_at), only on THUMB_HOSTS, and
 the thumb route fetches it at request time. This module is the only place the service requests a thumbnail URL; the
-URL, its query id and its rank never leave the service, and logs hold counts only.
+URL leaves the service only in a site link's images[] (tracker_sitelink, previews on, allowed() only), its query id and
+rank never, and logs hold counts only.
 
 A tile whose src is an inline data: image is never fetched: data_thumb decodes it at capture (base64, an image/jpeg |
 png | webp | gif MIME its magic bytes match, DATA_MIN..MAX_BYTES decoded (below DATA_MIN is Google's 1x1 lazy placeholder); bytes kept as is, no re-encode) and the bytes

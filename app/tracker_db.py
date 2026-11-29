@@ -8,7 +8,8 @@ Shared vocabulary (tracker_api / tracker_view read it, tracker_seed / tracker_pr
   kind              page | mega | filehost | telegram | media. Every kind but `page` is link-only; only `page` is probed.
   leaks.landing_key a media Leak's landing page url_key (its own url_key is that + #google_images / #google_videos);
                     its pill reads that landing Leak's origin_status (tracker_view.landing_probes).
-  leaks.thumb_url / thumb_query_id / thumb_seen_at   a media Leak's Google thumbnail (tracker_preview); never read out.
+  leaks.thumb_url / thumb_query_id / thumb_seen_at   a media Leak's Google thumbnail (tracker_preview); thumb_url is read
+                    out only into a site link's images[] (tracker_sitelink), the query id and seen_at never.
   leaks.thumb_blob / thumb_mime   a data: tile's decoded thumbnail instead of thumb_url (tracker_preview.data_thumb).
   leak_site         registrable host of the Leak url (netloc.registrable), mega items: leakshaven.com.
   probe_state.last_status    raw last probe: live | dead | blocked | unknown.
@@ -35,6 +36,8 @@ Shared vocabulary (tracker_api / tracker_view read it, tracker_seed / tracker_pr
   lane_state        one row per (watch, lane) run so far (tracker_lanes): state ok | reduced | failed; next_attempt_on a
                     UTC day.
   lane_day          one row per (watch, UTC day, lane) run: outcome ok | partial | failed, reason (scan_partial's).
+  site_links        one row per public scan row minted for a watch's Contact link (tracker_sitelink); the newest is
+                    current, every one is deleted with the watch.
   serp_cache        one SERP's result links per (UTC day, vertical, query text, page, since ('' = none)); rows of an
                     earlier day are cleared by the next Google lane run.
 """
@@ -194,6 +197,13 @@ CREATE TABLE IF NOT EXISTS serp_cache (
   results_json TEXT NOT NULL,
   PRIMARY KEY (day, vertical, text, page, since)
 );
+CREATE TABLE IF NOT EXISTS site_links (
+  slug      TEXT PRIMARY KEY,
+  watch_id  TEXT NOT NULL,
+  sig       TEXT NOT NULL,
+  minted_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_site_links_watch ON site_links(watch_id, minted_at);
 """
 SEED_FIELDS = '[["web","handle"]]'
 _COLUMNS = [("tenants", "month_loads", "INTEGER NOT NULL DEFAULT 1000"),

@@ -387,6 +387,9 @@ Done 2026-11-08 (Cloudflare, DNS only; canonicals, sitemap, privacy on abolita.c
   come from `TRACKER_BRAND` / `TRACKER_CONTACT_URL`. Nothing scans until a tenant, a key and a watch exist. Owner, on the VPS:
   `docker exec leakscan-app python3 /app/tracker_cli.py tenant add "<label>"` -> tenant_id, then `... key issue <tenant_id>` (printed once,
   stored as sha256). Also `tenant cap|list`, `key revoke`, `purge [--dry-run]`, `report`, `daily [--at ISO]`.
+- CRM Contact link: `GET /v1/creators/<id>?site_link=1` adds `contact_url` = `TRACKER_SITE_URL?r=<slug>` (unset = no field): the
+  watch's non-gone Leaks minted as a public quick-scan row (`app/tracker_sitelink.py`, slug reused 2 days while unchanged, one new
+  mint per 10 min, media only from the per-handle media cache, deleted with the watch).
 - Public cap: tenants not in `TRACKER_UNCAPPED_TENANTS` share `TRACKER_PUBLIC_PER_HOUR` (10) new watches per hour, deleted ones
   counted; over it a new watch's PUT answers 429 `{"error": "rate_limited"}` with no row and no seed. Forks use this hosted API with a key.
 - Own SQLite file `TRACKER_DB` (compose: `/data/tracker.db`; default `app/tracker.db`), never `public.db`. `tracker_seed` runs

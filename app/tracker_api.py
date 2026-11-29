@@ -15,6 +15,7 @@ import tracker_db
 import tracker_judge
 import tracker_preview
 import tracker_seed
+import tracker_sitelink
 import tracker_video
 import tracker_view
 
@@ -295,7 +296,7 @@ def put_watch(t, q, raw, watch_id):
 
 def delete_watch(t, q, raw, watch_id):
     if WATCH_ID.match(watch_id):
-        requested, now = tracker_db.parse((q.get("requested_at") or [""])[0]), tracker_db.now_dt()
+        requested, now, slugs = tracker_db.parse((q.get("requested_at") or [""])[0]), tracker_db.now_dt(), []
         with tracker_db.db() as c:
             c.execute("BEGIN IMMEDIATE")
             st, w = _state(c, t["tenant_id"], watch_id)
@@ -303,9 +304,11 @@ def delete_watch(t, q, raw, watch_id):
                 at = min(max(requested or now, tracker_db.parse(w["created_at"])), now)
                 c.execute("UPDATE watches SET deleted_at = ?, purge_after = ? WHERE watch_id = ?",
                           (tracker_db.fmt(now), tracker_db.fmt(at + timedelta(days=PURGE_DAYS)), watch_id))
+                slugs = tracker_sitelink.drop(c, watch_id)
             elif st == "none":
                 c.execute("INSERT OR IGNORE INTO deleted_ids (watch_id, tenant_id, deleted_at) VALUES (?,?,?)",
                           (watch_id, t["tenant_id"], tracker_db.fmt(now)))
+        tracker_sitelink.purge_public(slugs)
     return 204, None
 
 
@@ -323,8 +326,13 @@ def creator_one(t, q, raw, watch_id):
     with tracker_db.db() as c:
         w = _own(c, t, watch_id)
         ls = tracker_view.leaks(c, [watch_id], now)
-        return 200, {**tracker_view.creator(c, w, now, ls), "lanes": tracker_view.lanes(c, w), "taken_down": None,
-                     "preview_leak": tracker_view.preview_leak(ls)}
+        out = {**tracker_view.creator(c, w, now, ls), "lanes": tracker_view.lanes(c, w), "taken_down": None,
+               "preview_leak": tracker_view.preview_leak(ls)}
+        if q.get("site_link") == ["1"]:
+            link = tracker_sitelink.contact_url(c, w, ls)
+            if link:
+                out["contact_url"] = link
+        return 200, out
 
 
 def creator_leaks(t, q, raw, watch_id):

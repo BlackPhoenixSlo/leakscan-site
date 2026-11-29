@@ -48,8 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_scans_handle  ON scans(handle);
 
 
 @contextlib.contextmanager
-def _db(path=None):
-    conn = sqlite3.connect(path or DB_PATH, timeout=30)  # one-project: retention (a writer outwaits VACUUM)
+def _db(path=None, timeout=30):  # one-project: short timeout
+    conn = sqlite3.connect(path or DB_PATH, timeout=timeout)  # one-project: retention (a writer outwaits VACUUM)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -267,7 +267,7 @@ def scan_extra(slug, path=None):
 
 def insert_scan(hits, *, handle, level="low", platform="", status=None,
                 ownership_verified=False, verify_code=None, verify_platform=None,
-                client_ip_hash=None, extra=None, path=None):
+                client_ip_hash=None, extra=None, path=None, timeout=30):  # one-project: short timeout
     """Persist a completed scan; returns its slug. `hits` is a list of hit
     dicts (each with at least a 'domain'). `extra` is an optional dict of
     level-specific data (e.g. {"images": [...], "google_total": "..."}). Retries
@@ -279,7 +279,7 @@ def insert_scan(hits, *, handle, level="low", platform="", status=None,
         status = "empty" if hit_count == 0 else "complete"
     payload = json.dumps(hits, ensure_ascii=False, separators=(",", ":"))
     extra_json = json.dumps(extra, ensure_ascii=False, separators=(",", ":")) if extra else None
-    with _db(path) as c:
+    with _db(path, timeout) as c:  # one-project: short timeout
         for _ in range(5):
             slug = new_slug()
             try:
