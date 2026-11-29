@@ -78,7 +78,8 @@ def build(c, w, ls):
             h = by[x["leak_site"]] = {"domain": x["leak_site"], "url": x["url"], "occurrences": 0, "method": "tracker",
                                       "alias": None, "live": False, "title": (x["title"] or "")[:120]}
         h["occurrences"] += 1
-        h["live"] = h["live"] or x["pill"] == "live"
+        if x["pill"] == "live" and not h["live"]:
+            h.update(live=True, url=x["url"], title=(x["title"] or "")[:120])
     hits = sorted(by.values(), key=lambda h: h["occurrences"], reverse=True)
     pages = [x for x in ls if x["kind"] == "page"]
     results = [{"title": (x["title"] or "")[:200], "link": x["url"], "snippet": "", "thumb": None, "domain": x["leak_site"],

@@ -147,6 +147,14 @@ class TestSiteLink(Base):
         db.delete_scan(s3)
         self.assertNotIn("contact_url", self.one())
 
+    def test_site_row_links_live_leak(self):
+        live = {"origin": "live", "at": ts(NOW - timedelta(hours=8)), "live_at": ts(NOW - timedelta(hours=8))}
+        self.leak(WID, "lk_new", "https://alpha-leaks.test/unchecked", site="alpha-leaks.test", seen=ts(NOW - timedelta(days=1)))
+        self.leak(WID, "lk_old", "https://alpha-leaks.test/live", site="alpha-leaks.test", title="Mia Vale thread",
+                  seen=ts(NOW - timedelta(days=5)), probe=live)
+        h = self.result(self.slug(self.one()))["hits"][0]
+        self.assertEqual((h["url"], h["title"], h["live"]), ("https://alpha-leaks.test/live", "Mia Vale thread", True))
+
     def test_gone_only_no_field(self):
         gone = {"origin": "gone", "at": ts(NOW - timedelta(hours=8)), "live_at": ts(NOW - timedelta(days=9))}
         self.leak(WID, "lk_gone", "https://alpha-leaks.test/old", probe=gone)
