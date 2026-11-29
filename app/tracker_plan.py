@@ -1,8 +1,8 @@
 """Query plan (spec "Interfaces" tracker_plan, "Full Google pass" table). Pure: a row-shaped Leak identity (username,
 aliases_json, instagram, x) -> the full pass's ordered queries, their loads and trim order. The display name is never
 read. Instagram is the second source of Leaks after the handle (owner 2026-11-28): searched like a strong alias, right
-after the handle. Aliases are classed by tracker_judge.norm() length, the rule matching uses (decision P2-D7):
->= STRONG_MIN is searched alone, HANDLE_MIN .. STRONG_MIN - 1 only beside the handle. X is one web query. A value whose
+after the handle. Aliases are classed by tracker_judge.strong_alias, the rule matching uses (decision P2-D7):
+one it passes is searched alone, the rest (>= HANDLE_MIN) only beside the handle. X is one web query. A value whose
 norm() is under HANDLE_MIN (aliases only) or equals the handle's or an earlier kept value's (handle, instagram, aliases,
 x) is not searched. Field `alias:<i>` is the alias's index in aliases_json (appended, so the highest index is the last
 added). Images and videos search a value that reads as words (a space, "." or "-": Google splits on those, so
@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, replace
 
 import tracker_serp as serp
-from tracker_judge import HANDLE_MIN, STRONG_MIN, norm
+from tracker_judge import HANDLE_MIN, norm, strong_alias
 
 LANE = "google_full"
 PLAN_MAX = 34
@@ -100,7 +100,7 @@ def _fields(identity):
     for i, a in enumerate(json.loads(identity["aliases_json"] or "[]")):
         n = norm(a)
         if n not in seen and len(n) >= HANDLE_MIN:
-            values[f"alias:{i}"], strong[f"alias:{i}"] = a, len(n) >= STRONG_MIN
+            values[f"alias:{i}"], strong[f"alias:{i}"] = a, strong_alias(a)
             seen.add(n)
     social("x")
     return values, strong

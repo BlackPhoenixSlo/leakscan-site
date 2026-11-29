@@ -351,6 +351,11 @@ class Admission(unittest.TestCase):
         self.assertEqual(tracker_judge.admission({**WATCH, "instagram": "rowan_ash"}, "https://fapello.com/rowan-ash/3/", ""), "leak")
         self.assertIsNone(tracker_judge.admission(WATCH, "https://fapello.com/rowan-ash/3/", ""))
 
+    def test_first_name_alias_is_weak(self):
+        w = {**WATCH, "aliases_json": json.dumps(["Violet", "Zoëlle", "Gabriella", "Violet Rose"])}
+        self.assertEqual(tracker_judge.needles(w)[1:], (["miavale", "gabriella", "violet rose"], ["violet", "zoëlle"]))
+        self.assertIsNone(tracker_judge.admission({**WATCH, "aliases_json": '["Violet"]'}, "https://flowers.example/violet-care", ""))
+
     def test_url_title_and_weak_alias_table(self):
         table = [
             (f"{SITE}/video/mia_vale-beach-101", "", "leak"),
