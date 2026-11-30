@@ -107,7 +107,10 @@ def prune(c, watch_id, query_ids):
 
 
 def preview(row, visible):
-    """The read's `preview` for a leaks row and its Google visibility: {vertical, seen_at} | None."""
+    """The read's `preview` for a leaks row and its Google visibility: {vertical, seen_at} | None; a page Leak with a
+    leak-site image (tracker_sitethumb) -> vertical `site`."""
+    if row["kind"] == "page" and row["site_thumb_blob"] and on():
+        return {"vertical": "site", "seen_at": row["site_thumb_at"]}
     if (row["kind"] != "media" or not (row["thumb_url"] or row["thumb_blob"]) or not row["thumb_query_id"]
             or visible is not True or not on()):
         return None

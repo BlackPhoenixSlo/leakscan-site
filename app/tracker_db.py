@@ -11,6 +11,8 @@ Shared vocabulary (tracker_api / tracker_view read it, tracker_seed / tracker_pr
   leaks.thumb_url / thumb_query_id / thumb_seen_at   a media Leak's Google thumbnail (tracker_preview); thumb_url is read
                     out only into a site link's images[] (tracker_sitelink), the query id and seen_at never.
   leaks.thumb_blob / thumb_mime   a data: tile's decoded thumbnail instead of thumb_url (tracker_preview.data_thumb).
+  leaks.site_thumb_blob / site_thumb_mime / site_thumb_at / site_thumb_tried_at   a page Leak's image from its own page
+                    (tracker_sitethumb); tried_at is the last attempt, stored or not.
   leak_site         registrable host of the Leak url (netloc.registrable), mega items: leakshaven.com.
   probe_state.last_status    raw last probe: live | dead | blocked | unknown.
   probe_state.origin_status  settled: NULL (no settled probe yet) | live | gone (gone = 2 dead in a row).
@@ -224,6 +226,10 @@ _COLUMNS = [("tenants", "month_loads", "INTEGER NOT NULL DEFAULT 1000"),
             ("leaks", "thumb_blob", "BLOB"),
             ("leaks", "thumb_mime", "TEXT"),
             ("daily_scans", "trigger", "TEXT"),
+            ("leaks", "site_thumb_blob", "BLOB"),
+            ("leaks", "site_thumb_mime", "TEXT"),
+            ("leaks", "site_thumb_at", "TEXT"),
+            ("leaks", "site_thumb_tried_at", "TEXT"),
             ("watches", "refresh_queued_at", "TEXT")]
 
 _clock = None

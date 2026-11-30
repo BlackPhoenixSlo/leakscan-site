@@ -116,54 +116,61 @@ class _HTTPS(_Killable, http.client.HTTPSConnection):
 class Fetcher:
     """GET over http / https only, <= MAX_REDIRECTS redirects followed by hand, <= MAX_BODY bytes read, TOTAL_S in
     all. Every hop's host is resolved and each address checked (ip_ok) before connecting to the checked address;
-    a refused hop, a bad scheme, too many redirects or any error -> (0, ""). Never raises."""
+    a refused hop, a bad scheme, too many redirects or any error -> (0, ""). Never raises. raw: the body as bytes
+    (b"" on a refusal) and `accept` as the Accept header; a body over max_body is a refusal instead of cut."""
 
-    def __init__(self, resolve=_resolve, allow=ip_ok, total=TOTAL_S, max_redirects=MAX_REDIRECTS, max_body=MAX_BODY):
+    def __init__(self, resolve=_resolve, allow=ip_ok, total=TOTAL_S, max_redirects=MAX_REDIRECTS, max_body=MAX_BODY,
+                 raw=False, accept="text/html,*/*;q=0.8"):
         self.resolve, self.allow, self.total = resolve, allow, total
-        self.max_redirects, self.max_body = max_redirects, max_body
+        self.max_redirects, self.max_body, self.raw, self.accept = max_redirects, max_body, raw, accept
 
-    def __call__(self, url):
+    def __call__(self, url, referer=None):
+        no = (0, b"") if self.raw else (0, "")
         deadline = time.monotonic() + self.total
         try:
             for _ in range(self.max_redirects + 1):
                 p = urlsplit(url)
                 if p.scheme not in ("http", "https") or not p.hostname:
-                    return 0, ""
+                    return no
                 port = p.port or (443 if p.scheme == "https" else 80)
                 ips = self.resolve(p.hostname, port)
                 if not ips or not all(self.allow(ip) for ip in ips):
-                    return 0, ""
+                    return no
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    return 0, ""
+                    return no
                 conn = (_HTTPS if p.scheme == "https" else _HTTP)(ips[0], p.hostname, port, left)
                 timer = threading.Timer(left, conn.kill)
                 timer.daemon = True
                 timer.start()
                 try:
                     conn.request("GET", (p.path or "/") + (f"?{p.query}" if p.query else ""), headers={
-                        "User-Agent": UA, "Accept": "text/html,*/*;q=0.8", "Accept-Encoding": "identity"})
+                        "User-Agent": UA, "Accept": self.accept, "Accept-Encoding": "identity",
+                        **({"Referer": referer} if referer else {})})
                     r = conn.getresponse()
                     if r.status in _REDIRECTS and r.getheader("Location"):
                         url = urljoin(url, r.getheader("Location"))
                         continue
                     body = b""
-                    while len(body) < self.max_body:
+                    cap = self.max_body + 1 if self.raw else self.max_body
+                    while len(body) < cap:
                         if time.monotonic() > deadline:
-                            return 0, ""
-                        chunk = r.read(min(65536, self.max_body - len(body)))
+                            return no
+                        chunk = r.read(min(65536, cap - len(body)))
                         if not chunk:
                             break
                         body += chunk
-                    if conn.killed:
-                        return 0, ""
+                    if conn.killed or len(body) > self.max_body:
+                        return no
+                    if self.raw:
+                        return r.status, body
                     return r.status, body.decode(r.headers.get_content_charset() or "utf-8", "replace")
                 finally:
                     timer.cancel()
                     conn.close()
-            return 0, ""
+            return no
         except Exception:
-            return 0, ""
+            return no
 
 
 def set_fetcher(fn):

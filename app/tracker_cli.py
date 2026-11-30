@@ -152,6 +152,11 @@ def scan(a):
     print("total\t" + "\t".join(f"{k}:{n}" for k, n in sorted(total.items())))
 
 
+def sitethumbs(a):
+    import tracker_sitethumb
+    print(json.dumps(tracker_sitethumb.run(a.watch, cap=a.cap), sort_keys=True))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tracker_cli")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -195,6 +200,10 @@ def main(argv=None):
     x.add_argument("--tenant", required=True)
     x.add_argument("--watch", action="append")
     x.set_defaults(fn=scan)
+    x = sub.add_parser("sitethumbs")
+    x.add_argument("--watch", action="append")
+    x.add_argument("--cap", type=int, default=400)
+    x.set_defaults(fn=sitethumbs)
     a = p.parse_args(argv)
     tracker_db.init()
     a.fn(a)
