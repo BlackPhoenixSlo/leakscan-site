@@ -66,6 +66,7 @@ import tracker_probe
 import tracker_rules as rules
 import tracker_seed
 import tracker_serp as serp
+import tracker_sitethumb
 import tracker_view
 
 _MEGA_OK = ("ok", "nomatch", "short")
@@ -154,6 +155,10 @@ def origin_probe(w, day):
     except Exception as e:
         probe = None
         tracker_probe.log(f"tracker origin probe failed: {type(e).__name__}")
+    try:
+        tracker_sitethumb.run([w["watch_id"]])
+    except Exception as e:
+        tracker_probe.log(f"tracker sitethumbs failed: {type(e).__name__}")
     _record(w["watch_id"], day, "origin_probe", at, "ok" if probe is not None else "failed", ledger=False,
             next_on=_next_scan(w, at))
     return probe

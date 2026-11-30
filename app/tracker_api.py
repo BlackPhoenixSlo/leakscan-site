@@ -361,7 +361,7 @@ def all_leaks(t, q, raw):
 
 
 def thumb(t, q, raw, watch_id, leak_id):
-    """The media Leak's thumbnail: a stored data: thumb as stored (no request), else fetched now under
+    """The Leak's thumbnail: a page Leak's leak-site image or a stored data: thumb as stored (no request), else fetched now under
     tracker_preview's checks; previews off, a Leak of another watch or tenant, one without a preview, or any refused
     fetch -> 404.
     ASSUMPTION: previews off answers 404 before the watch lookup, so a deleted watch reads 404, not 410.
@@ -373,7 +373,9 @@ def thumb(t, q, raw, watch_id, leak_id):
         row = c.execute("SELECT * FROM leaks WHERE leak_id = ? AND watch_id = ?", (leak_id, watch_id)).fetchone()
         if not row or not tracker_view.preview_of(c, row):
             raise _Err(404, NOT_FOUND)
-    if row["thumb_blob"]:
+    if row["kind"] == "page":
+        got = tracker_preview.stored(row["site_thumb_blob"])
+    elif row["thumb_blob"]:
         got = tracker_preview.stored(row["thumb_blob"])
     elif not _THUMBS.allow(t["tenant_id"]):
         raise _Err(429, RATE_LIMITED)

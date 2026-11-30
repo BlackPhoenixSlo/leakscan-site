@@ -1,6 +1,6 @@
 """Shared setup for the tracker tests: a temp TRACKER_DB, a settable clock, tenants / watches / Leaks written straight
 through tracker_db, and the stub fetcher. The Mega index is off (tests that run it point it at leakshaven_stub);
-Browserbase points nowhere and has no host key (tests that run the Google lanes stub both). All data synthetic."""
+Browserbase points nowhere and has no host key (tests that run the Google lanes stub both); leak-site images are off. All data synthetic."""
 import json
 import os
 import sys
@@ -19,6 +19,7 @@ import tracker_rules
 import tracker_scheduler
 import tracker_seed
 import tracker_serp
+import tracker_sitethumb
 import tracker_stub_fetch
 
 
@@ -36,6 +37,9 @@ class Base(unittest.TestCase):
                      mock.patch.object(tracker_serp, "_playwright", mock.Mock(side_effect=AssertionError))):
             paid.start()
             self.addCleanup(paid.stop)
+        off = mock.patch.object(tracker_sitethumb, "run", return_value={"keys": 0, "stored": 0})
+        off.start()
+        self.addCleanup(off.stop)
         off = mock.patch.object(leakshaven, "ENABLED", False)
         off.start()
         self.addCleanup(off.stop)
