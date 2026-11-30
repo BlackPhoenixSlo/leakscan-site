@@ -10,3 +10,4 @@ ultra/exports/
 ultra/slugs_cache.json
 app/*.db
 app/*.db-*
+scratchpad/
