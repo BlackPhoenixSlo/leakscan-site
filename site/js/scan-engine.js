@@ -853,7 +853,8 @@
     put(img, it.src);   // XO: readable pixels (isPhoto), crossorigin set before src; a passed thumb: its cached copy
     var box = make('span', 'gi-box gi-wait', [img, make('span', 'gi-go', [icon(it.link ? 'i-external-link' : 'i-arrow-right')])]);
     var label = it.link ? 'Image on ' + it.domain + (it.title ? ': ' + it.title : '') + ' (opens in a new tab)' : 'Image result: see it in the full report';
-    return make('a', 'gi-card', [box, cap ? make('span', 'gi-cap', [fav(it.domain || 'google.com', 'gi-fav'), make('span', 'gi-cap-t', [it.domain || 'Google Images'])]) : null],
+    return make('a', 'gi-card', [box, cap ? make('span', 'gi-title', [it.title || it.domain || 'In the full report']) : null,
+      cap ? make('span', 'gi-cap', [fav(it.domain || 'google.com', 'gi-fav'), make('span', 'gi-cap-t', [it.domain || 'Google Images'])]) : null],
       Object.assign({ 'data-src': it.src }, it.link ? Object.assign({ href: it.link, 'aria-label': label, title: it.domain }, NEW_TAB)
         : { href: reportUrl(slug), 'aria-label': label }));
   }
