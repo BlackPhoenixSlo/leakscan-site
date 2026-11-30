@@ -387,12 +387,19 @@ class TestLeaks(Base):
         self.assertEqual(st, 200)
         self.assertEqual([x["leak_id"] for x in b["leaks"]], self.order)
         self.assertIsNone(b["next_cursor"])
-        self.assertEqual(set(b["leaks"][0]), {"watch_id", "leak_id", "url", "leak_site", "kind", "sources", "title", "pill", "came_back",
+        self.assertEqual(set(b["leaks"][0]), {"watch_id", "leak_id", "url", "leak_site", "kind", "page_kind", "sources", "title", "pill", "came_back",
                                               "found_on_first_scan", "first_seen_at", "last_up_at", "last_probe_at", "origin_status",
                                               "preview"})
         self.assertEqual(b["leaks"][0]["watch_id"], "w_ash_00002")
         st, _, b = self.req("GET", "/v1/leaks?watch_id=w_old_00003&watch_id=w_bee_00001", key=self.a)
         self.assertEqual((st, b), (200, {"leaks": [], "next_cursor": None}))
+
+    def test_page_kind(self):
+        self.leak("w_mia_00001", "lk_v", "https://tube.test/videos/mia-vale-123", seen=ts(NOW))
+        self.leak("w_mia_00001", "lk_m", "https://img.test/a.jpg", kind="media", seen=ts(NOW))
+        st, _, b = self.req("GET", "/v1/leaks?watch_id=w_mia_00001", key=self.a)
+        kinds = {x["leak_id"]: x["page_kind"] for x in b["leaks"]}
+        self.assertEqual((kinds["lk_v"], kinds["lk_a"], kinds["lk_m"]), ("video", "unknown", None))
 
     def test_cursor_paging(self):
         got, cur, pages = [], "", 0
