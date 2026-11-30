@@ -9,7 +9,7 @@
   var make = E.make, pager = E.pager;
   var panel = function (k) { return document.getElementById('panel-free-' + k); };
   var fits = function (k, sel, dflt) { var p = panel(k); return (p && p.querySelectorAll('.m-illus ' + sel).length) || dflt; };
-  var ROWS = 2 * fits('all', '.m-result', 4), TILES = 2 * fits('images', '.gi-card', 9), VIDEOS = 2 * fits('videos', '.m-video', 3);
+  var ROWS = 2 * fits('all', '.m-result', 4), TILES = 2 * fits('images', '.gi-card', 10), VIDEOS = 2 * fits('videos', '.m-video', 3);
   var saved = null, pics = null;
 
   function reset() {

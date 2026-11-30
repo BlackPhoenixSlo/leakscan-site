@@ -18,7 +18,9 @@ the full-size files; `check_pages.py` fails on a stale, missing or over-60 KB co
   Google phone block `.ba`: Before / After one at a time via real ARIA tabs `.ba-tabs`, `js/main.js`; Before = the
   scan's phone `.phone-free` (All / Images / Videos tabs, lists scroll inside the screen + Show more; after a scan her
   real results, `js/inline-scan.js` + `js/free-phone.js`, "Send it to me" link), After = her own pages first (search "<name> nude leaks", each tab scrolling inside the
-  screen with "Show more" for its next `.m-batch`, `js/main.js`); no JS = both); then the heading, You 1-3, Me 4-5) · `#website` (its two points, then `#showcase` inside it: a demo preview card, live iframe 440px tall
+  screen with "Show more" for its next `.m-batch`, `js/main.js`); no JS = both. Images tab = Google Images: 2 masonry columns (CSS `columns`, tile aspect
+  by index, never by its image), 1-line title + favicon + domain under each tile. From 1024px both phones are one fixed-size browser window
+  with Google's desktop layout (results column, 5 image columns, 16:9 video rows), same DOM, CSS only); then the heading, You 1-3, Me 4-5) · `#website` (its two points, then `#showcase` inside it: a demo preview card, live iframe 440px tall
   (`data-src` until the page has loaded and it is within 800px of the screen: `js/main.js`; Chrome's own lazy distance started it
   during load and held the video player)
   with a "Full screen" in-page pop-out: Esc / button / backdrop close, page behind inert, focus back to the button;

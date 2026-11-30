@@ -464,16 +464,16 @@ def free_phone(t):
     rows = links(d)
     VID = [r for r in d.get("results", []) if r.get("kind") == "video"]
     hero_n = digits(settled_count(page, "#tab-report-images .live-tab-n"))
-    strip18 = page.evaluate(TILES, ".report-card .live-strip a.gi-card")[:18]
+    strip20 = page.evaluate(TILES, ".report-card .live-strip a.gi-card")[:20]
     lv = page.evaluate("""() => { const ph = document.querySelector('.phone-free'), q = s => [...ph.querySelectorAll(s)];
         return {search: ph.querySelector('[data-p=scan-handle]').textContent, label: ph.getAttribute('aria-label'),
           all: q('[data-live=free-all] a.m-link').map(a => [a.href, a.target, a.querySelector('.m-site').textContent]),
           tiles: q('[data-live=free-images] a.gi-card').map(a => [decodeURIComponent(a.querySelector('img').getAttribute('src').split('u=')[1]), a.href, a.target, true]),
           n: (ph.querySelector('[data-live=free-images] .m-n') || {}).textContent,
           vids: q('[data-live=free-videos] a.m-link').map(a => a.href), illus: q('.m-illus').filter(e => e.offsetParent !== null).length}; }""")
-    check(f"{tag} free: report → search = 'handle nude leaks', All = her first 8 rows (new tab), Images = first 18 that load + count, Videos = her first 6",
+    check(f"{tag} free: report → search = 'handle nude leaks', All = her first 8 rows (new tab), Images = first 20 that load + count, Videos = her first 6",
           lv["search"] == "demo.creator nude leaks" and lv["label"] == "Google results for @demo.creator" and [x[0] for x in lv["all"]] == [r[0] for r in rows[:8]]
-          and all(x[1] == "_blank" for x in lv["all"]) and [t[:3] for t in lv["tiles"]] == [t[:3] for t in strip18] and len(lv["tiles"]) == len(strip18)
+          and all(x[1] == "_blank" for x in lv["all"]) and [t[:3] for t in lv["tiles"]] == [t[:3] for t in strip20] and len(lv["tiles"]) == len(strip20)
           and not tiles_ok(lv["tiles"], d) and lv["n"] == f"{hero_n} images"
           and lv["vids"] == [r["link"] for r in VID[:6]] and lv["illus"] == 0, lv)
     for k in ("all", "images", "videos"):
@@ -490,7 +490,7 @@ def free_phone(t):
             check(f"{tag} free: report → blurred by default, Reveal unblurs, Blur again", "blur" in b0 and b1 == ["none", "true"], (b0, b1))
         shot(page, f"3-free-{k}", "#free .free-phone")
     # each tab scrolls inside the fixed screen (a wheel on it moves the list, not the page; at its end a new wheel still
-    # scrolls the page: no trap); "Show more" adds the next batch (8 / 18 / 6), no repeat, the page never moves; once all
+    # scrolls the page: no trap); "Show more" adds the next batch (8 / 20 / 6), no repeat, the page never moves; once all
     # show it goes. All / Videos end at every served link / video; Images at what loads (judged by tiles_ok)
     PANEL = """(k) => { const p = document.getElementById('panel-free-' + k), b = p.querySelector('.m-more'), ph = document.querySelector('.phone-free').getBoundingClientRect();
         const ids = k === 'images' ? [...p.querySelectorAll('[data-live] .m-grid > a.gi-card')].map(a => decodeURIComponent(a.querySelector('img').getAttribute('src').split('u=')[1]))
@@ -499,7 +499,7 @@ def free_phone(t):
           phone: [ph.x, ph.y, ph.width, ph.height].map(Math.round)}; }"""
     bring(page, ".phone-free", "center")
     page.wait_for_timeout(300)
-    for k, step, want in (("all", 8, [r[0] for r in rows]), ("images", 18, None), ("videos", 6, [r["link"] for r in VID])):
+    for k, step, want in (("all", 8, [r[0] for r in rows]), ("images", 20, None), ("videos", 6, [r["link"] for r in VID])):
         page.locator(f"#tab-free-{k}").click()
         page.wait_for_timeout(300)
         p0 = page.evaluate(PANEL, k)
@@ -600,10 +600,13 @@ def ba_phones(t):
             for k in ("all", "images", "videos"):
                 pid = f"panel-{side}-{k}"
                 bring(page, fig, "center")
+                # its .reveal slide-in (14 px, .6 s) starts when brought into view: clicked and measured once it's done (a click on
+                # the moving tab retries with a forced scroll the site's smooth scrolling animates after the click: the page slid away)
+                done = "s => { const f = document.querySelector(s); return f.classList.contains('is-in') && !f.getAnimations().length; }"
+                page.wait_for_function(done, arg=fig, polling=100, timeout=5000)
                 page.locator(f"#tab-{side}-{k}").click()
                 page.wait_for_timeout(300)
-                # its .reveal slide-in (14 px, .6 s) starts when brought into view: measured once it's done
-                page.wait_for_function("s => !document.querySelector(s).getAnimations().length", arg=fig, polling=100, timeout=5000)
+                page.wait_for_function(done, arg=fig, polling=100, timeout=5000)
                 p0 = page.evaluate(ITEMS, pid)
                 bx = page.locator(f"#{pid}").bounding_box()
                 page.mouse.move(bx["x"] + bx["width"] / 2, bx["y"] + bx["height"] / 2)

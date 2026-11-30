@@ -468,11 +468,19 @@ strong { font-weight: 600; }
 .m-tabs [role="tab"]:focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; border-radius: 4px; }
 .m-panel[hidden] { display: none; }
 .phone .gi-box { background: linear-gradient(135deg, #e8eaed, #d2d6dc); border-radius: 8px; }
-.m-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 8px; padding-top: 6px; }
-.m-grid .gi-box { aspect-ratio: 1; }
+/* Google Images: masonry columns (DOM order runs down each column); a tile's aspect comes from its index, never from
+   its image, so a late thumb moves nothing and a refill keeps its slot's size */
+.m-grid { columns: 2; column-gap: 8px; padding-top: 6px; }
+.m-grid .gi-card { break-inside: avoid; margin-bottom: 12px; }
+.m-grid .gi-box { aspect-ratio: 3 / 4; }
+.m-grid .gi-card:is(:nth-child(7n+2), :nth-child(7n+6)) .gi-box { aspect-ratio: 1; }
+.m-grid .gi-card:nth-child(7n+3) .gi-box { aspect-ratio: 4 / 5; }
+.m-grid .gi-card:nth-child(7n+4) .gi-box { aspect-ratio: 4 / 3; }
+.m-grid .gi-card:nth-child(7n) .gi-box { aspect-ratio: 2 / 3; }
 .m-grid .gi-box.thumb::after { filter: blur(6px); }
 .m-grid .gi-box img:not(.gi-img) { display: block; width: 100%; height: 100%; object-fit: cover; }
-.m-grid .gi-cap { margin-top: 4px; font-size: .6rem; gap: 4px; }
+.m-grid .gi-title { display: block; margin-top: 5px; font-size: .72rem; line-height: 1.3; color: #202124; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-grid .gi-cap { margin-top: 1px; font-size: .62rem; gap: 4px; }
 .m-grid .gi-fav { width: 12px; height: 12px; font-size: .45rem; }
 .gi-fav.fav-own { background: #8c1d52; }
 .m-video { display: flex; gap: 10px; padding: 8px 6px; border-radius: 10px; margin-bottom: 4px; }
@@ -553,6 +561,53 @@ html.pop-lock { overflow: hidden; scrollbar-gutter: stable; }
 .m-more[hidden] { display: none; }
 .m-more:focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; }
 @media (hover: hover) { .m-more:hover { background: #f8fafe; } }
+/* desktop: Before and After become one fixed-size browser window with Google's desktop layout (same DOM, CSS only) */
+@media (min-width: 1024px) {
+  .ba { grid-template-columns: none; }
+  .ba-arrow .icon { transform: rotate(90deg); }
+  .ba .ba-item { width: min(900px, 100%); }
+  .ba .phone { width: 100%; aspect-ratio: 900 / 560; padding: 0; border-radius: 12px; overflow: hidden; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-lg); }
+  .ba .phone-screen { border-radius: 0; padding: 62px 0 0; }
+  .ba .phone-screen::before { top: 0; left: 0; width: 100%; height: 40px; transform: none; border-radius: 0; border-bottom: 1px solid var(--line);
+    --dot: color-mix(in srgb, var(--muted) 40%, transparent);
+    background: radial-gradient(circle, var(--dot) 5px, transparent 5.5px) 12px 50% / 12px 12px no-repeat, radial-gradient(circle, var(--dot) 5px, transparent 5.5px) 28px 50% / 12px 12px no-repeat,
+      radial-gradient(circle, var(--dot) 5px, transparent 5.5px) 44px 50% / 12px 12px no-repeat, var(--fold); }
+  .ba .phone-screen::after { content: "google.com/search"; position: absolute; top: 7px; left: 50%; width: min(460px, 60%); transform: translateX(-50%); padding: 4px 14px; border-radius: 6px;
+    background: var(--bg); border: 1px solid var(--line); color: var(--muted); font: .8rem/1.2 var(--sans); text-align: center; }
+  .ba .m-search { margin: 0 32px; width: 584px; max-width: calc(100% - 64px); padding: 11px 20px; font-size: 1rem; }
+  .ba .m-tabs { gap: 24px; margin: 14px 0 0; padding: 0 32px 0 46px; font-size: .85rem; }
+  .ba .m-tabs [role="tab"] { padding-bottom: 10px; }
+  .ba .phone .m-panel { margin: 0; padding: 12px 32px 0 46px; }
+  .ba :is(.m-result, .m-video) { max-width: 620px; }
+  .ba .m-result { gap: 12px; }
+  .ba .m-result:not(.is-link) { padding: 14px 12px; }
+  .ba .m-link { gap: 12px; padding: 14px 32px 14px 12px; }
+  .ba .fav { width: 28px; height: 28px; }
+  .ba .fav.fav-l { font-size: .8rem; }
+  .ba .fav > .mark { width: 15px; height: 15px; }
+  .ba .m-site { font-size: .8rem; color: #202124; }
+  .ba .m-title { font-size: 1.15rem; margin: 3px 0 6px; }
+  .ba .m-lines i { height: 8px; }
+  .ba .m-thumbs { max-width: 330px; gap: 8px; }
+  #ba-after .m-result:not(.is-link), #ba-after .m-link { padding-block: 12px; }
+  .ba .m-grid { columns: 5; column-gap: 14px; }
+  .ba .m-grid .gi-card { margin-bottom: 16px; }
+  .ba .m-grid .gi-title { margin-top: 7px; font-size: .82rem; }
+  .ba .m-grid .gi-cap { margin-top: 2px; font-size: .72rem; gap: 6px; }
+  .ba .m-grid .gi-fav { width: 16px; height: 16px; font-size: .55rem; }
+  .ba .m-video, .ba .m-video .m-link { gap: 16px; padding: 12px; }
+  .ba .m-video.is-link { padding: 0; }
+  .ba .m-vthumb { width: 196px; border-radius: 10px; }
+  .ba .m-play { width: 34px; height: 34px; margin: -17px 0 0 -17px; }
+  .ba .m-play::after { left: 13px; top: 10px; border-width: 7px; border-left-width: 11px; }
+  .ba .m-dur { font-size: .7rem; padding: 2px 6px; }
+  .ba .m-video .m-site { margin-top: 4px; }
+  .ba .m-video .m-title { font-size: 1.05rem; }
+  .ba .m-head { font-size: .82rem; }
+  .ba .m-more { width: 300px; margin-inline: 160px auto; }
+  .ba .m-grid ~ .m-more { margin-inline: auto; }
+  .ba .m-empty { font-size: .95rem; }
+}
 /* Showcase */
 .browser-demo iframe { width: 100%; height: 440px; border: 0; background: var(--surface-2); }
 /* .demo-shot: phone only (below), a link over the frame that opens it full screen (js/main.js; no JS = the demo page) */
@@ -851,7 +906,7 @@ a.gi-card:focus-visible .gi-go { opacity: 1; transform: none; }
   .live-tab:hover { color: var(--ink); background: var(--surface-2); }
   a.gi-card:hover .gi-box { box-shadow: 0 0 0 2px var(--accent); }
   a.gi-card:hover .gi-go { opacity: 1; transform: none; }
-  a.gi-card:hover .gi-cap { text-decoration: underline; }
+  a.gi-card:hover :is(.gi-cap, .gi-title) { text-decoration: underline; }
   .reveal-btn:hover, .live-strip-pause:hover, .live-strip-nav:hover { border-color: var(--accent); color: var(--accent); }
   .live-strip-wrap:hover .live-strip-nav:not(:disabled) { opacity: 1; }
 }
