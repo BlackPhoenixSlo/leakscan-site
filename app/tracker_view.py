@@ -4,6 +4,7 @@ import os
 from datetime import timedelta
 
 import tracker_db
+import tracker_pagekind
 import tracker_preview
 
 PILLS = ("live", "cached", "gone", "listed", "not_checked")
@@ -124,7 +125,7 @@ def leak(row, events, probe, now_dt):
     origin = probe["origin_status"] if probe else None
     p = pill(row["kind"], origin, events)
     return {"leak_id": row["leak_id"], "url": row["url"], "leak_site": row["leak_site"], "kind": row["kind"],
-            "sources": sources, "title": row["title"], "pill": p, "came_back": came_back(p, events, now_dt),
+            "page_kind": tracker_pagekind.classify_url(row["url"])[1] if row["kind"] == "page" else None, "sources": sources, "title": row["title"], "pill": p, "came_back": came_back(p, events, now_dt),
             "found_on_first_scan": any(e["data"].get("first_scan") is True for e in seen),
             "first_seen_at": seen[0]["at"] if seen else row["created_at"],
             "last_up_at": probe["last_live_at"] if probe else None,
