@@ -2,7 +2,7 @@
 seeded watch (tracker_scheduler: a weekly slot scan or a refresh): every lane in order, each writing its lane_state row
 (next_attempt_on: the watch's next weekly scan day, tracker_view.next_scan_at) plus a lane_day row for the lanes Phase 2
 adds. Lanes so far: origin_probe (Phase 1's probe; only its lane_state row is new; the seed records it too), then
-mega_lookup, listing_recheck and google_full; registry_crawl is listed (tracker_view.LANES) but not built yet.
+mega_lookup, listing_recheck and google_full; registry_crawl is the nightly deep lane (tracker_deep), not part of a scan.
 run_carry runs only a pending carry's pages on its day, never while a scan of the watch is in flight. A paused or deleted watch runs no lane (tracker_view reads its
 lanes `paused`). One lane failing never stops the next.
 

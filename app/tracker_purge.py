@@ -7,7 +7,7 @@ import tracker_db as tdb
 from tracker_probe import log
 
 WATCH_TABLES = [("pending_hits", "watch_id"), ("daily_scans", "watch_id"), ("load_reservation", "watch_id"),
-                ("lane_state", "watch_id"), ("lane_day", "watch_id")]
+                ("lane_state", "watch_id"), ("lane_day", "watch_id"), ("deep_runs", "watch_id")]
 _LEAK_TABLES = ("leak_events", "probe_state")
 
 

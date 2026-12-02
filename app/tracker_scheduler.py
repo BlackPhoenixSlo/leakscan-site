@@ -18,14 +18,22 @@ watch's refresh queue when it finishes. Each tick, in order:
 A scan's row finishes failed when the Origin probe failed, partial when it was ok but a lane_day row of its day isn't;
 one watch's error fails only its own row. A row still open after tracker_seed.LEASE_H (a crash) is taken over by the
 next claim of its trigger; a failed weekly or refresh row is never rerun. TRACKER_SCHEDULER=0 keeps the thread off.
-scan_now (tracker_cli scan) is an operator's refresh outside the tick."""
+scan_now (tracker_cli scan) is an operator's refresh outside the tick.
+Between passes, deep_tick: inside tracker_deep's night window (TRACKER_DEEP_AT .. TRACKER_DAILY_AT) it spawns one child
+`nice -n 10 tracker_cli.py deep` (a process, so its fetches never hold this thread), reaps it on later ticks, and
+respawns it after a non-zero exit (a crash, or 3: watches left or held by a claim) once a deep claim's lease has run
+out, at most DEEP_SPAWNS a night; a child still running DEEP_GRACE_S past the window's end gets SIGTERM, then SIGKILL
+DEEP_KILL_S later. TRACKER_DEEP=0 spawns nothing."""
 import ipaddress
 import os
+import subprocess
+import sys
 import threading
 import time
 from datetime import timedelta
 
 import tracker_db as tdb
+import tracker_deep
 import tracker_lanes
 import tracker_probe
 import tracker_purge
@@ -34,7 +42,11 @@ import tracker_view
 from tracker_probe import log
 
 TICK_S = 60
+DEEP_SPAWNS = 3
 _purged_day = None
+DEEP_GRACE_S = 120
+DEEP_KILL_S = 30
+_deep = {"child": None, "night": None, "spawns": 0, "done": False, "after": None, "end": None, "term": None}
 _LIVE = "SELECT watch_id FROM watches WHERE paused = 0 AND deleted_at IS NULL "
 
 
@@ -170,12 +182,46 @@ def daily_pass(at=None):
             tdb.set_clock(prev)
 
 
+def deep_tick(now=None, popen=subprocess.Popen):
+    """Reap the deep child; spawn one when none runs, inside the window, not yet done tonight -> True when spawned."""
+    d, now = _deep, now or tdb.now_dt()
+    if d["child"] is not None:
+        rc = d["child"].poll()
+        if rc is None:
+            if d["term"] is None and now >= d["end"] + timedelta(seconds=DEEP_GRACE_S):
+                d["term"] = now
+                d["child"].terminate()
+                log("tracker deep child past the window, terminated")
+            elif d["term"] is not None and now >= d["term"] + timedelta(seconds=DEEP_KILL_S):
+                d["child"].kill()
+            return False
+        d.update(child=None, done=d["done"] or rc == 0, term=None)
+        if rc:
+            d["after"] = now + timedelta(seconds=tracker_deep.lease_s())
+        log(f"tracker deep child exited rc={rc}")
+    win = tracker_deep.enabled() and tracker_deep.window(now)
+    if not win:
+        return False
+    if d["night"] != win[0]:
+        d.update(night=win[0], spawns=0, done=False, after=None)
+    if d["done"] or d["spawns"] >= DEEP_SPAWNS or d["after"] and now < d["after"]:
+        return False
+    d.update(spawns=d["spawns"] + 1, end=win[1])
+    d["child"] = popen(["nice", "-n", "10", sys.executable, os.path.join(tdb.HERE, "tracker_cli.py"), "deep"],
+                       stdin=subprocess.DEVNULL)
+    return True
+
+
 def _loop():
     while True:
         try:
             daily_pass()
         except Exception as e:
             log(f"tracker daily pass failed: {type(e).__name__}")
+        try:
+            deep_tick()
+        except Exception as e:
+            log(f"tracker deep tick failed: {type(e).__name__}")
         time.sleep(TICK_S)
 
 
