@@ -73,6 +73,17 @@ def _resolve(host, port):
     return [ai[4][0] for ai in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
 
 
+def _within(fn, left, *args):
+    """fn(*args) in a daemon thread, TimeoutError past `left` seconds: getaddrinfo has no timeout of its own."""
+    box = []
+    t = threading.Thread(target=lambda: box.append(fn(*args)), daemon=True)
+    t.start()
+    t.join(max(left, 0))
+    if not box:
+        raise TimeoutError("resolve")
+    return box[0]
+
+
 class _Killable:
     """kill() (the hop's deadline timer) shuts the socket down, so a server dripping bytes can't outlast the deadline.
     Its own reference: http.client drops conn.sock once the response owns the socket."""
@@ -128,7 +139,8 @@ class Fetcher:
         return self.get(url, referer)[:2]
 
     def get(self, url, referer=None, headers=None):
-        """-> (status, body, the final URL after redirects); headers are added to the request's."""
+        """-> (status, body, the final URL after redirects); headers are added to the request's until a redirect leaves
+        the origin (scheme, host, port), so a token header never reaches another host or plain http."""
         no = (0, b"" if self.raw else "", url)
         deadline = time.monotonic() + self.total
         try:
@@ -137,7 +149,7 @@ class Fetcher:
                 if p.scheme not in ("http", "https") or not p.hostname:
                     return no
                 port = p.port or (443 if p.scheme == "https" else 80)
-                ips = self.resolve(p.hostname, port)
+                ips = _within(self.resolve, deadline - time.monotonic(), p.hostname, port)
                 if not ips or not all(self.allow(ip) for ip in ips):
                     return no
                 left = deadline - time.monotonic()
@@ -154,6 +166,9 @@ class Fetcher:
                     r = conn.getresponse()
                     if r.status in _REDIRECTS and r.getheader("Location"):
                         url = urljoin(url, r.getheader("Location"))
+                        q = urlsplit(url)
+                        if (q.scheme, q.hostname, q.port) != (p.scheme, p.hostname, p.port):
+                            headers = None
                         continue
                     body = b""
                     cap = self.max_body + 1 if self.raw else self.max_body

@@ -21,7 +21,9 @@ next claim of its trigger; a failed weekly or refresh row is never rerun. TRACKE
 scan_now (tracker_cli scan) is an operator's refresh outside the tick.
 Between passes, deep_tick: inside tracker_deep's night window (TRACKER_DEEP_AT .. TRACKER_DAILY_AT) it spawns one child
 `nice -n 10 tracker_cli.py deep` (a process, so its fetches never hold this thread), reaps it on later ticks, and
-respawns it after a non-zero exit, at most DEEP_SPAWNS a night; TRACKER_DEEP=0 spawns nothing."""
+respawns it after a non-zero exit (a crash, or 3: watches left or held by a claim) once a deep claim's lease has run
+out, at most DEEP_SPAWNS a night; a child still running DEEP_GRACE_S past the window's end gets SIGTERM, then SIGKILL
+DEEP_KILL_S later. TRACKER_DEEP=0 spawns nothing."""
 import ipaddress
 import os
 import subprocess
@@ -42,7 +44,9 @@ from tracker_probe import log
 TICK_S = 60
 DEEP_SPAWNS = 3
 _purged_day = None
-_deep = {"child": None, "night": None, "spawns": 0, "done": False}
+DEEP_GRACE_S = 120
+DEEP_KILL_S = 30
+_deep = {"child": None, "night": None, "spawns": 0, "done": False, "after": None, "end": None, "term": None}
 _LIVE = "SELECT watch_id FROM watches WHERE paused = 0 AND deleted_at IS NULL "
 
 
@@ -180,21 +184,29 @@ def daily_pass(at=None):
 
 def deep_tick(now=None, popen=subprocess.Popen):
     """Reap the deep child; spawn one when none runs, inside the window, not yet done tonight -> True when spawned."""
-    d = _deep
+    d, now = _deep, now or tdb.now_dt()
     if d["child"] is not None:
         rc = d["child"].poll()
         if rc is None:
+            if d["term"] is None and now >= d["end"] + timedelta(seconds=DEEP_GRACE_S):
+                d["term"] = now
+                d["child"].terminate()
+                log("tracker deep child past the window, terminated")
+            elif d["term"] is not None and now >= d["term"] + timedelta(seconds=DEEP_KILL_S):
+                d["child"].kill()
             return False
-        d["child"], d["done"] = None, d["done"] or rc == 0
+        d.update(child=None, done=d["done"] or rc == 0, term=None)
+        if rc:
+            d["after"] = now + timedelta(seconds=tracker_deep.lease_s())
         log(f"tracker deep child exited rc={rc}")
-    win = tracker_deep.enabled() and tracker_deep.window(now or tdb.now_dt())
+    win = tracker_deep.enabled() and tracker_deep.window(now)
     if not win:
         return False
     if d["night"] != win[0]:
-        d.update(night=win[0], spawns=0, done=False)
-    if d["done"] or d["spawns"] >= DEEP_SPAWNS:
+        d.update(night=win[0], spawns=0, done=False, after=None)
+    if d["done"] or d["spawns"] >= DEEP_SPAWNS or d["after"] and now < d["after"]:
         return False
-    d["spawns"] += 1
+    d.update(spawns=d["spawns"] + 1, end=win[1])
     d["child"] = popen(["nice", "-n", "10", sys.executable, os.path.join(tdb.HERE, "tracker_cli.py"), "deep"],
                        stdin=subprocess.DEVNULL)
     return True

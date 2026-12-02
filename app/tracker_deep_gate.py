@@ -6,7 +6,7 @@ and digits only) must be a PATH segment's leading token run, optionally after an
 digit): /models/zane-walker/, /zanewalker-12/, /336063-zanewalker-porn-video.html; only id segments may follow it
 (/zane-walker/123, not /zane-walker/submit). Query and fragment never count; a needle in the query, a search, tag or
 feed path segment or a paginated URL is an echo / walk page, never a Leak; any other query (?sort=views) is a variant. With the page's body,
-it must also answer live with the needle in its title / h1 / og:title."""
+it must also answer live with the needle as whole tokens in its title / h1 / og:title."""
 import html as _html
 import re
 from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
@@ -117,8 +117,22 @@ def content_gate(status, body, ns):
     avail = rules.status_to_availability(status, body or "")
     if avail != "live":
         return avail
-    text = "".join(re.findall(r"[a-z0-9]+", page_text(body).lower()))
-    return None if any(n in text for n in ns) else "no_proof"
+    toks = re.findall(r"[a-z0-9]+", page_text(body).lower())
+    return None if any(names(n, toks) for n in ns) else "no_proof"
+
+
+def names(needle, toks):
+    """A run of whole tokens spells the needle, digits allowed after: Zane Walker, zane_walker, zanewalker02 name
+    zanewalker; Zane Walkerson does not."""
+    for i in range(len(toks)):
+        run = ""
+        for t in toks[i:]:
+            run += t
+            if run == needle or run.startswith(needle) and run[len(needle):].isdigit():
+                return True
+            if not needle.startswith(run):
+                break
+    return False
 
 
 def control_url(url, ns, token):

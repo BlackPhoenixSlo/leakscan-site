@@ -19,7 +19,8 @@ live probe), then tracker_judge.admit_hit(source registry_crawl). Before a host'
 candidate with the needle swapped for a nonsense token) per host and night: a live page naming the token marks the host
 echo (it builds a page for any term) and nothing is admitted from it. Candidates dedupe per watch on the path under the
 registrable domain (mirror subdomains) and without a leading locale segment. Caps: HOST_FETCH_MAX requests and HOST_ADMIT_MAX new
-Leaks per host, WATCH_ADMIT_MAX per watch. Results of a host and the cursor commit together. The lane_state row reads ok,
+Leaks per host, WATCH_ADMIT_MAX per watch. A response redirected to another registrable domain counts as no answer.
+Results of a host and the cursor commit together. The lane_state row reads ok,
 or failed when no request got an answer; no lane_day row (a weekly scan's state never depends on it)."""
 import collections
 import fcntl
@@ -59,6 +60,7 @@ BODY_MAX = 2 * 1024 * 1024
 LEASE_PAD_S = 600
 LG = "leakgallery.com"
 LG_API = "https://api.leakgallery.com/profile/{}{}?type=All&sort=MostRecent&tag=0"
+LG_API_HOST = "api.leakgallery.com"
 LG_HDRS = {"Accept": "application/json", "Origin": "https://leakgallery.com", "Referer": "https://leakgallery.com/"}
 _TOKEN = re.compile(r'"APP_TOKEN"\s*:\s*"([^"]+)"')
 _HREF = re.compile(r"""\bhref\s*=\s*["']([^"']+)["']""", re.I)
@@ -121,6 +123,16 @@ def owned(c, wid, night, token):
                      (wid, night, token)).fetchone() is not None
 
 
+def running(wid, night):
+    with tdb.db() as c:
+        return c.execute("SELECT 1 FROM deep_runs WHERE watch_id = ? AND night = ? AND status = 'running'",
+                         (wid, night)).fetchone() is not None
+
+
+def lease_s():
+    return _int_env("TRACKER_DEEP_WATCH_S", WATCH_S) + LEASE_PAD_S
+
+
 def due(night, watch_ids=None):
     some = f"AND w.watch_id IN ({','.join('?' * len(watch_ids))}) " if watch_ids else ""
     with tdb.db() as c:
@@ -168,6 +180,11 @@ def _mirror(key):
 def _variants(key):
     loc = _strip_locale(key)
     return {key, loc, _mirror(key), _mirror(loc)}
+
+
+def _dom(url):
+    h = rules.host_of(url)
+    return rules.registrable_domain(h) or h
 
 
 def _host(url):
@@ -220,6 +237,8 @@ class Watch:
         except Exception:
             st, body, final = 0, "", url
         self.answered += bool(st)
+        if final and _dom(final) != _dom(url):
+            return 0, "", url
         return st, body or "", final or url
 
     def made(self, url):
@@ -346,10 +365,11 @@ class Watch:
             for page in range(1, LG_PAGES + 1) if tok else ():
                 if not self.left() or self.host_new[LG] >= HOST_ADMIT_MAX:
                     break
-                st, body, _ = self.fetch(LG_API.format(enc, f"/{page}" if page > 1 else ""),
-                                         {**LG_HDRS, "X-App-Token": tok.group(1)})
+                st, body, final = self.fetch(LG_API.format(enc, f"/{page}" if page > 1 else ""),
+                                             {**LG_HDRS, "X-App-Token": tok.group(1)})
                 try:
-                    medias = json.loads(body).get("medias") or [] if st == 200 else []
+                    medias = json.loads(body).get("medias") or [] if st == 200 and urlsplit(final).hostname == \
+                        LG_API_HOST else []
                 except (ValueError, AttributeError):
                     medias = []
                 if not medias:
@@ -454,7 +474,8 @@ def run_watch(wid, night, token, end, fetch, budget_s, dmap, echo=None):
 
 
 def run(watch_ids=None, force=False, budget_s=None, fetch=None):
-    """The night's pass -> counts. force: run now even outside the window (night = today, no window end)."""
+    """The night's pass -> counts. force: run now even outside the window (night = today, no window end). incomplete:
+    a watch was left for the window's end or held by another claim (a crashed child's, until its lease runs out)."""
     if not enabled():
         return {"off": True}
     tdb.init()
@@ -477,9 +498,11 @@ def run(watch_ids=None, force=False, budget_s=None, fetch=None):
         out, echo = {"night": night, "watches": 0, "requests": 0, "admitted": 0}, {}
         for wid in due(night, watch_ids):
             if time.monotonic() >= end:
+                out["incomplete"] = True
                 break
             token = claim(wid, night, per + LEASE_PAD_S)
             if not token:
+                out["incomplete"] = out.get("incomplete") or running(wid, night)
                 continue
             r = run_watch(wid, night, token, end, fetch, per, dmap, echo)
             out["watches"] += 1

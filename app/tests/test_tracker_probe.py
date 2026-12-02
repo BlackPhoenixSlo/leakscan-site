@@ -220,6 +220,17 @@ class _Upstream(BaseHTTPRequestHandler):
             self.send_header("Location", f"/hop/{n - 1}" if n > 1 else "/page")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif p in ("/to-same", "/to-other"):
+            self.send_response(302)
+            self.send_header("Location", "/headers" if p == "/to-same" else f"http://other.test:{port}/headers")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif p == "/headers":
+            b = f"<title>{self.headers.get('X-App-Token')}</title>".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
         elif p == "/to-private":
             self.send_response(301)
             self.send_header("Location", f"http://private.test:{port}/page")
@@ -301,6 +312,17 @@ class TestBounds(unittest.TestCase):
             t0 = time.monotonic()
             self.assertEqual(self.fetcher(total=1.5)(self.url(path)), (0, ""), path)
             self.assertLess(time.monotonic() - t0, 2.0, path)
+
+    def test_token_header_dropped_on_cross_origin_redirect(self):
+        hdr = {"X-App-Token": "tok1"}
+        self.assertEqual(self.fetcher().get(self.url("/to-same"), headers=hdr)[1], "<title>tok1</title>")
+        self.assertEqual(self.fetcher().get(self.url("/to-other"), headers=hdr)[1], "<title>None</title>")
+
+    def test_total_deadline_covers_dns(self):
+        slow = lambda h, p: time.sleep(3) or ["127.0.0.1"]
+        t0 = time.monotonic()
+        self.assertEqual(tracker_probe.Fetcher(resolve=slow, allow=self.allow, total=0.3)(self.url("/page")), (0, ""))
+        self.assertLess(time.monotonic() - t0, 1.5)
 
     def test_scheme(self):
         self.assertEqual(self.fetcher()("ftp://public.test/x"), (0, ""))

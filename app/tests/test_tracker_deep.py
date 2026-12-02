@@ -64,6 +64,9 @@ class Gate(Base):
         self.assertEqual(gate.content_gate(200, page("Another creator"), NS), "no_proof")
         self.assertEqual(gate.content_gate(404, "", NS), "dead")
         self.assertEqual(gate.content_gate(403, "", NS), "blocked")
+        for title, ok in [("Zane Walker", True), ("zanewalker", True), ("zane_walker", True), ("zanewalker02 cam", True),
+                          ("Zane Walkerson", False), ("ozanewalker", False), ("zanewalkers", False)]:
+            self.assertEqual(gate.content_gate(200, page(title), NS) is None, ok, title)
 
     def test_control_url_and_echoed(self):
         tok = "qxjvwkzpmb"
@@ -313,6 +316,39 @@ class Deep(Base):
         self.assertEqual(dict(self.calls)[api.format("")]["X-App-Token"], "tok1")
         self.assertNotIn("https://leakgallery.com/other", dict(self.calls))
 
+    def test_cross_domain_redirect_dropped(self):
+        wid = self.watch(self.tenant(), "zane_walker")
+        hits = self.site(1)
+        self.web[hits[0]] = (200, page("zane walker set"), "https://other.example/videos/0-zane-walker-set/")
+        self.assertEqual(tracker_deep.run(fetch=self.fetch)["admitted"], 0)
+        self.assertEqual(self.leaks(wid), [])
+
+    def test_leakgallery_api_redirect_not_trusted(self):
+        with open(tracker_lanes.MAP_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"leakgallery.com": {"method": "search", "check_url": "https://leakgallery.com/search/{name}"}}, fh)
+        wid = self.watch(self.tenant(), "zane_walker")
+        state = '<script id="ng-state" type="application/json">{"a":[{"username":"zane_walker"}]}</script>'
+        self.web["https://leakgallery.com/search/zane_walker"] = (200, state)
+        self.web["https://leakgallery.com/zane_walker"] = (200, '{"APP_TOKEN": "tok1"}')
+        api = "https://api.leakgallery.com/profile/zane_walker?type=All&sort=MostRecent&tag=0"
+        self.web[api] = (200, json.dumps({"medias": [{"id": 11}]}), "https://cdn.leakgallery.com/x")
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual(self.leaks(wid), [])
+
+    def test_held_claim_is_incomplete(self):
+        wid = self.watch(self.tenant(), "zane_walker")
+        self.site(1)
+        self.assertTrue(tracker_deep.claim(wid, "2026-11-02", 600))
+        out = tracker_deep.run(fetch=self.fetch)
+        self.assertEqual((out["watches"], out.get("incomplete")), (0, True))
+        self.assertFalse(tracker_deep.run(fetch=self.fetch, watch_ids=["w_not_there"]).get("incomplete"))
+
+    def test_cli_exit_code(self):
+        import tracker_cli
+        for out, rc in [({"incomplete": True}, 3), ({"locked": True}, 3), ({"watches": 1}, 0)]:
+            with mock.patch.object(tracker_deep, "run", return_value=out), mock.patch("builtins.print"):
+                self.assertEqual(tracker_cli.main(["deep"]), rc)
+
     def test_cli_lock(self):
         lock = open(tdb.path() + ".deep.lock", "a")
         import fcntl
@@ -326,8 +362,9 @@ class Deep(Base):
 class Tick(Base):
     def setUp(self):
         super().setUp()
-        tracker_scheduler._deep.update(child=None, night=None, spawns=0, done=False)
-        self.addCleanup(tracker_scheduler._deep.update, child=None, night=None, spawns=0, done=False)
+        clean = dict(child=None, night=None, spawns=0, done=False, after=None, end=None, term=None)
+        tracker_scheduler._deep.update(clean)
+        self.addCleanup(tracker_scheduler._deep.update, clean)
         p = mock.patch.dict(os.environ, {"TRACKER_DEEP_AT": "20:00", "TRACKER_DAILY_AT": "04:00"})
         p.start()
         self.addCleanup(p.stop)
@@ -352,8 +389,28 @@ class Tick(Base):
 
     def test_respawns_after_crash_capped(self):
         self.popen.return_value.poll.return_value = 1
-        spawned = [self.tick(f"2026-11-02T2{i}:00:00Z") for i in range(6)]
-        self.assertEqual(spawned, [True, True, True, False, False, False])
+        spawned = [self.tick(f"2026-11-02T2{i // 2}:{i % 2 * 30:02d}:00Z") for i in range(8)]
+        self.assertEqual(spawned, [True, False, True, False, True, False, False, False])
+
+    def test_respawn_waits_for_lease(self):
+        self.assertTrue(self.tick("2026-11-02T20:00:00Z"))
+        self.popen.return_value.poll.return_value = 3
+        self.assertFalse(self.tick("2026-11-02T20:01:00Z"))
+        self.assertFalse(self.tick("2026-11-02T20:14:00Z"))
+        self.assertTrue(self.tick("2026-11-02T20:14:30Z"))
+        self.assertEqual(self.popen.call_count, 2)
+
+    def test_child_past_window_terminated_then_killed(self):
+        self.assertTrue(self.tick("2026-11-02T20:00:00Z"))
+        child = self.popen.return_value
+        self.tick("2026-11-03T04:01:00Z")
+        child.terminate.assert_not_called()
+        self.tick("2026-11-03T04:02:00Z")
+        child.terminate.assert_called_once()
+        self.tick("2026-11-03T04:02:20Z")
+        child.kill.assert_not_called()
+        self.tick("2026-11-03T04:02:30Z")
+        child.kill.assert_called_once()
 
     def test_flag_off(self):
         with mock.patch.dict(os.environ, TRACKER_DEEP="0"):

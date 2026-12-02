@@ -155,7 +155,9 @@ def scan(a):
 
 def deep(a):
     import tracker_deep
-    print(json.dumps(tracker_deep.run(a.watch or None, force=a.force, budget_s=a.budget_s)))
+    out = tracker_deep.run(a.watch or None, force=a.force, budget_s=a.budget_s)
+    print(json.dumps(out))
+    return 3 if out.get("incomplete") or out.get("locked") else 0
 
 
 def sitethumbs(a):
@@ -217,8 +219,8 @@ def main(argv=None):
     x.set_defaults(fn=sitethumbs)
     a = p.parse_args(argv)
     tracker_db.init()
-    a.fn(a)
+    return a.fn(a)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
