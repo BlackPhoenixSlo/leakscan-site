@@ -9,7 +9,7 @@ lease) wins and the old run drops its results.
 
 Sources, all through tracker_probe's pinned fetcher behind leak_crawler's per-host throttle:
   S2  the watch's listing Leaks (tracker_lanes.is_listing), LISTINGS_MAX a night in rotation, walked PAGES_MAX pages on.
-  S3  leakgallery, every night first: its search page's usernames, then each profile's token (APP_TOKEN) and
+  S3  leakgallery, in the host rotation like S1 (warm when it yielded): its search page's usernames, then each profile's token (APP_TOKEN) and
       api.leakgallery.com pages; a post id in the listing is the post's proof (post pages are Cloudflare-walled to plain
       HTTP).
   S1  every other detection-map host: a search per handle form, the profile template per form (where the template puts
@@ -494,15 +494,13 @@ class Watch:
                        and i.get("method") in ("profile", "search") and d not in blocked)
         y = self.cursor.get("yield", {})
         last = self.cursor.get("warm", {})
-        hot = sorted((h for h in hosts if h != LG and (y.get(h) or _bare(h) in self.mine)),
+        hot = sorted((h for h in hosts if (y.get(h) or _bare(h) in self.mine)),
                      key=lambda h: (last.get(h, ""), -y.get(h, 0), h))
         self.cursor["warm"] = last = {h: n for h, n in last.items() if h in hot}
-        rest = [h for h in hosts if h not in hot and h != LG]
+        rest = [h for h in hosts if h not in hot]
         nxt = self.cursor.get("next", "")
         rest = [h for h in rest if h >= nxt] + [h for h in rest if h < nxt]
         self.listings()
-        if LG in hosts and self.left():
-            self.host(LG, dmap[LG])
         for h in hot:
             if not self.left() or time.monotonic() > t0 + YIELD_SHARE * budget_s:
                 break

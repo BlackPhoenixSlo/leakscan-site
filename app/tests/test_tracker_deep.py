@@ -267,15 +267,16 @@ class Deep(Base):
         self.assertEqual([u for u, _ in self.calls], ["https://p.example/zane-walker/", "https://p.example/zane_walker/",
                                                       "https://p.example/zanewalker/", "https://q.example/u?name=zane-walker"])
 
-    def test_leakgallery_then_warm_hosts_before_rotation(self):
+    def test_warm_hosts_before_rotation_leakgallery_rotates(self):
         self.use_map({"a.example": {"method": "profile", "check_url": "https://a.example/{name}/"},
                       "leakgallery.com": {"method": "search", "check_url": "https://leakgallery.com/search/{name}"},
                       "z.example": {"method": "profile", "check_url": "https://z.example/{name}/"}})
         wid = self.watch(self.tenant(), "zane")
         self.leak(wid, "https://z.example/v/1/")
         tracker_deep.run(fetch=self.fetch)
-        self.assertEqual([urlsplit(u).hostname for u, _ in self.calls if "/v/" not in u],
-                         ["leakgallery.com", "z.example", "z.example", "z.example", "a.example"])
+        hosts = [urlsplit(u).hostname for u, _ in self.calls if "/v/" not in u]
+        self.assertEqual(hosts[:4], ["z.example", "z.example", "z.example", "a.example"])
+        self.assertEqual(set(hosts[4:]), {"leakgallery.com"})
 
     def test_stale_memory_never_skips_or_blocks(self):
         self.use_map({"walled.example": MAP["walled.example"], "gone.example": {"method": "profile",

@@ -62,12 +62,9 @@ MEDIA_MAX = max(1, min(int(os.environ.get("MEDIA_MAX", "12")), 12))
 MEDIA_GOOGLE = os.environ.get("MEDIA_GOOGLE", "browser").strip().lower()
 if MEDIA_GOOGLE not in ("browser", "cse", "off"):
     MEDIA_GOOGLE = "browser"
-# Residential proxies, Instagram grid session only, ON by default: without them Instagram serves the login wall to  # one-project: proxy split
-# Browserbase's datacenter IPs (0 images after ~19s, a billed session wasted); with them 12
-# grid images in ~11s (measured 2026-11-04). Proxy bandwidth is billed extra, but the
-# session only runs as the fallback when the free embed step comes up short.
-# Google never uses them: same results unproxied (measured 2026-11-27: 248 imgs, 8.5 s vs 16.7 s, 3.7 MB saved).  # one-project: proxy split
-BB_PROXIES = _flag("BROWSERBASE_PROXIES", "1")
+# Owner 2026-12-02: no Browserbase proxy data. =1 re-enables residential proxies for the Instagram grid session only  # one-project: proxy split
+# (without them Instagram serves its login wall: 0 grid images, measured 2026-11-04).  # one-project: proxy split
+BB_PROXIES = _flag("BROWSERBASE_PROXIES", "0")  # one-project: proxy split
 # "" -> relative src ("/api/media/<slug>/<n>.jpg"); unset -> the VPS origin.
 PUBLIC_ORIGIN = os.environ.get("PUBLIC_ORIGIN", "https://scan.srv1395798.hstgr.cloud").rstrip("/")
 BB_API = bb_client.BB_API  # one-project: bb client

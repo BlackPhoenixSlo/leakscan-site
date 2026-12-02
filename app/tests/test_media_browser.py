@@ -282,6 +282,13 @@ class TestParsers(unittest.TestCase):
 
 
 class TestBrowserGather(_Env):
+    def test_proxies_default_off(self):
+        code = "import media_gather as mg; print(int(mg.BB_PROXIES))"
+        env = {k: v for k, v in os.environ.items() if k != "BROWSERBASE_PROXIES"}
+        env["PYTHONPATH"] = ROOT
+        out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.strip(), "0", out.stderr[-300:])
+
     def test_default_mode_is_browser(self):
         code = "import media_gather as mg; print(mg.MEDIA_GOOGLE)"
         for val, want in ((None, "browser"), ("bogus", "browser"), ("cse", "cse"), ("OFF", "off")):
@@ -298,7 +305,7 @@ class TestBrowserGather(_Env):
         slug = self.new_scan(orig)
         st = mg.gather(slug, "instagram.com", H, orig, SCAN_ITEMS, budget=60, sources=self.sources())
         self.assertEqual(st, "ready")
-        self.assertEqual((self.proxies, self.releases, len(self.pages)), ([False, True], ["s1", "s2"], 2))
+        self.assertEqual((self.proxies, self.releases, len(self.pages)), ([False, False], ["s1", "s2"], 2))
         page = self.pages[0]
         kinds = ["home" if u == mg.GOOGLE_HOME else "isch" if "tbm=isch" in u else "web" if "google.com" in u
                  else "ig" for u in page.gotos + self.pages[1].gotos]
