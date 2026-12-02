@@ -10,7 +10,7 @@ import tracker_preview
 PILLS = ("live", "cached", "gone", "listed", "not_checked")
 CAME_BACK_DAYS = 30
 OFFER_LIVE_DAYS, OFFER_NEW_DAYS = 30, 7
-LANES = tuple((n, "weekly") for n in ("origin_probe", "mega_lookup", "listing_recheck", "google_full", "registry_crawl"))
+LANES = (*((n, "weekly") for n in ("origin_probe", "mega_lookup", "listing_recheck", "google_full")), ("registry_crawl", "daily"))
 REFRESH_COOLDOWN_H = 24
 
 

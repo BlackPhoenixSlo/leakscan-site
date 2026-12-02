@@ -125,7 +125,11 @@ class Fetcher:
         self.max_redirects, self.max_body, self.raw, self.accept = max_redirects, max_body, raw, accept
 
     def __call__(self, url, referer=None):
-        no = (0, b"") if self.raw else (0, "")
+        return self.get(url, referer)[:2]
+
+    def get(self, url, referer=None, headers=None):
+        """-> (status, body, the final URL after redirects); headers are added to the request's."""
+        no = (0, b"" if self.raw else "", url)
         deadline = time.monotonic() + self.total
         try:
             for _ in range(self.max_redirects + 1):
@@ -146,7 +150,7 @@ class Fetcher:
                 try:
                     conn.request("GET", (p.path or "/") + (f"?{p.query}" if p.query else ""), headers={
                         "User-Agent": UA, "Accept": self.accept, "Accept-Encoding": "identity",
-                        **({"Referer": referer} if referer else {})})
+                        **({"Referer": referer} if referer else {}), **(headers or {})})
                     r = conn.getresponse()
                     if r.status in _REDIRECTS and r.getheader("Location"):
                         url = urljoin(url, r.getheader("Location"))
@@ -163,8 +167,8 @@ class Fetcher:
                     if conn.killed or len(body) > self.max_body:
                         return no
                     if self.raw:
-                        return r.status, body
-                    return r.status, body.decode(r.headers.get_content_charset() or "utf-8", "replace")
+                        return r.status, body, url
+                    return r.status, body.decode(r.headers.get_content_charset() or "utf-8", "replace"), url
                 finally:
                     timer.cancel()
                     conn.close()

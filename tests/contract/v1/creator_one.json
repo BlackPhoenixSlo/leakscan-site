@@ -57,7 +57,7 @@
         "trimmed": []
       },
       {
-        "cadence": "weekly",
+        "cadence": "daily",
         "lane": "registry_crawl",
         "last_attempt_at": null,
         "last_success_at": null,

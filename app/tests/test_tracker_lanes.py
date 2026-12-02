@@ -166,7 +166,7 @@ class TestMegaLookup(Lanes):
         self.assertEqual(lanes["listing_recheck"]["state"], "ok")
         self.assertEqual((lanes["google_full"]["state"], lanes["google_full"]["reason"]), ("waiting", "no_browserbase_key"))
         self.assertEqual(lanes["registry_crawl"]["state"], "never")
-        self.assertEqual({x["cadence"] for x in lanes.values()}, {"weekly"})
+        self.assertEqual({k: x["cadence"] for k, x in lanes.items()}, {**dict.fromkeys(LANES[:4], "weekly"), "registry_crawl": "daily"})
 
         self.day(3, pack(1, deleted=True), pack(2, deleted=True))
         self.assertEqual(self.pills(), {url(1): "listed", url(2): "listed"})

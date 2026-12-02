@@ -507,7 +507,7 @@ class TestPill(Base):
 
 
 class TestLanes(Base):
-    LANES = [(n, "weekly") for n in ("origin_probe", "mega_lookup", "listing_recheck", "google_full", "registry_crawl")]
+    LANES = [*((n, "weekly") for n in ("origin_probe", "mega_lookup", "listing_recheck", "google_full")), ("registry_crawl", "daily")]
 
     def lane_row(self, wid, lane, state="ok", reason=None):
         with tracker_db.db() as c:

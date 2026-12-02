@@ -19,7 +19,8 @@ Shared vocabulary (tracker_api / tracker_view read it, tracker_seed / tracker_pr
   leaks.recheck_at  the listing recheck's last attempt at this Leak (tracker_lanes), NULL = never.
   leaks.google_fields_json  [[vertical, field]] whose full-pass query ever returned the Leak (tracker_lanes); an alias
                     field is `alias:<norm(alias)>`, the seed's Google Leaks are [["web","handle"]]; NULL = none.
-  leak_events       seen{source: google_web|google_images|google_videos|mega_index|site_search, first_scan: bool};
+  leak_events       seen{source: google_web|google_images|google_videos|mega_index|site_search|registry_crawl,
+                    first_scan: bool};
                     google_seen{visible: true | false | null} written only when visibility changes ({} = Phase 1's,
                     visible); no google_seen = null;
                     status{from: NULL|live|gone, to: live|gone, dead_since: ts|NULL} only when origin_status changes;
@@ -40,6 +41,9 @@ Shared vocabulary (tracker_api / tracker_view read it, tracker_seed / tracker_pr
   lane_day          one row per (watch, UTC day, lane) run: outcome ok | partial | failed, reason (scan_partial's).
   site_links        one row per public scan row minted for a watch's Contact link (tracker_sitelink); the newest is
                     current, every one is deleted with the watch.
+  deep_runs         one row per (watch, night) of the nightly deep lane (tracker_deep): night = the UTC day its window
+                    opened; token = the claim, checked on every write; status running | ok | failed; cursor_json = the
+                    host rotation {next, yield: {host: Leaks}, blocked: {host: night}} the next night resumes from.
   serp_cache        one SERP's result links per (UTC day, vertical, query text, page, since ('' = none)); rows of an
                     earlier day are cleared by the next Google lane run.
 """
@@ -206,6 +210,18 @@ CREATE TABLE IF NOT EXISTS site_links (
   minted_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_site_links_watch ON site_links(watch_id, minted_at);
+CREATE TABLE IF NOT EXISTS deep_runs (
+  watch_id    TEXT NOT NULL,
+  night       TEXT NOT NULL,
+  token       TEXT NOT NULL,
+  started_at  TEXT NOT NULL,
+  finished_at TEXT,
+  status      TEXT NOT NULL DEFAULT 'running',
+  requests    INTEGER NOT NULL DEFAULT 0,
+  admitted    INTEGER NOT NULL DEFAULT 0,
+  cursor_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (watch_id, night)
+);
 """
 SEED_FIELDS = '[["web","handle"]]'
 _COLUMNS = [("tenants", "month_loads", "INTEGER NOT NULL DEFAULT 1000"),

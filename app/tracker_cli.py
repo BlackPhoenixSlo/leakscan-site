@@ -7,6 +7,7 @@
   python3 app/tracker_cli.py caps global [--daily-loads N] [--daily-judge N] (no flag: caps + today's spend) | caps tenant <tenant_id> --month-loads N
   python3 app/tracker_cli.py purge [--dry-run] | report | daily [--at ISO]
   python3 app/tracker_cli.py scan --tenant T [--watch W ...]   (a full scan now, past the slot and the cooldown, caps kept)
+  python3 app/tracker_cli.py deep [--force] [--watch W ...] [--budget-s S]   (the night's registry_crawl pass; --force: outside the window)
 """
 import argparse
 import json
@@ -152,6 +153,11 @@ def scan(a):
     print("total\t" + "\t".join(f"{k}:{n}" for k, n in sorted(total.items())))
 
 
+def deep(a):
+    import tracker_deep
+    print(json.dumps(tracker_deep.run(a.watch or None, force=a.force, budget_s=a.budget_s)))
+
+
 def sitethumbs(a):
     import tracker_sitethumb
     print(json.dumps(tracker_sitethumb.run(a.watch, cap=a.cap), sort_keys=True))
@@ -200,6 +206,11 @@ def main(argv=None):
     x.add_argument("--tenant", required=True)
     x.add_argument("--watch", action="append")
     x.set_defaults(fn=scan)
+    x = sub.add_parser("deep")
+    x.add_argument("--force", action="store_true")
+    x.add_argument("--watch", action="append")
+    x.add_argument("--budget-s", type=int)
+    x.set_defaults(fn=deep)
     x = sub.add_parser("sitethumbs")
     x.add_argument("--watch", action="append")
     x.add_argument("--cap", type=int, default=400)
