@@ -5,6 +5,7 @@ import json
 import os
 from datetime import datetime, timezone
 from unittest import mock
+from urllib.parse import urlsplit
 
 from tracker_fixture import Base, tdb, tracker_scheduler
 import tracker_deep
@@ -211,9 +212,160 @@ class Deep(Base):
             tracker_deep.run(fetch=self.fetch)
         self.assertEqual(sum(u.startswith(SITE) for u, _ in self.calls), 3)
 
+    def use_map(self, m):
+        with open(tracker_lanes.MAP_FILE, "w", encoding="utf-8") as fh:
+            json.dump(m, fh)
+
+    def test_alias_spellings_searched_and_numbered_profile_found(self):
+        g = "https://gal.example"
+        self.use_map({"gal.example": {"method": "search", "check_url": g + "/search/{name}",
+                                      "content_url": g + "/{name}/{idx}/"}})
+        wid = self.watch(self.tenant(), "zwxo_main", aliases=["zane_walker"])
+        self.leak(wid, g + "/v/1/")
+        self.web[g + "/search/zane-walker"] = (200, page("zane walker - Search", g + "/zane-walker-27/"))
+        self.web[g + "/zane-walker-27/"] = (200, page("Zane Walker / zane_walker leaks", g + "/zane-walker-27/1/"))
+        self.web[g + "/zane-walker-27/1/"] = (200, page("Zane Walker video #1"))
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual([r["url"] for r in self.leaks(wid)][1:], [g + "/zane-walker-27/", g + "/zane-walker-27/1/"])
+        fetched = [u for u, _ in self.calls]
+        for u in ("/search/zwxo-main", "/zane-walker/", "/zane_walker/", "/zanewalker/", "/zwxo-main-1/", "/zwxo-main-2/"):
+            self.assertIn(g + u, fetched)
+        self.assertNotIn(g + "/zane-walker-1/", fetched)
+
+    def test_crack_walks_numbered_profile(self):
+        p = "https://prof.example/models/"
+        self.use_map({"prof.example": {"method": "profile", "check_url": p + "{name}/"}})
+        wid = self.watch(self.tenant(), "zane_walker")
+        self.leak(wid, p + "v/1/")
+        self.web[p + "zane-walker-1/"] = (200, page("Zane Walker", p + "zane-walker-1/5/", p + "zane-walker-1/"))
+        self.web[p + "zane-walker-1/5/"] = (200, page("Zane Walker set 5"))
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual([r["url"] for r in self.leaks(wid)], [p + "v/1/", p + "zane-walker-1/5/"])
+        self.assertNotIn(p + "zane-walker-2/", [u for u, _ in self.calls])
+
+    def test_crack_needs_title_proof(self):
+        p = "https://prof.example/models/"
+        self.use_map({"prof.example": {"method": "profile", "check_url": p + "{name}/"}})
+        wid = self.watch(self.tenant(), "zane_walker")
+        self.leak(wid, p + "v/1/")
+        self.web[p + "zane-walker-1/"] = (200, page("Zane Walkerson", p + "zane-walker-1/5/"))
+        self.web[p + "zane-walker-1/5/"] = (200, page("Zane Walkerson set 5"))
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual([r["url"] for r in self.leaks(wid)], [p + "v/1/"])
+        self.assertIn(p + "zane-walker-2/", [u for u, _ in self.calls])
+        self.calls.clear()
+        self.clock("2026-11-03T21:00:00Z")
+        tracker_deep.run(fetch=self.fetch)
+        self.assertIn(p + "zane-walker/", [u for u, _ in self.calls])
+        self.assertNotIn(p + "zane-walker-2/", [u for u, _ in self.calls])
+
+    def test_cold_host_one_spelling_in_query_no_crack(self):
+        self.use_map({"q.example": {"method": "profile", "check_url": "https://q.example/u?name={name}"},
+                      "p.example": {"method": "profile", "check_url": "https://p.example/{name}/"}})
+        self.watch(self.tenant(), "zane_walker")
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual([u for u, _ in self.calls], ["https://p.example/zane-walker/", "https://p.example/zane_walker/",
+                                                      "https://p.example/zanewalker/", "https://q.example/u?name=zane-walker"])
+
+    def test_leakgallery_then_warm_hosts_before_rotation(self):
+        self.use_map({"a.example": {"method": "profile", "check_url": "https://a.example/{name}/"},
+                      "leakgallery.com": {"method": "search", "check_url": "https://leakgallery.com/search/{name}"},
+                      "z.example": {"method": "profile", "check_url": "https://z.example/{name}/"}})
+        wid = self.watch(self.tenant(), "zane")
+        self.leak(wid, "https://z.example/v/1/")
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual([urlsplit(u).hostname for u, _ in self.calls if "/v/" not in u],
+                         ["leakgallery.com", "z.example", "z.example", "z.example", "a.example"])
+
+    def test_stale_memory_never_skips_or_blocks(self):
+        self.use_map({"walled.example": MAP["walled.example"], "gone.example": {"method": "profile",
+                                                                                 "check_url": "https://gone.example/{name}/"}})
+        wid = self.watch(self.tenant(), "zane_walker")
+        self.leak(wid, "https://walled.example/zane-walker-9/1/")
+        self.leak(wid, "https://gone.example/zane-walker-9/1/")
+        self.web["https://walled.example/zane-walker-9/"] = (403, "")
+        self.web["https://gone.example/zane-walker-9/"] = (0, "")
+        tracker_deep.run(fetch=self.fetch)
+        fetched = [u for u, _ in self.calls]
+        self.assertIn("https://walled.example/zane-walker/", fetched)
+        self.assertIn("https://gone.example/zane-walker/", fetched)
+        cur = json.loads(self.rows("SELECT cursor_json FROM deep_runs WHERE watch_id = ?", wid)[0]["cursor_json"])
+        self.assertEqual(cur["blocked"], {})
+
+    def test_crack_stamped_only_when_fetched(self):
+        p = "https://prof.example/models/"
+        self.use_map({"prof.example": {"method": "profile", "check_url": p + "{name}/"}})
+        wid = self.watch(self.tenant(), "zane_walker")
+        self.leak(wid, p + "v/1/")
+        self.web[p + "zane-walker/"] = (200, page("Zane Walker"))
+        tracker_deep.run(fetch=self.fetch)
+        self.assertNotIn(p + "zane-walker-1/", [u for u, _ in self.calls])
+        cur = json.loads(self.rows("SELECT cursor_json FROM deep_runs WHERE watch_id = ?", wid)[0]["cursor_json"])
+        self.assertEqual(cur["cracked"], {})
+
+    def test_warm_hosts_least_recently_walked_first(self):
+        self.use_map({h: {"method": "profile", "check_url": f"https://{h}/{{name}}/"} for h in ("a.example", "b.example")})
+        wid = self.watch(self.tenant(), "zane")
+        self.leak(wid, "https://a.example/v/1/")
+        self.leak(wid, "https://b.example/v/1/")
+        with tdb.db() as c:
+            c.execute("INSERT INTO deep_runs (watch_id, night, token, started_at, status, cursor_json) VALUES "
+                      "(?, '2026-11-01', 't', '2026-11-01T21:00:00Z', 'ok', ?)", (wid, json.dumps({"warm": {"a.example": "2026-11-01"}})))
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual([urlsplit(u).hostname for u, _ in self.calls if "/v/" not in u][:1], ["b.example"])
+        cur = json.loads(self.rows("SELECT cursor_json FROM deep_runs WHERE night = '2026-11-02'")[0]["cursor_json"])
+        self.assertEqual(cur["warm"], {"a.example": "2026-11-02", "b.example": "2026-11-02"})
+
+    def test_memory_walks_known_profile(self):
+        t = "https://tube.example"
+        wid = self.watch(self.tenant(), "zane_walker")
+        self.leak(wid, t + "/zane-walker-9/1/")
+        self.web[t + "/zane-walker-9/"] = (200, page("Zane Walker", t + "/zane-walker-9/1/", t + "/zane-walker-9/2/"))
+        self.web[t + "/zane-walker-9/2/"] = (200, page("Zane Walker video 2"))
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual({r["url"] for r in self.leaks(wid)} - {t + "/zane-walker-9/1/"},
+                         {t + "/zane-walker-9/", t + "/zane-walker-9/2/"})
+
+    def test_unanswered_host_left_for_the_night(self):
+        self.use_map({"gone.example": {"method": "profile", "check_url": "https://gone.example/{name}/"}})
+        self.watch(self.tenant(), "zane_walker")
+        tracker_deep.run(fetch=lambda url, headers=None: self.calls.append((url, headers)) or (0, "", url))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_backend_change_clears_blocked(self):
+        self.use_map({"walled.example": MAP["walled.example"]})
+        wid = self.watch(self.tenant(), "zane_walker")
+        self.web["https://walled.example/zane-walker/"] = (403, "")
+
+        def via(backend):
+            fn = lambda url, headers=None: self.fetch(url, headers)
+            fn.backend = backend
+            return fn
+        tracker_deep.run(fetch=via("stdlib"))
+        cur = json.loads(self.rows("SELECT cursor_json FROM deep_runs WHERE watch_id = ?", wid)[0]["cursor_json"])
+        self.assertEqual((cur["blocked"], cur["backend"]), ({"walled.example": "2026-11-02"}, "stdlib"))
+        self.calls.clear()
+        self.clock("2026-11-03T21:00:00Z")
+        tracker_deep.run(fetch=via("stdlib"))
+        self.assertFalse(self.calls)
+        del self.web["https://walled.example/zane-walker/"]
+        self.clock("2026-11-04T21:00:00Z")
+        tracker_deep.run(fetch=via("curl_cffi"))
+        self.assertIn("https://walled.example/zane-walker/", [u for u, _ in self.calls])
+        cur = json.loads(self.rows("SELECT cursor_json FROM deep_runs WHERE night = '2026-11-04'")[0]["cursor_json"])
+        self.assertEqual((cur["blocked"], cur["backend"]), ({}, "curl_cffi"))
+
+    def test_forms_and_variants(self):
+        w = {"username": "zane", "aliases_json": json.dumps(["zanewalker", "Zane_Walker", "Zane Walker"]),
+             "instagram": None, "x": None}
+        with mock.patch.object(gate, "needles", return_value=["zanewalker"]):
+            self.assertEqual(tracker_deep.forms(w), ["zane_walker"])
+        self.assertEqual(tracker_deep.variants("zane_walker"), ["zane-walker", "zane_walker", "zanewalker"])
+        self.assertEqual(tracker_deep.variants("zanewalker"), ["zanewalker"])
+
     def test_blocked_host_skipped_for_nights(self):
         wid = self.watch(self.tenant(), "zane_walker")
-        self.web["https://walled.example/zane_walker/"] = (403, "")
+        self.web["https://walled.example/zane-walker/"] = (403, "")
         tracker_deep.run(fetch=self.fetch)
         cur = json.loads(self.rows("SELECT cursor_json FROM deep_runs WHERE watch_id = ?", wid)[0]["cursor_json"])
         self.assertEqual(cur["blocked"], {"walled.example": "2026-11-02"})

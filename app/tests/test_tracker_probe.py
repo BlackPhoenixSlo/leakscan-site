@@ -1,5 +1,7 @@
 """Origin probe + Probe state + the daily pass + `tracker report` (Seam 5). Probes go to tracker_stub_fetch or a
 loopback HTTP server; no real target is ever fetched. All data synthetic."""
+import gzip
+import json
 import threading
 import time
 import unittest
@@ -249,6 +251,19 @@ class _Upstream(BaseHTTPRequestHandler):
             except OSError:
                 pass
             self.close_connection = True
+        elif p == "/echo":
+            b = ("<title>%s</title>" % json.dumps({k.lower(): v for k, v in self.headers.items()})).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif p == "/gzip":
+            b = gzip.compress(b"<title>gz</title>" + b"x" * (1024 * 1024))
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
         elif p == "/big":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -263,6 +278,8 @@ class _Upstream(BaseHTTPRequestHandler):
 
 
 class TestBounds(unittest.TestCase):
+    backend = None
+
     @classmethod
     def setUpClass(cls):
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
@@ -282,7 +299,7 @@ class TestBounds(unittest.TestCase):
         return f"http://{host}:{self.port}{path}"
 
     def fetcher(self, **kw):
-        return tracker_probe.Fetcher(resolve=self.resolve, allow=self.allow, **kw)
+        return tracker_probe.Fetcher(resolve=self.resolve, allow=self.allow, backend=self.backend, **kw)
 
     def test_private_and_loopback_refused_after_dns(self):
         self.assertEqual(tracker_probe.Fetcher()(f"http://127.0.0.1:{self.port}/page"), (0, ""))
@@ -306,6 +323,8 @@ class TestBounds(unittest.TestCase):
     def test_body_size(self):
         status, body = self.fetcher()(self.url("/big"))
         self.assertEqual((status, len(body)), (200, tracker_probe.MAX_BODY))
+        self.assertEqual(self.fetcher(raw=True)(self.url("/big")), (0, b""))
+        self.assertEqual(self.fetcher(raw=True, max_body=2 * 1024 * 1024)(self.url("/big"))[0], 200)
 
     def test_total_deadline_holds_against_a_drip(self):
         for path in ("/drip-head", "/drip-body"):
@@ -331,6 +350,54 @@ class TestBounds(unittest.TestCase):
     def test_self_ips(self):
         with mock.patch.dict("os.environ", TRACKER_SELF_IPS="93.184.216.34"):
             self.assertFalse(tracker_probe.ip_ok("93.184.216.34"))
+
+
+class TestBoundsStdlib(TestBounds):
+    backend = "stdlib"
+
+    def test_backend(self):
+        self.assertEqual(self.fetcher().backend, "stdlib")
+        self.assertIn("identity", self.fetcher()(self.url("/echo"))[1])
+
+
+@unittest.skipIf(tracker_probe.backend() != "curl_cffi", "curl_cffi not installed")
+class TestCurl(TestBounds):
+    backend = "curl_cffi"
+
+    def echo(self, **kw):
+        return json.loads(self.fetcher(**kw).get(self.url("/echo"), referer="https://r.example/",
+                                                 headers={"X-App-Token": "t"})[1][7:-8])
+
+    def test_impersonated_headers(self):
+        h = self.echo()
+        self.assertIn("Chrome/", h["user-agent"])
+        self.assertNotEqual(h["user-agent"], tracker_probe.UA)
+        self.assertNotEqual(h.get("accept-encoding"), "identity")
+        self.assertEqual((h["referer"], h["x-app-token"]), ("https://r.example/", "t"))
+        self.assertEqual(self.echo(accept="image/*")["accept"], "image/*")
+
+    def test_pinned_to_checked_address(self):
+        self.assertEqual(self.fetcher()(self.url("/page", "pin.invalid"))[0], 200)
+        curl, info = tracker_probe._curl()[:2]
+        real = curl.getinfo
+        moved = lambda c, opt: b"93.184.216.34" if opt == info.PRIMARY_IP else real(c, opt)
+        with mock.patch.object(curl, "getinfo", moved):
+            self.assertEqual(self.fetcher()(self.url("/page")), (0, ""))
+
+    def test_pin_holds_where_libcurl_reads_the_host_differently(self):
+        self.assertEqual(self.fetcher()(self.url("/page", "pin%2einvalid"))[0], 200)
+        self.assertEqual(tracker_probe._connect_to("2001:db8::1", 443), "::[2001:db8::1]:443")
+        self.assertEqual(tracker_probe._connect_to("93.184.216.34", 80), "::93.184.216.34:80")
+
+    def test_env_proxy_ignored(self):
+        dead = "http://127.0.0.1:9"
+        with mock.patch.dict("os.environ", http_proxy=dead, HTTP_PROXY=dead, all_proxy=dead, ALL_PROXY=dead):
+            self.assertEqual(self.fetcher()(self.url("/page"))[0], 200)
+
+    def test_decoded_body_capped(self):
+        status, body = self.fetcher()(self.url("/gzip"))
+        self.assertEqual((status, len(body), body[:17]), (200, tracker_probe.MAX_BODY, "<title>gz</title>"))
+        self.assertEqual(self.fetcher(raw=True)(self.url("/gzip")), (0, b""))
 
 
 if __name__ == "__main__":

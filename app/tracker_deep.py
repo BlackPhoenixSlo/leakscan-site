@@ -9,16 +9,22 @@ lease) wins and the old run drops its results.
 
 Sources, all through tracker_probe's pinned fetcher behind leak_crawler's per-host throttle:
   S2  the watch's listing Leaks (tracker_lanes.is_listing), LISTINGS_MAX a night in rotation, walked PAGES_MAX pages on.
-  S3  leakgallery: its search page's usernames, then each profile's token (APP_TOKEN) and api.leakgallery.com pages;
-      a post id in the listing is the post's proof (post pages are Cloudflare-walled to plain HTTP).
-  S1  every other detection-map host: profile / search templates x the watch's handle forms, then the result bodies'
-      same-host hrefs. Hosts that yielded go first (up to YIELD_SHARE of the budget), the rest rotate by cursor across
-      nights; a host that answers blocked is skipped BLOCK_NIGHTS nights.
+  S3  leakgallery, every night first: its search page's usernames, then each profile's token (APP_TOKEN) and
+      api.leakgallery.com pages; a post id in the listing is the post's proof (post pages are Cloudflare-walled to plain
+      HTTP).
+  S1  every other detection-map host: a search per handle form, the profile template per form (where the template puts
+      the name in the path, per spelling: alarah_riesse -> alarah-riesse, alarah_riesse, alarahriesse), the profile cut
+      out of the watch's own Leaks on the host (memory), then the result bodies' same-host hrefs; last, on a warm host
+      (it yielded or holds a Leak of the watch) once per BLOCK_NIGHTS, the crack <form>-1 / -2 for a form no page of
+      the host named.
+      Warm hosts go first, least recently walked first (up to YIELD_SHARE of the budget), the rest rotate by cursor
+      across nights; a host whose first seed answers blocked is skipped BLOCK_NIGHTS nights (forgotten when the
+      transport backend changes), one whose first seed gets no answer is left for the night.
 A candidate href passes tracker_deep_gate.url_gate, is fetched once and passes content_gate (that fetch is also its first
 live probe), then tracker_judge.admit_hit(source registry_crawl). Before a host's first candidate, one control fetch (the
 candidate with the needle swapped for a nonsense token) per host and night: a live page naming the token marks the host
 echo (it builds a page for any term) and nothing is admitted from it. Candidates dedupe per watch on the path under the
-registrable domain (mirror subdomains) and without a leading locale segment. Caps: HOST_FETCH_MAX requests and HOST_ADMIT_MAX new
+registrable domain (mirror subdomains) and without a leading locale segment. Caps: a fetch gets FETCH_S, HOST_FETCH_MAX requests and HOST_ADMIT_MAX new
 Leaks per host, WATCH_ADMIT_MAX per watch. A response redirected to another registrable domain counts as no answer.
 Results of a host and the cursor commit together. The lane_state row reads ok,
 or failed when no request got an answer; no lane_day row (a weekly scan's state never depends on it)."""
@@ -47,16 +53,19 @@ from tracker_probe import log
 LANE = "registry_crawl"
 WATCH_S = 200
 GAP = 0.4
-HOST_FETCH_MAX = 30
-HOST_ADMIT_MAX = 30
-WATCH_ADMIT_MAX = 120
+HOST_FETCH_MAX = 120
+HOST_ADMIT_MAX = 100
+WATCH_ADMIT_MAX = 200
 PAGES_MAX = 3
 SEEDS_MAX = 3
+MEMORY_MAX = 3
+CRACK = ("-1", "-2")
 LISTINGS_MAX = 4
 LG_PAGES = 10
 YIELD_SHARE = 0.6
 BLOCK_NIGHTS = 7
 BODY_MAX = 2 * 1024 * 1024
+FETCH_S = 8.0
 LEASE_PAD_S = 600
 LG = "leakgallery.com"
 LG_API = "https://api.leakgallery.com/profile/{}{}?type=All&sort=MostRecent&tag=0"
@@ -145,23 +154,33 @@ def due(night, watch_ids=None):
 
 
 def transport():
-    """-> fn(url, headers) -> (status, body, final url): tracker_probe's fetch seam (pinned Fetcher, stub or override)."""
-    f = tracker_probe.fetcher(max_body=BODY_MAX)
-    if hasattr(f, "get"):
-        return lambda url, headers=None: f.get(url, headers=headers)
-    return lambda url, headers=None: (*f(url), url)
+    """-> fn(url, headers) -> (status, body, final url): tracker_probe's fetch seam (pinned Fetcher, stub or override);
+    fn.backend names the Fetcher's transport ("seam" for a stub or override)."""
+    f = tracker_probe.fetcher(max_body=BODY_MAX, total=FETCH_S)
+    fn = (lambda url, headers=None: f.get(url, headers=headers)) if hasattr(f, "get") else \
+        (lambda url, headers=None: (*f(url), url))
+    fn.backend = getattr(f, "backend", "seam")
+    return fn
 
 
 def forms(w):
-    """The handle forms searched: handle, strong aliases (spaces as -), Instagram / X, one per needle."""
+    """The handle forms searched: handle, strong aliases (spaces as -), Instagram / X, one per needle, the one with the
+    most separators kept (alarah_riesse over alarahriesse) so variants() can spell it every way."""
     raw = [w["username"], *(a for a in json.loads(w["aliases_json"] or "[]") if isinstance(a, str)
                             and tracker_judge.strong_alias(a)), w["instagram"], w["x"]]
     ns, out = set(gate.needles(w)), {}
     for r in raw:
         if isinstance(r, str) and r.strip():
             f = re.sub(r"\s+", "-", r.strip().lstrip("@").lower())
-            out.setdefault(gate._alnum(f), f)
+            n = gate._alnum(f)
+            if n not in out or len(re.findall(r"[-_]", f)) > len(re.findall(r"[-_]", out[n])):
+                out[n] = f
     return [f for n, f in out.items() if n in ns]
+
+
+def variants(f):
+    """alarah_riesse -> alarah-riesse, alarah_riesse, alarahriesse: sites slug a display name with -, the handle as is."""
+    return list(dict.fromkeys([f.replace("_", "-"), f, re.sub(r"[-_]", "", f)]))
 
 
 def _strip_locale(key):
@@ -180,6 +199,10 @@ def _mirror(key):
 def _variants(key):
     loc = _strip_locale(key)
     return {key, loc, _mirror(key), _mirror(loc)}
+
+
+def _bare(host):
+    return host.removeprefix("www.")
 
 
 def _dom(url):
@@ -215,6 +238,8 @@ class Watch:
     def __init__(self, w, night, token, end, fetch, cursor, first, echo=None):
         self.w, self.wid, self.night, self.token, self.end, self.get = w, w["watch_id"], night, token, end, fetch
         self.ns, self.forms, self.cursor, self.first = gate.needles(w), forms(w), cursor, first
+        self.backend = getattr(fetch, "backend", "seam")
+        self.hit, self.cracked = collections.defaultdict(set), set()
         self.requests = self.answered = self.queued = self.admitted = 0
         self.lost = False
         self.batch = []
@@ -225,6 +250,7 @@ class Watch:
             self.known = {r[0] for r in c.execute("SELECT url_key FROM leaks WHERE watch_id = ?", (self.wid,))}
         for k in self.known:
             self.seen |= _variants(k)
+        self.mine = {_bare(k.partition("/")[0]) for k in self.known}
 
     def left(self):
         return not self.lost and self.queued < WATCH_ADMIT_MAX and time.monotonic() < self.end
@@ -267,7 +293,12 @@ class Watch:
                 log(f"tracker deep echo host {label}")
         return self.echo[label]
 
+    def named(self, url):
+        segs = [s for s in urlsplit(url).path.split("/") if s]
+        return {n for n in self.ns if any(gate.seg_match(n, s) for s in segs)}
+
     def take(self, label, url, title, live):
+        self.hit[label] |= self.named(url)
         if self.host_new[label] >= HOST_ADMIT_MAX or self.queued >= WATCH_ADMIT_MAX:
             return
         self.host_new[label] += 1
@@ -299,23 +330,42 @@ class Watch:
         self.batch = []
         return True
 
-    def walk(self, label, seeds):
-        """Fetch seeds, then same-host candidates (gate-passed hrefs) and their pages; -> 'blocked' | 'echo' | None."""
-        queue, fetched, pages = collections.deque((u, False) for u in seeds), 0, collections.Counter()
-        for u in seeds:
+    def walk(self, label, seeds, memory=(), crack=()):
+        """Fetch seeds (url, needle or None), the watch's own Leak profiles on the host (memory, walked as candidates),
+        then same-host candidates (gate-passed hrefs) and their pages; once that runs dry, each crack seed (needle,
+        url) whose needle no page of the host has named yet. -> 'blocked' | 'echo' | None; a host whose first seed gets
+        no answer is left for the night (memory never decides that)."""
+        queue = collections.deque([*((u, "memory", None) for u in memory), *((u, False, n) for u, n in seeds)])
+        crack, fetched, pages, first = collections.deque(crack), 0, collections.Counter(), True
+        for u, _ in seeds:
             self.made(u)
-        while queue and self.left() and fetched < HOST_FETCH_MAX and self.host_new[label] < HOST_ADMIT_MAX:
-            url, cand = queue.popleft()
+        while self.left() and fetched < HOST_FETCH_MAX and self.host_new[label] < HOST_ADMIT_MAX:
+            if not queue:
+                while crack and crack[0][0] in self.hit[label]:
+                    crack.popleft()
+                if not crack:
+                    break
+                nd, u = crack.popleft()
+                self.made(u)
+                self.cracked.add(label)
+                queue.append((u, False, nd))
+            url, cand, needle = queue.popleft()
             n = self.requests
             if cand and self.is_echo(label, url):
                 return "echo"
             st, body, final = self.fetch(url)
             fetched += self.requests - n
             avail = rules.status_to_availability(st, body)
-            if avail == "blocked" and fetched == 1 and not cand:
-                return "blocked"
+            if first and cand is False:
+                if not st:
+                    return None
+                if avail == "blocked":
+                    return "blocked"
+                first = False
+            if needle and not gate.content_gate(st, body, [needle]):
+                self.hit[label].add(needle)
             if cand:
-                if (final == url or self.fresh(final)) and not gate.gate(final, self.ns, self.generated, st, body):
+                if (final == url and cand is True or self.fresh(final)) and not gate.gate(final, self.ns, self.generated, st, body):
                     self.take(label, final, rules.page_title(body) or None, True)
             elif final != url and self.fresh(final) and not gate.gate(final, self.ns, self.generated, st, body):
                 if self.is_echo(label, final):
@@ -326,22 +376,41 @@ class Watch:
             for h in hrefs(final, body):
                 why = gate.url_gate(h, self.ns, self.generated)
                 if why is None and self.fresh(h):
-                    queue.append((h, True))
+                    queue.append((h, True, None))
                 elif why == "paged" and _base(h) == _base(final) and pages[_base(h)] < PAGES_MAX and self.fresh(h):
                     pages[_base(h)] += 1
-                    queue.append((h, False))
+                    queue.append((h, False, None))
         return None
 
-    def seeds(self, info):
-        out, pt = [], leak_crawler.profile_template(info)
+    def seeds(self, info, warm=False):
+        """-> (seeds, crack): a search per needle, the profile template per form (every spelling where the template
+        puts the name in the path), then, on a warm host only, the crack <needle>-1 / -2 for a profile numbered past
+        a namesake."""
+        pt = leak_crawler.profile_template(info)
         pt = pt if pt and "{name}" in pt else info["check_url"] if info.get("method") == "profile" else None
         search = info["check_url"] if info.get("method") == "search" else (info.get("stages") or {}).get("search")
-        for i, f in enumerate(self.forms[:2]):
-            enc = quote(f, safe="._-")
-            for t in (pt, search if i == 0 or not pt else None):
-                if t and "{name}" in t:
-                    out.append(t.replace("{name}", enc).replace("{lang}", "en"))
-        return list(dict.fromkeys(out))[:SEEDS_MAX]
+        fill = lambda t, v: t.replace("{name}", quote(v, safe="._-")).replace("{lang}", "en")
+        out = [(fill(search, variants(f)[0]), None) for f in self.forms if search and "{name}" in search]
+        if pt:
+            spell = variants if "{name}" in urlsplit(pt).path else lambda f: variants(f)[:1]
+            out += [(fill(pt, v), gate._alnum(f)) for f in self.forms for v in spell(f)]
+        crack = [(gate._alnum(f), fill(pt, variants(f)[0] + sfx)) for f in self.forms for sfx in CRACK] \
+            if pt and warm else []
+        return list({u: (u, n) for u, n in reversed(out)}.values())[::-1], crack
+
+    def memory(self, dom):
+        """The watch's own Leaks on dom, each cut after its needle segment (fapexy.com/alarah-riesse-27/1/ ->
+        fapexy.com/alarah-riesse-27/): last night's profiles, walked again for new posts."""
+        out = []
+        for k in sorted(self.known):
+            host, _, path = k.partition("#")[0].partition("?")[0].partition("/")
+            if _bare(host) != _bare(dom):
+                continue
+            segs = [s for s in path.split("/") if s]
+            i = next((i for i, s in enumerate(segs) if any(gate.seg_match(n, s) for n in self.ns)), None)
+            if i is not None:
+                out.append(f"https://{host}/{'/'.join(segs[:i + 1])}/")
+        return list(dict.fromkeys(out))[:MEMORY_MAX]
 
     def leakgallery(self):
         slugs = []
@@ -393,11 +462,19 @@ class Watch:
         for u in (rows[off:] + rows[:off])[:LISTINGS_MAX]:
             if not self.left():
                 return
-            self.walk(rules.registrable_domain(rules.host_of(u)) or rules.host_of(u), [u])
+            self.walk(rules.registrable_domain(rules.host_of(u)) or rules.host_of(u), [(u, None)])
             self.flush()
 
     def host(self, dom, info):
-        why = self.leakgallery() if dom == LG else self.walk(dom, self.seeds(info))
+        if dom == LG:
+            why = self.leakgallery()
+        else:
+            memory = self.memory(dom)
+            warm = _bare(dom) in self.mine or self.cursor.get("yield", {}).get(dom)
+            seeds, crack = self.seeds(info, bool(warm) and dom not in self.cursor.get("cracked", {}))
+            why = self.walk(dom, seeds, memory, crack)
+            if dom in self.cracked:
+                self.cursor.setdefault("cracked", {})[dom] = self.night
         if why == "blocked":
             self.cursor.setdefault("blocked", {})[dom] = self.night
         if self.host_new[dom]:
@@ -407,20 +484,30 @@ class Watch:
 
     def run(self, dmap, budget_s):
         t0, cut = time.monotonic(), tdb.plus(self.night + "T00:00:00Z", days=-BLOCK_NIGHTS)[:10]
+        if self.cursor.get("backend") != self.backend:
+            self.cursor["blocked"] = {}
+        self.cursor["backend"] = self.backend
         blocked = {h for h, n in self.cursor.get("blocked", {}).items() if n > cut}
-        self.cursor["blocked"] = {h: n for h, n in self.cursor.get("blocked", {}).items() if n > cut}
+        for k in ("blocked", "cracked"):
+            self.cursor[k] = {h: n for h, n in self.cursor.get(k, {}).items() if n > cut}
         hosts = sorted(d for d, i in dmap.items() if isinstance(i, dict) and i.get("check_url")
                        and i.get("method") in ("profile", "search") and d not in blocked)
         y = self.cursor.get("yield", {})
-        hot = sorted((h for h in hosts if y.get(h)), key=lambda h: (-y[h], h))
-        rest = [h for h in hosts if not y.get(h)]
+        last = self.cursor.get("warm", {})
+        hot = sorted((h for h in hosts if h != LG and (y.get(h) or _bare(h) in self.mine)),
+                     key=lambda h: (last.get(h, ""), -y.get(h, 0), h))
+        self.cursor["warm"] = last = {h: n for h, n in last.items() if h in hot}
+        rest = [h for h in hosts if h not in hot and h != LG]
         nxt = self.cursor.get("next", "")
         rest = [h for h in rest if h >= nxt] + [h for h in rest if h < nxt]
         self.listings()
+        if LG in hosts and self.left():
+            self.host(LG, dmap[LG])
         for h in hot:
             if not self.left() or time.monotonic() > t0 + YIELD_SHARE * budget_s:
                 break
             self.host(h, dmap[h])
+            last[h] = self.night
         for h in rest:
             if not self.left():
                 break
@@ -493,6 +580,7 @@ def run(watch_ids=None, force=False, budget_s=None, fetch=None):
     try:
         end = time.monotonic() + ((end_dt - now).total_seconds() if end_dt else 10 ** 9)
         per, fetch = budget_s or _int_env("TRACKER_DEEP_WATCH_S", WATCH_S), fetch or transport()
+        log(f"tracker deep backend {getattr(fetch, 'backend', 'seam')}")
         with open(tracker_lanes.MAP_FILE, encoding="utf-8") as fh:
             dmap = json.load(fh)
         out, echo = {"night": night, "watches": 0, "requests": 0, "admitted": 0}, {}
