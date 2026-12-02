@@ -65,6 +65,18 @@ class Gate(Base):
         self.assertEqual(gate.content_gate(404, "", NS), "dead")
         self.assertEqual(gate.content_gate(403, "", NS), "blocked")
 
+    def test_control_url_and_echoed(self):
+        tok = "qxjvwkzpmb"
+        self.assertEqual(gate.control_url("https://tube.example/video/xxx/zanewalker01/", NS, tok),
+                         "https://tube.example/video/xxx/qxjvwkzpmb01/")
+        self.assertEqual(gate.control_url("https://t.example/videos/7/Zane_Walker-solo.html?a=1", NS, tok),
+                         "https://t.example/videos/7/qxjvwkzpmb-solo.html")
+        self.assertIsNone(gate.control_url("https://t.example/videos/7/", NS, tok))
+        self.assertTrue(gate.echoed(200, page("Qxjvwkzpmb porn videos"), tok))
+        self.assertTrue(gate.echoed(200, page("Videos", h1="qxjvwkzpmb"), tok))
+        self.assertFalse(gate.echoed(200, page("Zane Walker solo"), tok))
+        self.assertFalse(gate.echoed(404, page("qxjvwkzpmb"), tok))
+
     def test_needles_from_watch(self):
         wid = self.watch(self.tenant(), "zane_walker", aliases=["Zane Walker", "zw"])
         with tdb.db() as c:
@@ -104,6 +116,47 @@ class Deep(Base):
     def leaks(self, wid):
         return self.rows("SELECT l.url, l.kind, e.data_json FROM leaks l JOIN leak_events e ON e.leak_id = l.leak_id "
                          "AND e.type = 'seen' WHERE l.watch_id = ? ORDER BY l.url", wid)
+
+    def echo_site(self, url, headers=None):
+        self.calls.append((url, headers))
+        if url == SITE + "/models/zane_walker/":
+            return 200, page("Zane Walker", SITE + "/video/xxx/zanewalker01/", SITE + "/video/xxx/zane-walker/"), url
+        term = url.rstrip("/").rsplit("/", 1)[-1] if url.startswith(SITE + "/video/xxx/") else None
+        return (200, page(f"{term} porn videos"), url) if term else (404, "", url)
+
+    def test_echo_host_admits_nothing(self):
+        wid = self.watch(self.tenant(), "zane_walker")
+        wid2 = self.watch(self.tenant("B"), "zane_walker", watch_id="w_two_echo")
+        out = tracker_deep.run(fetch=self.echo_site)
+        self.assertEqual((out["watches"], out["admitted"], out["echo"]), (2, 0, ["leaksite.example"]))
+        self.assertEqual((self.leaks(wid), self.leaks(wid2)), ([], []))
+        controls = [u for u, _ in self.calls if u.startswith(SITE + "/video/xxx/") and "zane" not in u]
+        self.assertEqual(len(controls), 1)
+        self.assertNotIn(SITE + "/video/xxx/zanewalker01/", [u for u, _ in self.calls])
+
+    def test_id_routed_control_not_echo(self):
+        wid = self.watch(self.tenant(), "zane_walker")
+        hits = self.site(2)
+        real = self.fetch
+
+        def routed(url, headers=None):
+            if url.startswith(SITE + "/videos/") and "zane" not in url:
+                return 200, page("zane walker set (by id)"), url
+            return real(url, headers)
+        self.assertEqual(tracker_deep.run(fetch=routed)["echo"], [])
+        self.assertEqual([r["url"] for r in self.leaks(wid)], sorted(hits))
+
+    def test_mirror_subdomains_admit_once(self):
+        with open(tracker_lanes.MAP_FILE, "w", encoding="utf-8") as fh:
+            json.dump({h: {"method": "profile", "check_url": f"https://{h}/{{name}}/"}
+                       for h in ("aaa.thefap.net", "bbb.thefap.net")}, fh)
+        wid = self.watch(self.tenant(), "zane_walker")
+        for h in ("aaa.thefap.net", "bbb.thefap.net"):
+            self.web[f"https://{h}/zane_walker/"] = (200, page("Zane Walker", f"https://{h}/zanewalker-255625/"))
+            self.web[f"https://{h}/zanewalker-255625/"] = (200, page("Zanewalker leaks"))
+        tracker_deep.run(fetch=self.fetch)
+        self.assertEqual([r["url"] for r in self.leaks(wid)], ["https://aaa.thefap.net/zanewalker-255625/"])
+        self.assertNotIn("https://bbb.thefap.net/zanewalker-255625/", [u for u, _ in self.calls])
 
     def test_window(self):
         at = lambda s: datetime.fromisoformat(s).replace(tzinfo=timezone.utc)

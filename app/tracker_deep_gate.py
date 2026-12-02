@@ -9,7 +9,7 @@ feed path segment or a paginated URL is an echo / walk page, never a Leak; any o
 it must also answer live with the needle in its title / h1 / og:title."""
 import html as _html
 import re
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 import tracker_db  # noqa: F401  (tracker_judge -> tracker_db -> tracker_plan -> tracker_judge cycle)
 import tracker_judge
@@ -119,6 +119,27 @@ def content_gate(status, body, ns):
         return avail
     text = "".join(re.findall(r"[a-z0-9]+", page_text(body).lower()))
     return None if any(n in text for n in ns) else "no_proof"
+
+
+def control_url(url, ns, token):
+    """url with its identity needle (separators allowed: zane-walker) swapped for token, query dropped -> None when no
+    segment names a needle verbatim."""
+    p = urlsplit(url)
+    segs = p.path.split("/")
+    for i, seg in enumerate(segs):
+        for n in ns:
+            if seg_match(n, seg):
+                new = re.sub("[^a-z0-9]*".join(map(re.escape, n)), token, seg, count=1, flags=re.I)
+                if new != seg:
+                    segs[i] = new
+                    return urlunsplit((p.scheme, p.netloc, "/".join(segs), "", ""))
+    return None
+
+
+def echoed(status, body, token):
+    """A control fetch that answered live with the nonsense token in its title / h1 / og:title: the host builds a page
+    for any term, so its pages prove nothing."""
+    return rules.status_to_availability(status, body or "") == "live" and token in _alnum(page_text(body))
 
 
 def gate(url, ns, generated=frozenset(), status=None, body=None, mode=MODE):

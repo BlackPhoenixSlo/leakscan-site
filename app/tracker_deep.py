@@ -15,7 +15,10 @@ Sources, all through tracker_probe's pinned fetcher behind leak_crawler's per-ho
       same-host hrefs. Hosts that yielded go first (up to YIELD_SHARE of the budget), the rest rotate by cursor across
       nights; a host that answers blocked is skipped BLOCK_NIGHTS nights.
 A candidate href passes tracker_deep_gate.url_gate, is fetched once and passes content_gate (that fetch is also its first
-live probe), then tracker_judge.admit_hit(source registry_crawl). Caps: HOST_FETCH_MAX requests and HOST_ADMIT_MAX new
+live probe), then tracker_judge.admit_hit(source registry_crawl). Before a host's first candidate, one control fetch (the
+candidate with the needle swapped for a nonsense token) per host and night: a live page naming the token marks the host
+echo (it builds a page for any term) and nothing is admitted from it. Candidates dedupe per watch on the path under the
+registrable domain (mirror subdomains) and without a leading locale segment. Caps: HOST_FETCH_MAX requests and HOST_ADMIT_MAX new
 Leaks per host, WATCH_ADMIT_MAX per watch. Results of a host and the cursor commit together. The lane_state row reads ok,
 or failed when no request got an answer; no lane_day row (a weekly scan's state never depends on it)."""
 import collections
@@ -25,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import string
 import time
 from datetime import timedelta
 from urllib.parse import quote, urljoin, urlsplit
@@ -155,6 +159,17 @@ def _strip_locale(key):
     return f"{host}/{rest}" if rest and _LOCALE.fullmatch(first) else key
 
 
+def _mirror(key):
+    """url_key with its host cut to the registrable domain: akazukinbtc.thefap.net/x and condorm.thefap.net/x match."""
+    host, _, path = key.partition("/")
+    return f"{rules.registrable_domain(host) or host}/{path}"
+
+
+def _variants(key):
+    loc = _strip_locale(key)
+    return {key, loc, _mirror(key), _mirror(loc)}
+
+
 def _host(url):
     return (urlsplit(url).hostname or "").removeprefix("www.")
 
@@ -180,7 +195,7 @@ def _base(url):
 class Watch:
     """One watch's deep run; state is per instance, nothing module-global but the per-host throttle."""
 
-    def __init__(self, w, night, token, end, fetch, cursor, first):
+    def __init__(self, w, night, token, end, fetch, cursor, first, echo=None):
         self.w, self.wid, self.night, self.token, self.end, self.get = w, w["watch_id"], night, token, end, fetch
         self.ns, self.forms, self.cursor, self.first = gate.needles(w), forms(w), cursor, first
         self.requests = self.answered = self.queued = self.admitted = 0
@@ -188,8 +203,11 @@ class Watch:
         self.batch = []
         self.generated, self.seen = set(), set()
         self.host_new = collections.Counter()
+        self.echo = {} if echo is None else echo
         with tdb.db() as c:
             self.known = {r[0] for r in c.execute("SELECT url_key FROM leaks WHERE watch_id = ?", (self.wid,))}
+        for k in self.known:
+            self.seen |= _variants(k)
 
     def left(self):
         return not self.lost and self.queued < WATCH_ADMIT_MAX and time.monotonic() < self.end
@@ -207,14 +225,28 @@ class Watch:
     def made(self, url):
         k = rules.url_key(url)
         self.generated |= {k}
-        self.seen |= {k, _strip_locale(k)}
+        self.seen |= _variants(k)
 
     def fresh(self, url):
-        k = rules.url_key(url)
-        if k in self.known or k in self.seen or _strip_locale(k) in self.seen:
+        v = _variants(rules.url_key(url))
+        if v & self.seen:
             return False
-        self.seen |= {k, _strip_locale(k)}
+        self.seen |= v
         return True
+
+    def is_echo(self, label, url):
+        """Once per host and night (shared across watches): url with the needle swapped for a nonsense token; a live
+        answer naming the token marks the host echo and nothing is admitted from it."""
+        if label not in self.echo:
+            tok = "".join(secrets.choice(string.ascii_lowercase) for _ in range(10))
+            ctl = gate.control_url(url, self.ns, tok)
+            if ctl is None:
+                return False
+            st, body, _ = self.fetch(ctl)
+            self.echo[label] = gate.echoed(st, body, tok)
+            if self.echo[label]:
+                log(f"tracker deep echo host {label}")
+        return self.echo[label]
 
     def take(self, label, url, title, live):
         if self.host_new[label] >= HOST_ADMIT_MAX or self.queued >= WATCH_ADMIT_MAX:
@@ -249,14 +281,17 @@ class Watch:
         return True
 
     def walk(self, label, seeds):
-        """Fetch seeds, then same-host candidates (gate-passed hrefs) and their pages; -> 'blocked' | None."""
+        """Fetch seeds, then same-host candidates (gate-passed hrefs) and their pages; -> 'blocked' | 'echo' | None."""
         queue, fetched, pages = collections.deque((u, False) for u in seeds), 0, collections.Counter()
         for u in seeds:
             self.made(u)
         while queue and self.left() and fetched < HOST_FETCH_MAX and self.host_new[label] < HOST_ADMIT_MAX:
             url, cand = queue.popleft()
+            n = self.requests
+            if cand and self.is_echo(label, url):
+                return "echo"
             st, body, final = self.fetch(url)
-            fetched += 1
+            fetched += self.requests - n
             avail = rules.status_to_availability(st, body)
             if avail == "blocked" and fetched == 1 and not cand:
                 return "blocked"
@@ -264,6 +299,8 @@ class Watch:
                 if (final == url or self.fresh(final)) and not gate.gate(final, self.ns, self.generated, st, body):
                     self.take(label, final, rules.page_title(body) or None, True)
             elif final != url and self.fresh(final) and not gate.gate(final, self.ns, self.generated, st, body):
+                if self.is_echo(label, final):
+                    return "echo"
                 self.take(label, final, rules.page_title(body) or None, True)
             if avail != "live":
                 continue
@@ -395,7 +432,7 @@ def finish(wid, night, token, status, run, at=None):
     return True
 
 
-def run_watch(wid, night, token, end, fetch, budget_s, dmap):
+def run_watch(wid, night, token, end, fetch, budget_s, dmap, echo=None):
     with tdb.db() as c:
         w = c.execute("SELECT * FROM watches WHERE watch_id = ?", (wid,)).fetchone()
         prev = c.execute("SELECT cursor_json FROM deep_runs WHERE watch_id = ? AND night < ? ORDER BY night DESC LIMIT 1",
@@ -404,7 +441,7 @@ def run_watch(wid, night, token, end, fetch, budget_s, dmap):
     run, status = None, "failed"
     try:
         cursor = json.loads(prev[0]) if prev else {}
-        run = Watch(w, night, token, min(end, time.monotonic() + budget_s), fetch, cursor, first)
+        run = Watch(w, night, token, min(end, time.monotonic() + budget_s), fetch, cursor, first, echo)
         run.run(dmap, budget_s)
         status = "failed" if run.requests and not run.answered else "ok"
     except Exception as e:
@@ -437,17 +474,18 @@ def run(watch_ids=None, force=False, budget_s=None, fetch=None):
         per, fetch = budget_s or _int_env("TRACKER_DEEP_WATCH_S", WATCH_S), fetch or transport()
         with open(tracker_lanes.MAP_FILE, encoding="utf-8") as fh:
             dmap = json.load(fh)
-        out = {"night": night, "watches": 0, "requests": 0, "admitted": 0}
+        out, echo = {"night": night, "watches": 0, "requests": 0, "admitted": 0}, {}
         for wid in due(night, watch_ids):
             if time.monotonic() >= end:
                 break
             token = claim(wid, night, per + LEASE_PAD_S)
             if not token:
                 continue
-            r = run_watch(wid, night, token, end, fetch, per, dmap)
+            r = run_watch(wid, night, token, end, fetch, per, dmap, echo)
             out["watches"] += 1
             out["requests"] += r.requests if r else 0
             out["admitted"] += r.admitted if r else 0
+        out["echo"] = sorted(h for h, e in echo.items() if e)
         return out
     finally:
         lock.close()

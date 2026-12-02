@@ -416,7 +416,8 @@ Done 2026-11-08 (Cloudflare, DNS only; canonicals, sitemap, privacy on abolita.c
 - Nightly deep lane `registry_crawl` (`app/tracker_deep.py`, gate `app/tracker_deep_gate.py`): from `TRACKER_DEEP_AT` (20:00 UTC) to
   `TRACKER_DAILY_AT` the scheduler spawns one `nice -n 10 tracker_cli.py deep` child (`TRACKER_DEEP=0` = off); it crawls the detection
   map hosts, leakgallery's API and the watch's listing pages for every live seeded watch, `TRACKER_DEEP_WATCH_S` (200) seconds each,
-  and admits only hrefs read from fetched pages whose path names the creator and whose page title proves it. One `deep_runs` row
+  and admits only hrefs read from fetched pages whose path names the creator and whose page title proves it (a host that
+  answers a nonsense-name control URL with a page naming it is skipped for the night; mirror subdomains count once). One `deep_runs` row
   per watch and night is its claim. By hand: `python3 app/tracker_cli.py deep --force [--watch W] [--budget-s S]`.
 - Tests: `app/tests/test_tracker_api.py`, `test_tracker_seed.py`, `test_tracker_probe.py`, `test_tracker_purge.py`,
   `test_tracker_serp.py`, `test_tracker_judge.py`, `test_tracker_vendored.py`, `test_tracker_deep.py`.
