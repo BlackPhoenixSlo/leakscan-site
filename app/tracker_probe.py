@@ -14,6 +14,7 @@ import functools
 import http.client
 import ipaddress
 import os
+import re
 import socket
 import ssl
 import sys
@@ -31,7 +32,9 @@ PER_HOST = 8
 WORKERS = 16
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36")
+ACCEPT = "text/html,*/*;q=0.8"
 _REDIRECTS = (301, 302, 303, 307, 308)
+_CHARSET = re.compile(r"charset=[\"']?([\w.:-]+)", re.I)
 _LOCK = threading.Lock()
 _inflight = set()
 _override = None
@@ -67,6 +70,29 @@ def ip_ok(ip):
     if a.version == 6 and any(a in n for n in _NOT_GLOBAL6):
         return False
     return a.is_global and not a.is_multicast and str(a) not in _self_ips()
+
+
+@functools.lru_cache(maxsize=1)
+def _curl():
+    """-> (Curl, CurlInfo, CurlOpt, Chrome target, cffi ffi, lib) or None when curl_cffi is missing or can't impersonate. Imported on
+    first use, not with this module: curl_cffi's import lists every sys.path dir (test_e2e_reuse's reach check)."""
+    try:
+        from curl_cffi import Curl, CurlInfo, CurlOpt
+        from curl_cffi._wrapper import ffi, lib
+        from curl_cffi.requests.impersonate import DEFAULT_CHROME
+        c = Curl()
+        try:
+            if c.impersonate(DEFAULT_CHROME):
+                return None
+        finally:
+            c.close()
+        return Curl, CurlInfo, CurlOpt, DEFAULT_CHROME, ffi, lib
+    except Exception:
+        return None
+
+
+def backend():
+    return "curl_cffi" if _curl() else "stdlib"
 
 
 def _resolve(host, port):
@@ -124,16 +150,30 @@ class _HTTPS(_Killable, http.client.HTTPSConnection):
         self.sock.do_handshake()
 
 
+def _connect_to(ip, port):
+    """CONNECT_TO entry with empty host and port: every connection goes to the checked address, however libcurl parses
+    the URL's host (curl_cffi's setopt takes no slist for it, so _curl builds one)."""
+    return f"::{f'[{ip}]' if ':' in ip else ip}:{port}"
+
+
+class _Capped(Exception):
+    pass
+
+
 class Fetcher:
     """GET over http / https only, <= MAX_REDIRECTS redirects followed by hand, <= MAX_BODY bytes read, TOTAL_S in
     all. Every hop's host is resolved and each address checked (ip_ok) before connecting to the checked address;
     a refused hop, a bad scheme, too many redirects or any error -> (0, ""). Never raises. raw: the body as bytes
-    (b"" on a refusal) and `accept` as the Accept header; a body over max_body is a refusal instead of cut."""
+    (b"" on a refusal) and `accept` as the Accept header; a body over max_body is a refusal instead of cut.
+    backend curl_cffi (default when installed): Chrome's TLS fingerprint and header set, so only Referer, caller
+    headers and a non-default Accept are sent; every connect is pinned to the checked address (CURLOPT_CONNECT_TO) and the connected one
+    must equal it; no proxy, TLS verified, the decoded body capped."""
 
     def __init__(self, resolve=_resolve, allow=ip_ok, total=TOTAL_S, max_redirects=MAX_REDIRECTS, max_body=MAX_BODY,
-                 raw=False, accept="text/html,*/*;q=0.8"):
+                 raw=False, accept=ACCEPT, backend=None):
         self.resolve, self.allow, self.total = resolve, allow, total
         self.max_redirects, self.max_body, self.raw, self.accept = max_redirects, max_body, raw, accept
+        self.backend = "stdlib" if backend == "stdlib" or not _curl() else "curl_cffi"
 
     def __call__(self, url, referer=None):
         return self.get(url, referer)[:2]
@@ -143,6 +183,7 @@ class Fetcher:
         the origin (scheme, host, port), so a token header never reaches another host or plain http."""
         no = (0, b"" if self.raw else "", url)
         deadline = time.monotonic() + self.total
+        hop = self._curl if self.backend == "curl_cffi" else self._stdlib
         try:
             for _ in range(self.max_redirects + 1):
                 p = urlsplit(url)
@@ -155,41 +196,95 @@ class Fetcher:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return no
-                conn = (_HTTPS if p.scheme == "https" else _HTTP)(ips[0], p.hostname, port, left)
-                timer = threading.Timer(left, conn.kill)
-                timer.daemon = True
-                timer.start()
-                try:
-                    conn.request("GET", (p.path or "/") + (f"?{p.query}" if p.query else ""), headers={
-                        "User-Agent": UA, "Accept": self.accept, "Accept-Encoding": "identity",
-                        **({"Referer": referer} if referer else {}), **(headers or {})})
-                    r = conn.getresponse()
-                    if r.status in _REDIRECTS and r.getheader("Location"):
-                        url = urljoin(url, r.getheader("Location"))
-                        q = urlsplit(url)
-                        if (q.scheme, q.hostname, q.port) != (p.scheme, p.hostname, p.port):
-                            headers = None
-                        continue
-                    body = b""
-                    cap = self.max_body + 1 if self.raw else self.max_body
-                    while len(body) < cap:
-                        if time.monotonic() > deadline:
-                            return no
-                        chunk = r.read(min(65536, cap - len(body)))
-                        if not chunk:
-                            break
-                        body += chunk
-                    if conn.killed or len(body) > self.max_body:
-                        return no
+                extra = {**({"Referer": referer} if referer else {}), **(headers or {})}
+                r = hop(url, p, port, ips[0], extra, left, deadline)
+                if r is None:
+                    return no
+                status, loc, body, charset = r
+                if status in _REDIRECTS and loc:
+                    url = urljoin(url, loc)
+                    q = urlsplit(url)
+                    if (q.scheme, q.hostname, q.port) != (p.scheme, p.hostname, p.port):
+                        headers = None
+                    continue
+                if len(body) > self.max_body:
                     if self.raw:
-                        return r.status, body, url
-                    return r.status, body.decode(r.headers.get_content_charset() or "utf-8", "replace"), url
-                finally:
-                    timer.cancel()
-                    conn.close()
+                        return no
+                    body = body[:self.max_body]
+                if self.raw:
+                    return status, body, url
+                return status, body.decode(charset or "utf-8", "replace"), url
             return no
         except Exception:
             return no
+
+    def _stdlib(self, url, p, port, ip, extra, left, deadline):
+        conn = (_HTTPS if p.scheme == "https" else _HTTP)(ip, p.hostname, port, left)
+        timer = threading.Timer(left, conn.kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            conn.request("GET", (p.path or "/") + (f"?{p.query}" if p.query else ""), headers={
+                "User-Agent": UA, "Accept": self.accept, "Accept-Encoding": "identity", **extra})
+            r = conn.getresponse()
+            if r.status in _REDIRECTS and r.getheader("Location"):
+                return r.status, r.getheader("Location"), b"", None
+            body = b""
+            cap = self.max_body + 1 if self.raw else self.max_body
+            while len(body) < cap:
+                if time.monotonic() > deadline:
+                    return None
+                chunk = r.read(min(65536, cap - len(body)))
+                if not chunk:
+                    break
+                body += chunk
+            if conn.killed:
+                return None
+            return r.status, None, body, r.headers.get_content_charset()
+        finally:
+            timer.cancel()
+            conn.close()
+
+    def _curl(self, url, p, port, ip, extra, left, deadline):
+        """One hop on a fresh handle: no redirects followed, no env proxy, http / https only, connect pinned to ip."""
+        curl, info, opt, target, ffi, lib = _curl()
+        c, buf, cap = curl(), bytearray(), self.max_body + 1
+        pin = lib.curl_slist_append(ffi.NULL, _connect_to(ip, port).encode())
+
+        def write(chunk):
+            buf.extend(chunk[:cap - len(buf)])
+            if len(buf) >= cap:
+                raise _Capped
+            return len(chunk)
+
+        hdrs = {**({"Accept": self.accept} if self.accept != ACCEPT else {}), **extra}
+        try:
+            c.setopt(opt.ACCEPT_ENCODING, b"gzip, deflate, br")
+            if c.impersonate(target):
+                return None
+            for o, v in ((opt.URL, url), (opt.FOLLOWLOCATION, 0), (opt.PROTOCOLS_STR, "http,https"),
+                         (opt.REDIR_PROTOCOLS_STR, "http,https"), (opt.PROXY, ""), (opt.NOPROXY, "*"), (opt.NOSIGNAL, 1),
+                         (opt.TIMEOUT_MS, max(1, int(left * 1000))), (opt.WRITEFUNCTION, write)):
+                c.setopt(o, v)
+            if lib._curl_easy_setopt(c._curl, opt.CONNECT_TO, pin):
+                return None
+            if hdrs:
+                c.setopt(opt.HTTPHEADER, [f"{k}: {v}".encode() for k, v in hdrs.items()])
+            try:
+                c.perform()
+            except Exception:
+                if len(buf) < cap:
+                    return None
+            if time.monotonic() > deadline or ipaddress.ip_address(c.getinfo(info.PRIMARY_IP).decode()) != \
+                    ipaddress.ip_address(ip):
+                return None
+            status = c.getinfo(info.RESPONSE_CODE)
+            loc = c.getinfo(info.REDIRECT_URL).decode() if status in _REDIRECTS else None
+            m = _CHARSET.search(c.getinfo(info.CONTENT_TYPE).decode("latin-1"))
+            return status, loc, bytes(buf), m and m.group(1)
+        finally:
+            c.close()
+            lib.curl_slist_free_all(pin)
 
 
 def set_fetcher(fn):
