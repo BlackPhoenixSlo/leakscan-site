@@ -9,7 +9,7 @@
   // While ADS_ID is '' this file does nothing: no network, no banner, no cookies, no storage.
   const ADS_ID = 'AW-16768329427';   // manager account's conversion tracker, not the Google tag's AW-18562652989
   const LABEL_SCAN = 'aLXICLefyMQdENPN4bs-';      // "Free scan finished"
-  const LABEL_CONTACT = '';                       // "Contact": not created in Ads yet
+  const LABEL_CONTACT = '5O_mCJmpzsQdENPN4bs-';   // "Contact"
 
   // In a frame (the mini player's video/) the top page does the counting and the asking.
   if (!ADS_ID || window.top !== window) return;
