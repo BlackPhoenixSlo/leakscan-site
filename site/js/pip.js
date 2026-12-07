@@ -41,7 +41,13 @@
 // while off-screen / hidden. Nothing stored: every page load (reload, new page) starts on the home spot at default size.
 (function () {
   'use strict';
-  var me = document.currentScript, q = new URLSearchParams(location.search);
+  var me = document.currentScript, q = new URLSearchParams(location.search), noface = false;
+  try { noface = sessionStorage.getItem('abolita.noface') === '1'; } catch (e) {}
+  if (noface) {   // came from /pro/ (no video, no photo of Jaka there): keep it so on every page of this tab
+    var hide = function () { document.querySelectorAll('img[src$="jaka.webp"]').forEach(function (i) { i.remove(); }); };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hide); else hide();
+    return;
+  }
   if (!me || q.get('pip') === '0' || !('PointerEvent' in window) || !('IntersectionObserver' in window)) return;
   var auto = me.getAttribute('data-pip-auto') || '', forced = q.get('pip') === '1';
   if (!forced && !auto) return;

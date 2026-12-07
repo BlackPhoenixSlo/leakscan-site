@@ -37,6 +37,7 @@
 // js/pip.js takes the still over when it mounts. Styled in css/pip.css (.pip-still).
 (function () {
   var q = new URLSearchParams(location.search), W = innerWidth, w, e;
+  try { if (sessionStorage.getItem('abolita.noface') === '1') return; } catch (x) {}
   if (W < 360 || W >= 720 || q.get('pip') === '0' || !/^[A-Za-z0-9_-]{1,64}$/.test(q.get('r') || '') || !('PointerEvent' in window) || !('IntersectionObserver' in window)) return;
   w = Math.round(Math.min(320, W * 0.45));
   e = document.createElement('div');

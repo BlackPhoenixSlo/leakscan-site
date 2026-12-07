@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <title>og image source</title>
 <!-- Source for site/assets/og-jack.jpg (1200x630). Render: python3 tools/make_icons.py
-     Photo: tools/og-jack-src.jpg = frame 44 (1.47 s, "it's me") of the original take, crop x0-846 y51-859. -->
+     Photo: tools/og-jack-src.jpg = frame 44 (1.47 s, "it's me") of the original take, crop x0-846 y51-859.
+     ?pro: no photo -> site/assets/og-pro.jpg (/pro/ link previews). -->
 <style>
 * { box-sizing: border-box; margin: 0; }
 html, body { width: 1200px; height: 630px; }
@@ -17,7 +18,11 @@ body::before { content: ""; position: absolute; right: -220px; top: -240px; widt
 h1 { font: 600 66px/1.06 "Iowan Old Style", Palatino, Georgia, serif; letter-spacing: -.02em; margin-top: 40px; text-wrap: balance; }
 h1 em { color: #a8431c; }
 p { margin-top: 30px; font-size: 26px; white-space: nowrap; font-weight: 500; color: #5c5248; }
+.pro .photo { display: none; }
+.pro .copy { left: 96px; right: 96px; }
+.pro h1 { font-size: 78px; }
 </style>
+<script>if (location.search === "?pro") document.documentElement.className = "pro";</script>
 </head>
 <body>
   <img class="photo" src="og-jack-src.jpg" alt="">

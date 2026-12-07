@@ -320,6 +320,7 @@ strong { font-weight: 600; }
 .why-letter { display: grid; grid-template-columns: 72px minmax(0, 1fr); column-gap: 20px; align-items: center; }   /* the portrait inline with the h2 */
 .why-letter h2 { max-width: none; margin: 0; }
 @media (min-width: 960px) { .why-letter h2 { white-space: nowrap; } }
+.why-letter.no-portrait { display: block; }
 .why-letter p { grid-column: 1 / -1; max-width: 36em; margin: 18px 0 0; }
 .why-rules { list-style: none; margin: 0; padding: 0; }
 .why-rules li { padding: 12px 0; border-top: 1px solid var(--line); }
