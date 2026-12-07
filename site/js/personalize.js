@@ -258,9 +258,10 @@
     // found" pill are marked (report-row-*, scan-row-*, scan-count) but stay the illustration: no invented statuses.
     each($$('[data-p="report-handle"]'), function (el) { text(el, '@' + m.handle); });
     each($$('[data-p="scan-handle"]'), function (el) { text(el, m.handle + ' nude leaks'); });   // the #free phone's Google query
-    var demo = 'showcase/?r=' + encodeURIComponent(m.slug);
+    var slugQ = '?r=' + encodeURIComponent(m.slug);
     each($$('[data-p="demo"]'), function (el) {
       var k = el.tagName === 'IFRAME' ? (el.getAttribute('src') ? 'src' : 'data-src') : 'href';   // frame not started yet: main.js loads data-src
+      var demo = (el.getAttribute(k) || 'showcase/').split('?')[0] + slugQ;   // its own relative base: showcase/ at /, ../showcase/ at /pro/
       if (el.getAttribute(k) !== demo) el.setAttribute(k, demo);
       if (el.tagName === 'IFRAME') { if (k === 'src') el.setAttribute('data-src', demo); keepSlug(el); }
     });
