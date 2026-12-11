@@ -7,6 +7,8 @@ stdlib only. `serve(handler, path)` answers GET/HEAD (public_app routes only tho
   - html / js / css: `Cache-Control: no-cache` (+ Last-Modified, If-Modified-Since → 304: a deploy reaches returning
     visitors at once, script tags carry no version); other assets: `public, max-age=86400`
   - one `Range: bytes=a-b` → 206 (+ Accept-Ranges): Safari plays <video> only with it, and seeking needs it
+  - `X-Robots-Tag: noindex, nofollow` on /scan/ and any `?r=` URL: they show one creator's scan result (a client
+    sent one such link, it reached a Google DMCA filing 2026-12-10); the header holds even if the meta tag goes
 Returns False only when SITE_DIR is missing (caller falls back to its own routes).
 """
 import email.utils
@@ -80,7 +82,7 @@ def _range(h, size):
     return (start, end) if start <= end and start < size else False
 
 
-def _send(h, code, full, cache):
+def _send(h, code, full, cache, extra=None):
     ctype = TYPES.get(os.path.splitext(full)[1].lower(), "application/octet-stream")
     size, mtime = os.path.getsize(full), int(os.path.getmtime(full))
     try:
@@ -104,6 +106,8 @@ def _send(h, code, full, cache):
         h.send_header("Cache-Control", cache)
         h.send_header("Last-Modified", email.utils.formatdate(mtime, usegmt=True))
         h.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra or {}).items():
+            h.send_header(k, v)
         h.end_headers()
         if h.command != "HEAD":
             with open(full, "rb") as fh:
@@ -134,6 +138,13 @@ def _plain(h, code, msg, extra=None):
         pass
 
 
+NOINDEX = {"X-Robots-Tag": "noindex, nofollow"}
+
+
+def _personal(h, path):
+    return path.startswith("/scan/") or "r" in urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
+
+
 def serve(h, path):
     if not enabled():
         return False
@@ -142,7 +153,8 @@ def serve(h, path):
         q = urllib.parse.urlsplit(h.path).query
         _plain(h, 301, "Moved", {"Location": redirect + ("?" + q if q else "")})
     elif full:
-        _send(h, 200, full, "no-cache" if full.endswith((".html", ".js", ".css")) else "public, max-age=86400")
+        _send(h, 200, full, "no-cache" if full.endswith((".html", ".js", ".css")) else "public, max-age=86400",
+              NOINDEX if _personal(h, path) else None)
     elif os.path.isfile(os.path.join(SITE_DIR, "404.html")):
         _send(h, 404, os.path.join(SITE_DIR, "404.html"), "no-cache")
     else:
