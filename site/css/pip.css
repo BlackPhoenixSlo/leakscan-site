@@ -78,22 +78,23 @@
 .pip-card-n { color: var(--muted); font-size: .82rem; }
 @media (prefers-reduced-motion: reduce) { .pip.on.closing, .pip.on.closing.tucked, .pip-card, .pip-card.on, .pip-push { transition: none; } }
 /* js/reviews.js: two half-circle review video bubbles on the left edge; click expands and plays with sound + Get my scan CTA. */
-.rev-dock { position: fixed; left: 0; top: 52%; z-index: 43; display: flex; flex-direction: column; gap: 14px;
+.rev-dock { position: fixed; left: 0; top: 52%; z-index: 43; display: flex; flex-direction: column; gap: 18px;
   transform: translateY(-50%); pointer-events: none; }
-.rev-btn { pointer-events: auto; position: relative; display: block; width: 42px; height: 76px; padding: 0;
-  border: 2px solid var(--blush, #f2b8d2); border-left: 0; border-radius: 0 38px 38px 0; overflow: hidden;
+.rev-btn { pointer-events: auto; position: relative; display: block; width: 56px; height: 100px; padding: 0;
+  border: 2px solid var(--blush, #f2b8d2); border-left: 0; border-radius: 0 50px 50px 0; overflow: hidden;
   background: #141519; box-shadow: 0 6px 20px rgb(0 0 0 / .42); cursor: pointer;
   transition: width .2s cubic-bezier(.2, .8, .2, 1), box-shadow .2s ease; }
-.rev-btn img { position: absolute; right: 0; top: 50%; width: 76px; height: 76px; transform: translateY(-50%);
+.rev-btn img { position: absolute; right: 0; top: 50%; width: 100px; height: 100px; transform: translateY(-50%);
   object-fit: cover; object-position: center 22%; pointer-events: none; }
 .rev-play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   background: rgb(0 0 0 / .22); color: #fff; pointer-events: none; }
-.rev-play svg { width: 16px; height: 16px; fill: currentColor; filter: drop-shadow(0 1px 3px rgb(0 0 0 / .85)); }
+.rev-play svg { width: 20px; height: 20px; fill: currentColor; filter: drop-shadow(0 1px 3px rgb(0 0 0 / .85)); }
 @media (hover: hover) {
-  .rev-btn:hover { width: 52px; box-shadow: 0 8px 24px rgb(0 0 0 / .55); }
+  .rev-btn:hover { width: 68px; box-shadow: 0 8px 24px rgb(0 0 0 / .55); }
 }
 .rev-btn:focus-visible, .rev-card :focus-visible { outline: 3px solid #2f80ff; outline-offset: -3px; }
 @media (max-width: 719px) {
+  .rev-dock { gap: 14px; }
   .rev-btn { width: 36px; height: 66px; border-radius: 0 33px 33px 0; }
   .rev-btn img { width: 66px; height: 66px; }
   .rev-play svg { width: 14px; height: 14px; }
