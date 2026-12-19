@@ -38,5 +38,6 @@
   ffmpeg). `site/assets/demo/` holds `top.webp`, a screenshot of the demo site's top (`site/showcase/`, the photos above), the
   phone still that opens the demo full screen. Everything else on the landing pages is CSS/SVG drawn for this site (device mockups, gradient thumbnails). Google's name and colours appear only inside illustrative mockups.
 - **Video**: `site/video/` ships Jack's own recording (one 56.9 s take, his face and voice, no stock footage):
-  `jack.webm` (VP9) + `jack.mp4` (H.264), and `transcript.json` (his words, transcribed locally; see `site/video/CUES.md`).
+  `jack.webm` (VP9) + `jack.mp4` (H.264), and `transcript.json` (his words, transcribed locally; see `site/video/CUES.md`),
+  plus two client video reviews (`review-1.webm`/`.mp4`, `review-2.webm`/`.mp4`, and their cropped WebP posters) supplied by the client.
   The link-preview image in `site/assets/` (`og-jack.jpg`, from `tools/og.html`) uses one frame of that same take (1.47 s).

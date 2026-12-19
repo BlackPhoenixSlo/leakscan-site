@@ -1,0 +1,76 @@
+/* js/reviews.js: two half-circle review video bubbles on the left edge; click expands and plays with sound + Get my scan CTA. */
+.rev-dock { position: fixed; left: 0; top: 52%; z-index: 43; display: flex; flex-direction: column; gap: 14px;
+  transform: translateY(-50%); pointer-events: none; }
+.rev-btn { pointer-events: auto; position: relative; display: block; width: 42px; height: 76px; padding: 0;
+  border: 2px solid var(--blush, #f2b8d2); border-left: 0; border-radius: 0 38px 38px 0; overflow: hidden;
+  background: #141519; box-shadow: 0 6px 20px rgb(0 0 0 / .42); cursor: pointer;
+  transition: width .2s cubic-bezier(.2, .8, .2, 1), box-shadow .2s ease; }
+.rev-btn img { position: absolute; right: 0; top: 50%; width: 76px; height: 76px; transform: translateY(-50%);
+  object-fit: cover; object-position: center 22%; pointer-events: none; }
+.rev-play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: rgb(0 0 0 / .22); color: #fff; pointer-events: none; }
+.rev-play svg { width: 16px; height: 16px; fill: currentColor; filter: drop-shadow(0 1px 3px rgb(0 0 0 / .85)); }
+@media (hover: hover) {
+  .rev-btn:hover { width: 52px; box-shadow: 0 8px 24px rgb(0 0 0 / .55); }
+}
+.rev-btn:focus-visible, .rev-card :focus-visible { outline: 3px solid #2f80ff; outline-offset: -3px; }
+@media (max-width: 719px) {
+  .rev-btn { width: 36px; height: 66px; border-radius: 0 33px 33px 0; }
+  .rev-btn img { width: 66px; height: 66px; }
+  .rev-play svg { width: 14px; height: 14px; }
+}
+
+.rev-modal { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center;
+  padding: 16px; background: rgb(0 0 0 / .74); opacity: 0; visibility: hidden;
+  transition: opacity .22s ease, visibility 0s linear .22s; }
+.rev-modal.on { opacity: 1; visibility: visible; transition: opacity .22s ease, visibility 0s; }
+.rev-card { width: min(720px, 100%); max-height: calc(100dvh - 32px); display: flex; flex-direction: column;
+  border-radius: 16px; overflow: hidden; background: #16181c; color: #f4e9ef;
+  box-shadow: 0 20px 60px rgb(0 0 0 / .6), 0 0 0 1px rgb(255 255 255 / .12);
+  transform: translateX(-28px) scale(.84); transition: transform .28s cubic-bezier(.2, .8, .2, 1); }
+.rev-modal.on .rev-card { transform: translateX(0) scale(1); }
+
+.rev-stage { position: relative; width: 100%; aspect-ratio: 848 / 464; max-height: 62dvh; background: #000; }
+.rev-video { display: block; width: 100%; height: 100%; object-fit: contain; cursor: pointer; }
+.rev-x { position: absolute; right: 0; top: 0; z-index: 1; display: flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; padding: 0; border: 0; border-radius: 0 0 0 10px;
+  background: rgb(0 0 0 / .5); color: #fff; cursor: pointer; }
+.rev-x svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2.6;
+  stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 2px rgb(0 0 0 / .8)); }
+@media (hover: hover) { .rev-x:hover { background: rgb(0 0 0 / .75); } }
+
+.rev-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; background: #16181c; }
+.rev-ctl { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; padding: 0;
+  border: 0; border-radius: 9px; background: transparent; color: #d8dadf; cursor: pointer; }
+.rev-ctl svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.rev-pp .rev-i-pause, .rev-card.paused .rev-pp .rev-i-play { display: block; }
+.rev-pp .rev-i-play, .rev-card.paused .rev-pp .rev-i-pause { display: none; }
+.rev-card.muted .rev-snd { background: #ffd400; color: #000; }
+@media (hover: hover) {
+  .rev-ctl:hover { background: rgb(255 255 255 / .12); color: #fff; }
+  .rev-card.muted .rev-snd:hover { background: #ffe14d; color: #000; }
+}
+
+.rev-sw { display: flex; align-items: center; gap: 6px; margin-left: 4px; }
+.rev-tab { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px 0 4px;
+  border: 1px solid rgb(255 255 255 / .16); border-radius: 999px; background: transparent; color: #c9afbe;
+  font: 600 .82rem var(--sans, system-ui, sans-serif); cursor: pointer; }
+.rev-tab img { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; object-position: center 22%; }
+.rev-tab[aria-pressed="true"] { border-color: var(--blush, #f2b8d2); background: rgb(242 184 210 / .16); color: #fff; }
+@media (hover: hover) { .rev-tab:hover { border-color: var(--blush, #f2b8d2); color: #fff; } }
+
+.rev-cta { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 40px; padding: 0 16px; border: 0; border-radius: var(--radius-sm, 6px);
+  background: var(--blush, #f2b8d2); color: var(--on-blush, #2b0f20);
+  font: 700 .95rem var(--sans, system-ui, sans-serif); text-decoration: none; cursor: pointer; }
+.rev-cta svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2.2;
+  stroke-linecap: round; stroke-linejoin: round; }
+@media (hover: hover) { .rev-cta:hover { background: #f8cfe0; } }
+@media (max-width: 559px) {
+  .rev-cta { flex: 1 0 100%; margin-left: 0; height: 46px; font-size: 1rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rev-btn, .rev-modal, .rev-card { transition: none; }
+}
