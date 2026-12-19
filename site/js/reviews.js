@@ -68,50 +68,8 @@
     sync();
   }
 
-  function open(idx, btn) {
-    opener = btn || document.activeElement;
-    modal.classList.add('on');
-    modal.removeAttribute('inert');
-    loadAndPlay(idx);
-    card.querySelector('.rev-x').focus();
-  }
-
-  function close() {
-    if (!modal.classList.contains('on')) return;
-    video.pause();
-    modal.classList.remove('on');
-    modal.setAttribute('inert', '');
-    if (opener && opener.focus) opener.focus();
-  }
-
-  function goScan() {
-    close();
-    var form = document.getElementById('scan');
-    if (form) {
-      form.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      var inp = form.querySelector('input[name="h"], input[type="text"]');
-      if (inp) setTimeout(function () { inp.focus({ preventScroll: true }); }, 250);
-    } else {
-      location.href = new URL('#scan', SITE).href;
-    }
-  }
-
-  function mount() {
-    dock = document.createElement('div');
-    dock.className = 'rev-dock';
-    dock.setAttribute('role', 'region');
-    dock.setAttribute('aria-label', 'Client video reviews');
-
-    ITEMS.forEach(function (item, idx) {
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'rev-btn';
-      b.setAttribute('aria-label', 'Watch ' + item.label);
-      b.innerHTML = '<img src="' + new URL(item.poster, VIDEO).href + '" alt="" width="240" height="240" loading="lazy" decoding="async"><span class="rev-play">' + I.play + '</span>';
-      b.addEventListener('click', function () { open(idx, b); });
-      dock.appendChild(b);
-    });
-
+  function ensureModal() {
+    if (modal) return;
     modal = document.createElement('div');
     modal.className = 'rev-modal';
     modal.setAttribute('role', 'dialog');
@@ -166,10 +124,57 @@
     modal.querySelector('.rev-x').addEventListener('click', close);
     modal.querySelector('.rev-cta').addEventListener('click', goScan);
     modal.addEventListener('click', function (e) { if (e.target === modal) close(); });
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && modal.classList.contains('on')) close(); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && modal && modal.classList.contains('on')) close(); });
+    document.body.appendChild(modal);
+    void modal.offsetWidth;
+  }
+
+  function open(idx, btn) {
+    ensureModal();
+    opener = btn || document.activeElement;
+    modal.classList.add('on');
+    modal.removeAttribute('inert');
+    loadAndPlay(idx);
+    card.querySelector('.rev-x').focus();
+  }
+
+  function close() {
+    if (!modal || !modal.classList.contains('on')) return;
+    video.pause();
+    modal.classList.remove('on');
+    modal.setAttribute('inert', '');
+    if (opener && opener.focus) opener.focus();
+  }
+
+  function goScan() {
+    close();
+    var form = document.getElementById('scan');
+    if (form) {
+      form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      var inp = form.querySelector('input[name="h"], input[type="text"]');
+      if (inp) setTimeout(function () { inp.focus({ preventScroll: true }); }, 250);
+    } else {
+      location.href = new URL('#scan', SITE).href;
+    }
+  }
+
+  function mount() {
+    dock = document.createElement('div');
+    dock.className = 'rev-dock';
+    dock.setAttribute('role', 'region');
+    dock.setAttribute('aria-label', 'Client video reviews');
+
+    ITEMS.forEach(function (item, idx) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'rev-btn';
+      b.setAttribute('aria-label', 'Watch ' + item.label);
+      b.innerHTML = '<img src="' + new URL(item.poster, VIDEO).href + '" alt="" width="240" height="240" loading="lazy" decoding="async"><span class="rev-play">' + I.play + '</span>';
+      b.addEventListener('click', function () { open(idx, b); });
+      dock.appendChild(b);
+    });
 
     document.body.appendChild(dock);
-    document.body.appendChild(modal);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
