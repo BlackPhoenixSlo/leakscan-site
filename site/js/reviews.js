@@ -177,6 +177,6 @@
     document.body.appendChild(dock);
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
-  else mount();
+  if (document.readyState === 'complete') mount();
+  else addEventListener('load', mount, { once: true });
 })();
