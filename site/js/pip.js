@@ -48,6 +48,108 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hide); else hide();
     return;
   }
+  if (me && me.hasAttribute('data-reviews')) (function () {
+    var REV = new URL('../reviews/', me.src), SITE = new URL('../', me.src);
+    var ITEMS = [
+      { label: 'Review 1', webm: 'review-1.webm', mp4: 'review-1.mp4', poster: 'review-1-poster.webp' },
+      { label: 'Review 2', webm: 'review-2.webm', mp4: 'review-2.mp4', poster: 'review-2-poster.webp' }
+    ];
+    var Svg = function (d, c) { return '<svg' + (c ? ' class="' + c + '"' : '') + ' viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + d + '</svg>'; };
+    var Ic = {
+      play: Svg('<path d="M7 4v16l13-8z"/>'),
+      x: Svg('<path d="M18 6 6 18M6 6l12 12"/>'),
+      pp: Svg('<path d="M7 4v16l13-8z" fill="currentColor"/>', 'rev-i-play') + Svg('<path d="M8 5v14M16 5v14"/>', 'rev-i-pause'),
+      off: Svg('<path d="M11 5 6 9H2v6h4l5 4zM22 9l-6 6M16 9l6 6"/>'),
+      on: Svg('<path d="M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>'),
+      scan: Svg('<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/><path d="m16 16-1.9-1.9"/>')
+    };
+    var modal, rcard, rv, rpp, rsnd, rtabs = [], active = -1, opener = null;
+    function pauseOthers() {
+      document.querySelectorAll('video').forEach(function (v) { if (v !== rv && !v.paused) v.pause(); });
+      document.querySelectorAll('.pip iframe').forEach(function (f) {
+        try { var v = f.contentDocument && f.contentDocument.querySelector('video'); if (v && !v.paused) v.pause(); } catch (e) {}
+      });
+    }
+    function rsync() {
+      if (!rv) return;
+      rcard.classList.toggle('paused', rv.paused);
+      rcard.classList.toggle('muted', rv.muted);
+      rpp.setAttribute('aria-label', rv.paused ? 'Play' : 'Pause');
+      rsnd.innerHTML = rv.muted ? Ic.off : Ic.on;
+      rsnd.setAttribute('aria-label', rv.muted ? 'Turn the sound on' : 'Mute');
+    }
+    function loadPlay(idx) {
+      var it = ITEMS[idx];
+      if (!it) return;
+      active = idx;
+      rtabs.forEach(function (t, i) { t.setAttribute('aria-pressed', i === idx ? 'true' : 'false'); });
+      pauseOthers();
+      rv.pause();
+      rv.innerHTML = '';
+      [['webm', 'video/webm'], ['mp4', 'video/mp4']].forEach(function (pair) {
+        var s = document.createElement('source'); s.src = new URL(it[pair[0]], REV).href; s.type = pair[1]; rv.appendChild(s);
+      });
+      rv.poster = new URL(it.poster, REV).href;
+      rv.muted = false;
+      rv.load();
+      var p = rv.play();
+      if (p && p.catch) p.catch(function () { rv.muted = true; var p2 = rv.play(); if (p2 && p2.catch) p2.catch(rsync); rsync(); });
+      rsync();
+    }
+    function closeRev() {
+      if (!modal || !modal.classList.contains('on')) return;
+      rv.pause(); modal.classList.remove('on'); modal.setAttribute('inert', '');
+      if (opener && opener.focus) opener.focus();
+    }
+    function ensureModal() {
+      if (modal) return;
+      modal = document.createElement('div');
+      modal.className = 'rev-modal'; modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-label', 'Client video review'); modal.setAttribute('inert', '');
+      modal.innerHTML = '<div class="rev-card"><div class="rev-stage"><video class="rev-video" playsinline preload="none"></video>' +
+        '<button class="rev-x" type="button" aria-label="Close review">' + Ic.x + '</button></div>' +
+        '<div class="rev-bar"><button class="rev-ctl rev-pp" type="button" aria-label="Pause">' + Ic.pp + '</button>' +
+        '<button class="rev-ctl rev-snd" type="button" aria-label="Mute">' + Ic.on + '</button><div class="rev-sw"></div>' +
+        '<button class="rev-cta" type="button">' + Ic.scan + '<span>Get my scan</span></button></div></div>';
+      rcard = modal.querySelector('.rev-card'); rv = modal.querySelector('.rev-video');
+      rpp = modal.querySelector('.rev-pp'); rsnd = modal.querySelector('.rev-snd');
+      var sw = modal.querySelector('.rev-sw');
+      ITEMS.forEach(function (it, idx) {
+        var t = document.createElement('button'); t.type = 'button'; t.className = 'rev-tab'; t.setAttribute('aria-pressed', 'false');
+        t.innerHTML = '<img src="' + new URL(it.poster, REV).href + '" alt="" width="24" height="24" loading="lazy" decoding="async"><span>' + it.label + '</span>';
+        t.addEventListener('click', function () { if (active !== idx) loadPlay(idx); });
+        sw.appendChild(t); rtabs.push(t);
+      });
+      ['play', 'pause', 'volumechange', 'ended'].forEach(function (ev) { rv.addEventListener(ev, rsync); });
+      var tog = function () { if (rv.paused) { var p = rv.play(); if (p && p.catch) p.catch(rsync); } else rv.pause(); };
+      rv.addEventListener('click', tog); rpp.addEventListener('click', tog);
+      rsnd.addEventListener('click', function () { rv.muted = !rv.muted; if (!rv.muted && rv.paused) { var p = rv.play(); if (p && p.catch) p.catch(rsync); } rsync(); });
+      modal.querySelector('.rev-x').addEventListener('click', closeRev);
+      modal.querySelector('.rev-cta').addEventListener('click', function () {
+        closeRev();
+        var f = document.getElementById('scan');
+        if (f) { f.scrollIntoView({ behavior: 'smooth', block: 'center' }); var i = f.querySelector('input[name="h"], input[type="text"]'); if (i) setTimeout(function () { i.focus({ preventScroll: true }); }, 250); }
+        else location.href = new URL('#scan', SITE).href;
+      });
+      modal.addEventListener('click', function (e) { if (e.target === modal) closeRev(); });
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && modal && modal.classList.contains('on')) closeRev(); });
+      document.body.appendChild(modal);
+      void modal.offsetWidth;
+    }
+    function mountRev() {
+      var dock = document.createElement('div');
+      dock.className = 'rev-dock'; dock.setAttribute('role', 'region'); dock.setAttribute('aria-label', 'Client video reviews');
+      ITEMS.forEach(function (it, idx) {
+        var b = document.createElement('button'); b.type = 'button'; b.className = 'rev-btn'; b.setAttribute('aria-label', 'Watch ' + it.label);
+        b.innerHTML = '<img src="' + new URL(it.poster, REV).href + '" alt="" width="240" height="240" loading="lazy" decoding="async"><span class="rev-play">' + Ic.play + '</span>';
+        b.addEventListener('click', function () { ensureModal(); opener = b; modal.classList.add('on'); modal.removeAttribute('inert'); loadPlay(idx); rcard.querySelector('.rev-x').focus(); });
+        dock.appendChild(b);
+      });
+      document.body.appendChild(dock);
+    }
+    var sched = function () { setTimeout(mountRev, 1500); };
+    if (document.readyState === 'complete') sched(); else addEventListener('load', sched, { once: true });
+  })();
   if (!me || q.get('pip') === '0' || !('PointerEvent' in window) || !('IntersectionObserver' in window)) return;
   var auto = me.getAttribute('data-pip-auto') || '', forced = q.get('pip') === '1';
   if (!forced && !auto) return;

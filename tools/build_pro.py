@@ -22,9 +22,7 @@ def sub1(pat, rep, s, flags=0):
 def build():
     s = SRC.read_text(encoding="utf-8")
     s = sub1(r'<link rel="stylesheet" href="css/pip.css">\n', "", s)
-    s = sub1(r'<link rel="stylesheet" href="css/reviews.css">\n', "", s)
     s = sub1(r'<script src="js/pip.js"[^>]*></script>\n', "", s)
-    s = sub1(r'<script src="js/reviews.js"[^>]*></script>\n', "", s)
     s = sub1(r"<script>\n// Jack's still in the first paint.*?</script>\n", "", s, re.S)
     s = sub1(r'\s*<img src="assets/jaka.webp"[^>]*>', "", s)
     s = sub1(r'\s*<img class="why-portrait"[^>]*>', "", s)
@@ -38,7 +36,7 @@ def build():
              "<script>document.documentElement.classList.add('js');try{sessionStorage.setItem('abolita.noface','1')}catch(e){}</script>", s)
     # page moves one level down: relative URLs get ../ (fragments, ./, absolute and scheme URLs stay)
     s = re.sub(r'\b(href|src|data-src|poster)="(?![#./]|[a-z]+:)([^"]+)"', r'\1="../\2"', s)
-    if "jaka.webp" in s or "og-jack" in s or "pip.js" in s or "reviews.js" in s:
+    if "jaka.webp" in s or "og-jack" in s or "pip.js" in s:
         sys.exit("build_pro: a face / video reference survived")
     return s
 
