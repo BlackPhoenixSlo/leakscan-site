@@ -4,7 +4,7 @@
   if (!me) return;
   try { if (sessionStorage.getItem('abolita.noface') === '1') return; } catch (e) {}
 
-  var VIDEO = new URL('../video/', me.src);
+  var VIDEO = new URL('../reviews/', me.src);
   var SITE = new URL('../', me.src);
   var ITEMS = [
     { id: 'review-1', label: 'Review 1', webm: 'review-1.webm', mp4: 'review-1.mp4', poster: 'review-1-poster.webp' },
