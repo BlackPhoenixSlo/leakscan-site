@@ -114,7 +114,7 @@ class LandingChat(unittest.TestCase):
         msgs = self.llm_messages()
         self.assertEqual(msgs[0], {"role": "system", "content": chat_proxy.LANDING_SYSTEM_PROMPT})
         self.assertIn("Section anchor list", msgs[1]["content"])        # kb_landing.md content
-        self.assertIn("€250/month or €500 one-time", msgs[1]["content"])
+        self.assertIn("€400/month or €500 one-time", msgs[1]["content"])
         self.assertNotIn('"domains"', msgs[1]["content"])               # not the scan-app kb.json
         self.assertEqual(msgs[-1], self.Q[0])
 
@@ -127,7 +127,7 @@ class LandingChat(unittest.TestCase):
         toks = [json.loads(d) for e, d in ev if e == "token"]
         self.assertGreaterEqual(len(toks), 2)
         text = "".join(toks)
-        self.assertIn("€250/month or €500 one-time", text)
+        self.assertIn("€400/month or €500 one-time", text)
         self.assertIn("\n", text)                                       # JSON-encoded newline survives
         self.assertIn("[Pricing](#pricing)", text)
         self.assertNotIn("failed", [e for e, _ in ev])
@@ -208,7 +208,7 @@ class LandingChat(unittest.TestCase):
 class LandingPrompt(unittest.TestCase):
     def test_price_and_rules(self):
         p = chat_proxy.LANDING_SYSTEM_PROMPT
-        self.assertIn("€250/month or €500 one-time", p)
+        self.assertIn("€400/month or €500 one-time", p)
         for rule in ("Answer ONLY from the KNOWLEDGE BASE", "120 words", "user's language",
                      "invent prices", "guarantees", "timelines",
                      "success rates", "[Pricing](#pricing)", "https://t.me/jakabasej",
@@ -225,7 +225,7 @@ class LandingPrompt(unittest.TestCase):
 
     def test_kb_file_mirrors_page_facts(self):
         kb = chat_proxy.load_kb(public_app.KB_LANDING_FILE)
-        for fact in ("€250/month or €500 one-time", "€250 / month", "€500 one-time",
+        for fact in ("€400/month or €500 one-time", "€400 / month", "€500 one-time",
                      "https://t.me/jakabasej", "https://wa.me/38640703992", "+386 40 703 992",
                      "dmca@jackbase.dev", "MUST be updated", "#pricing", "#faq", "#scan", "#how",
                      "#website", "#showcase", "showcase/", "privacy.html", "Is this legal?"):

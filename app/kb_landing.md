@@ -19,12 +19,12 @@
 ## Free, before you pay anything
 - Free scan: runs right here on the site. Type your OnlyFans handle into the box at the top of the page and press "Scan now". It searches for copies of your content and gives you a report link with every link it found. "Free. No account. You see every link it finds." No account, no card. The scan also has its own page (scan/). Or just message Jaka on Telegram, WhatsApp or email.
 - One page removed free, so you see it work: send Jaka the report link. He picks one leak page, usually the simplest site, and gets it taken down. You see the work and the result before any money changes hands.
-- Then €250/month or €500 one-time, only if you continue.
+- Then €400/month or €500 one-time, only if you continue.
 
 ## Pricing (prices in EUR), "Two plans."
 "Prices in EUR. One page removed free first; pay only if you continue." Both plans include notices to sites, hosts and registrars, and Google de-indexing. Every removal, the free page too, starts with a signed one-page Copyright Enforcement Authorization. Signing is free. Both plans also include your website (see "Your website").
 
-Monthly removal: €250 / month ("I keep watching.")
+Monthly removal: €400 / month ("I keep watching.")
 - Weekly re-scans; new copies filed
 - Removal tracking on every link
 - Weekly report: live, cached, gone
@@ -105,7 +105,7 @@ A: No. There's no account, no app and no card. The free scan runs right here fro
 - #showcase: preview of the demo creator website (inside #website).
 - #free: the Before / After Google phones (inside #website).
 - #pricing: "Two plans.": both plans and prices, a Telegram button per plan.
-- #plan-monthly: Monthly removal plan (€250 / month).
+- #plan-monthly: Monthly removal plan (€400 / month).
 - #plan-once: One-time clean plan (€500 one-time).
 - #faq: FAQ, straight answers.
 - #removals: "Where I remove from": re-enacted removals on Mega, X, Reddit and a leak site.
