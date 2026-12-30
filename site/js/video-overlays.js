@@ -475,6 +475,7 @@
   var PROBE_MAX = 6, LANES = 2, GAP = 1, people = { kept: [], dropped: [], settled: false };
   function photoOnly(list, done) {
     var left = list.length, ok = {}, fin = false, i = 0, g = gen, end = function (late) {
+      if (g !== gen) return;
       if (fin && !late) return;
       fin = true;
       var kept = list.filter(function (u) { return ok[u] === 1; });
