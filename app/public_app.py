@@ -1572,15 +1572,34 @@ def quick_google(handle, aliases, prog=None, errors=None, on_call=None):
     return results, rows, raw_total
 
 
-def _profile_prefetch_hook(platform, handle, socials):
+def _profile_prefetch_hook(platform, handle, socials, extra_hook=None):
     """Returns (on_call_hook, get_join): starts IG/OG + avatar prefetch on the first CSE call that returns items."""
     box = [None]
 
-    def on_call(_call_idx, items):
+    def on_call(call_idx, items):
         if items and PROFILE_ENABLED and box[0] is None:
             box[0] = profile_extract.start_prefetch(platform, handle, socials=socials)
+        if extra_hook:
+            extra_hook(call_idx, items)
 
     return on_call, lambda: box[0]
+
+
+def _partial_emitter(h):
+    """on_call hook: emits one `partial` SSE event as soon as CSE returns >= 1 non-aggregator hit."""
+    sent = [False]
+
+    def on_call(_call_idx, items):
+        if sent[0] or not items:
+            return
+        rows = [r for r in cse_scanner.summarize_cse(items)
+                if not (r.get("domain") == leakshaven.VIA or (r.get("domain") or "").endswith("." + leakshaven.VIA))]
+        if not rows:
+            return
+        sent[0] = True
+        wc.sse(h, "partial", json.dumps({"hits": rows[:5], "hit_count": len(rows)}, ensure_ascii=False))
+
+    return on_call
 
 
 def quick_candidates(handle, aliases):
@@ -2346,7 +2365,7 @@ class Handler(BaseHTTPRequestHandler):
         if not cse_scanner.cse_available():
             return wc.sse_fail(self, "Quick search isn't configured right now. Try the deep scan.")
         prog = lambda m: wc.sse(self, "progress", m)
-        on_call, get_prefetch = _profile_prefetch_hook(platform, handle, socials)  # one-project: profile prefetch
+        on_call, get_prefetch = _profile_prefetch_hook(platform, handle, socials, _partial_emitter(self))  # one-project: profile prefetch
         try:
             results, rows, raw_total = quick_google(handle, aliases, prog, errors, on_call=on_call)  # one-project: tracker candidates
         except Exception:

@@ -319,6 +319,7 @@
     if (o.fresh) body.fresh = true;
     return streamScan(body, function (ev, data) {
       if (ev === 'progress') { if (o.onProgress) o.onProgress(data); }
+      else if (ev === 'partial') { if (o.onPartial) { try { o.onPartial(withoutAggregators(JSON.parse(data))); } catch (e) {} } }
       else if (ev === 'result') { if (window.performance && performance.mark) performance.mark('leakscan:result');
         try { result = withoutAggregators(JSON.parse(data)); } catch (e) { failed = 'The scan result could not be read'; } }
       else if (ev === 'failed') failed = data || 'The scan stopped';

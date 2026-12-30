@@ -735,6 +735,7 @@ html.pop-lock { overflow: hidden; scrollbar-gutter: stable; }
 .live-bar { height: 6px; margin: 10px 0 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
 .live-skel { display: grid; gap: 4px; margin-top: 14px; }
 .report-card:not([aria-busy]) .live-skel { display: none; }
+.report-card.has-partial .live-skel-tabs, .report-card.has-partial .live-skel-row { display: none; }
 .live-skel-row { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 12px; align-items: center; min-height: 52px; padding: 6px 8px; }
 .live-skel-row i { width: 36px; height: 36px; border-radius: 10px; }
 .live-skel-row b { height: 30px; border-radius: 6px; -webkit-mask: linear-gradient(#000 0 12px, transparent 12px 18px, #000 18px 30px) 0 0 / 100% 100%;
