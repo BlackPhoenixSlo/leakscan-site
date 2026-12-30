@@ -360,7 +360,7 @@
   // pixels (same origin), no further request, no decoding until an <img> asks. put() holds a thumb until its cell is here or the sheet
   // is over. No sheet (404 / 5xx / an old server / a network error / too slow) or a thumb it does not name: /api/thumb, as always.
   // A same-origin frame (js/pip.js) uses the page's sheet.
-  var SHEET_MS = 20000, CELL_MS = 16, sheets = {}, opened = {}, cells = {}, sheetsOut = 0, held = new Map();
+  var SHEET_MS = 20000, CELL_MS = 16, LOAD_HOLD_MS = 4000, sheets = {}, opened = {}, cells = {}, loadHeld = typeof window.addEventListener === 'function' && document.readyState !== 'complete', sheetsOut = loadHeld ? 1 : 0, held = new Map();   // loadHeld: /api/thumb never holds window.onload
   function readSheet(slug, each) {   // each(src, blob URL | null = dead) per thumb: at once for those already read → Promise: the sheet is over; never rejects
     if (host) return host.readSheet(slug, each);
     var s = sheets[slug];
@@ -412,11 +412,24 @@
     if (opened[slug] || !window.fetch || !window.AbortController || !window.TextDecoder) return;
     opened[slug] = 1;
     sheetsOut++;
-    var free = function (src, img) { held.delete(img); if (img.isConnected || !img.parentNode) put(img, src); };
     readSheet(slug, function (src, u) {
       if (u) cells[src] = u; else verdict(src, false);
       held.forEach(function (s, img) { if (s === src) free(s, img); });
-    }).then(function () { if (!--sheetsOut) held.forEach(free); });
+    }).then(sheetOver);
+  }
+  function free(src, img) { held.delete(img); if (img.isConnected || !img.parentNode) put(img, src); }
+  function sheetOver() { if (!--sheetsOut) held.forEach(free); }
+  if (loadHeld) {
+    var loadTimer = 0, releaseLoad = function () {
+      if (!loadHeld) return;
+      loadHeld = false;
+      clearTimeout(loadTimer);
+      if (typeof window.removeEventListener === 'function') window.removeEventListener('load', releaseLoad);
+      sheetOver();
+    };
+    var armLoadCap = function () { if (loadHeld && !loadTimer) loadTimer = setTimeout(releaseLoad, LOAD_HOLD_MS); };
+    window.addEventListener('load', releaseLoad, { once: true });
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', armLoadCap, { once: true }); else armLoadCap();
   }
   // A progress event's text → {pct: 5..95 | null, stage: what to show}.
   function progressInfo(text) {
