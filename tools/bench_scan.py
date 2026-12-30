@@ -30,6 +30,8 @@ import io
 import json
 import os
 import pathlib
+import re
+import signal
 import socket
 import statistics
 import subprocess
@@ -145,6 +147,15 @@ def build_cse_pool():
 # Subprocess server (--serve): real app/public_app.py + delayed wire stubs
 # ---------------------------------------------------------------------------
 def run_server(port, data_dir):
+    # Exit automatically if the parent process dies (stdin pipe EOF).
+    def _watch_parent():
+        try:
+            sys.stdin.buffer.read()
+        except Exception:
+            pass
+        os._exit(0)
+
+    threading.Thread(target=_watch_parent, daemon=True).start()
     sys.path[:0] = [str(ROOT / "app"), str(ROOT / "app" / "tests")]
     os.environ.update(
         GOOGLE_API_KEY="bench-fake",
@@ -425,6 +436,17 @@ def run_server(port, data_dir):
                 state["result_get"] = {"slug": slug, "server_ms": (t1 - t0) * 1000.0}
 
     def bench_do_get(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/js/analytics.js":
+            src = (ROOT / "site" / "js" / "analytics.js").read_text(encoding="utf-8")
+            body = re.sub(r"const (ADS_ID|LABEL_SCAN|LABEL_CONTACT) = '[^']*'", r"const \1 = ''", src).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/__bench/last":
             with lock:
                 rec = state["scan"]
@@ -572,6 +594,7 @@ def _normalize_payload(p):
 def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_golden=None):
     from playwright.sync_api import sync_playwright
 
+    prev_term = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     tmp = tempfile.TemporaryDirectory(prefix="bench-scan-")
     port = free_port()
     base = f"http://127.0.0.1:{port}"
@@ -579,6 +602,7 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
     err_fh = open(err_path, "w")
     proc = subprocess.Popen(
         [sys.executable, str(pathlib.Path(__file__).resolve()), "--serve", "--port", str(port), "--data", tmp.name],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=err_fh,
     )
@@ -597,13 +621,22 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
     }
     captured_payload = None
     captured_calls = None
+    non_loopback = []
 
+    def _guard_page(pg):
+        def _on_req(req):
+            u = urllib.parse.urlparse(req.url)
+            if u.scheme in ("http", "https") and (u.hostname or "").lower() != "127.0.0.1":
+                non_loopback.append(req.url)
+        pg.on("request", _on_req)
+
+    launch_args = ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"]
     try:
         with sync_playwright() as pw:
             try:
-                browser = pw.chromium.launch(headless=True)
+                browser = pw.chromium.launch(headless=True, args=launch_args)
             except Exception:
-                browser = pw.chromium.launch(headless=True, channel="chrome")
+                browser = pw.chromium.launch(headless=True, channel="chrome", args=launch_args)
             for vp_name, vp_size, throttle in VIEWPORTS:
                 live_runs = []
                 stored_runs = []
@@ -615,6 +648,7 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                     ctx = browser.new_context(viewport=vp_size)
                     ctx.add_init_script(CLIENT_INIT_JS)
                     page = ctx.new_page()
+                    _guard_page(page)
                     cdp = ctx.new_cdp_session(page)
                     if throttle:
                         cdp.send("Emulation.setCPUThrottlingRate", {"rate": 4})
@@ -625,19 +659,31 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                     page.goto(f"{base}/?pip=0", wait_until="load")
                     page.fill("#scan input[name=h]", HANDLE)
 
-                    # Start observer for first real result visible & full report card painted
+                    # Start observer for first real result visible & full report card painted (post-paint rAF->setTimeout(0))
                     page.evaluate("""() => {
-                        window.__BENCH_DONE = new Promise(resolve => {
-                            let firstAt = null;
+                        window.__BENCH_DONE = new Promise((resolve, reject) => {
+                            let firstAt = null, settled = false;
+                            const finish = (err) => {
+                                if (settled) return;
+                                settled = true;
+                                clearTimeout(timer);
+                                obs.disconnect();
+                                if (err) reject(err); else resolve();
+                            };
+                            const timer = setTimeout(() => finish(new Error('bench scan timed out (30s)')), 30000);
                             const check = () => {
                                 const card = document.querySelector('.report-card');
                                 if (!card) return false;
+                                if (card.querySelector('.live-error')) {
+                                    finish(new Error('bench scan failed: ' + card.querySelector('.live-error').textContent.trim()));
+                                    return true;
+                                }
                                 const rows = card.querySelectorAll('.live-rows li');
                                 if (firstAt === null && rows.length > 0) {
                                     const r = rows[0].getBoundingClientRect();
                                     if (r.height > 0 && r.width > 0) {
                                         firstAt = performance.now();
-                                        requestAnimationFrame(() => { window.__BENCH.firstVisibleAt = performance.now(); });
+                                        requestAnimationFrame(() => setTimeout(() => { window.__BENCH.firstVisibleAt = performance.now(); }, 0));
                                     }
                                 }
                                 const busy = card.getAttribute('aria-busy') === 'true';
@@ -645,19 +691,19 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                                              (rows.length > 0 || card.querySelector('.live-empty')) &&
                                              card.querySelector('.live-actions');
                                 if (done) {
-                                    requestAnimationFrame(() => {
+                                    requestAnimationFrame(() => setTimeout(() => {
                                         const fullAt = performance.now();
                                         if (window.__BENCH.firstVisibleAt == null) window.__BENCH.firstVisibleAt = fullAt;
                                         window.__BENCH.fullPaintedAt = fullAt;
-                                        resolve();
-                                    });
+                                        finish(null);
+                                    }, 0));
                                     return true;
                                 }
                                 return false;
                             };
-                            const obs = new MutationObserver(() => { if (check()) obs.disconnect(); });
+                            const obs = new MutationObserver(() => { check(); });
                             obs.observe(document.querySelector('.report-card'), { childList: true, subtree: true, attributes: true });
-                            if (check()) obs.disconnect();
+                            check();
                         });
                     }""")
 
@@ -722,6 +768,7 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                     ctx2 = browser.new_context(viewport=vp_size)
                     ctx2.add_init_script(CLIENT_INIT_JS)
                     page2 = ctx2.new_page()
+                    _guard_page(page2)
                     cdp2 = ctx2.new_cdp_session(page2)
                     if throttle:
                         cdp2.send("Emulation.setCPUThrottlingRate", {"rate": 4})
@@ -739,7 +786,9 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                         const nav = performance.getEntriesByType('navigation')[0];
                         const rep = performance.getEntriesByName('leakscan:report')[0];
                         const repStart = performance.getEntriesByName('leakscan:report-start')[0];
-                        const scripts = performance.getEntriesByType('resource').filter(r => r.initiatorType === 'script');
+                        const scripts = performance.getEntriesByType('resource').filter(
+                            r => r.initiatorType === 'script' && r.responseEnd <= B.resultFetchStart
+                        );
                         const lastScriptEnd = scripts.reduce((m, r) => Math.max(m, r.responseEnd), nav ? nav.responseEnd : 0);
                         return {
                             navToFetch: B.resultFetchStart,
@@ -789,7 +838,15 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                     "calls": live_runs[0]["calls"] if live_runs else {},
                 }
             browser.close()
+        if non_loopback:
+            raise RuntimeError(f"bench attempted non-loopback requests: {non_loopback[:5]}")
     finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
         proc.terminate()
         try:
             proc.wait(timeout=5)
