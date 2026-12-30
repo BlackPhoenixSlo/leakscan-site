@@ -420,8 +420,9 @@ def hero_look(run):
           hue: [...document.querySelectorAll('.report-card .live-ico')].filter(e => e.style.background).length}; }""")
     check(f"{tag} hero: a failed row thumb falls back to a neutral theme-coloured letter; no letter hue anywhere in the card (neutral while thumbs load)", fb["n"] >= 1 and fb["ok"] and fb["hue"] == 0, fb)
     # hover looks only where there is hover (a tap leaves nothing tinted)
-    hit = page.evaluate("""() => { for (const e of document.querySelectorAll('.report-card .live-link')) { if (!e.getClientRects().length) continue;   // the first row the pointer can reach: #90's 640 px player may cover the top rows (by design)
-        e.scrollIntoView({block: 'center', behavior: 'instant'}); const r = e.getBoundingClientRect(), t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    hit = page.evaluate("""async () => { for (const e of document.querySelectorAll('.report-card .live-link')) { if (!e.getClientRects().length) continue;   // the first row the pointer can reach: #90's 640 px player may cover the top rows (by design)
+        e.scrollIntoView({block: 'center', behavior: 'instant'}); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r = e.getBoundingClientRect(), t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
         if (t && e.contains(t)) { e.setAttribute('data-hv', ''); return e.textContent.trim().slice(0, 30); } } return null; }""")
     hover(page, ".report-card .live-link[data-hv]")
     page.wait_for_timeout(250)
