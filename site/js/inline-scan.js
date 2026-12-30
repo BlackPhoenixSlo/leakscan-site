@@ -413,15 +413,19 @@
   if (slug) {
     var tok0 = token;
     asked = Date.now();
-    E.fetchResult(slug).then(function (raw) {
-      var m = tok0 === token && E.reportModel(raw, {});
-      if (!m || m.slug !== slug) return;
-      heroOpen(m.handle, m.platform).setAttribute('data-handle', m.handle);
-      heroResult(m);
-      if (F) F.render(m);
-      // A shared report link (?r=, no #section) opened where the card sits below the fold (phones: under the hero
-      // text): bring it up, unless she already scrolled / typed. A restored scroll position or a #link is left alone.
-      if (shared && !location.hash && card.getBoundingClientRect().top >= window.innerHeight) bring();
-    }, function () { /* unknown / unreachable: the page keeps its illustration */ });
+    var got = E.fetchResult(slug);
+    var show = function () {   // wait for load so stored-scan /api/thumb imgs never hold window.onload (and pip.js's iframe)
+      got.then(function (raw) {
+        var m = tok0 === token && E.reportModel(raw, {});
+        if (!m || m.slug !== slug) return;
+        heroOpen(m.handle, m.platform).setAttribute('data-handle', m.handle);
+        heroResult(m);
+        if (F) F.render(m);
+        // A shared report link (?r=, no #section) opened where the card sits below the fold (phones: under the hero
+        // text): bring it up, unless she already scrolled / typed. A restored scroll position or a #link is left alone.
+        if (shared && !location.hash && card.getBoundingClientRect().top >= window.innerHeight) bring();
+      }, function () { /* unknown / unreachable: the page keeps its illustration */ });
+    };
+    if (document.readyState === 'complete') show(); else addEventListener('load', show, { once: true });
   }
 })();

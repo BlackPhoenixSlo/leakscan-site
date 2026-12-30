@@ -272,5 +272,9 @@
   var scanned = false;
   document.addEventListener('leakscan:result', function (e) { scanned = true; render(e.detail); });   // an in-page scan
   var slug = E.currentSlug();
-  if (slug && window.fetch) E.fetchResult(slug).then(function (r) { if (!scanned) render(r); }, function () { /* the demo */ });
+  if (slug && window.fetch) {
+    var got = E.fetchResult(slug);
+    var show = function () { got.then(function (r) { if (!scanned) render(r); }, function () { /* the demo */ }); };
+    if (document.readyState === 'complete') show(); else addEventListener('load', show, { once: true });
+  }
 })();

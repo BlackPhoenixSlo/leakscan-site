@@ -356,6 +356,10 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
                 let f = null; try { if (w.location.href !== 'about:blank') f = Math.round(w.performance.timeOrigin - performance.timeOrigin); } catch (e) {}
                 return [p && p.initiatorType, f, Math.round(n.loadEventStart)]; }""")
             check(f"{vt} the player does not hold the page's load event: poster by fetch(), iframe started at / after it", hold[0] == "fetch" and hold[1] is not None and 0 < hold[2] <= hold[1], hold)   # loadEventStart 0 = not fired yet (held)
+            if what != "fresh":
+                early_thumbs = pg.evaluate("""() => { const le = performance.getEntriesByType('navigation')[0].loadEventStart;
+                    return performance.getEntriesByType('resource').filter(e => e.name.includes('/api/thumb?') && e.startTime < le).length; }""")
+                check(f"{vt} stored-scan thumbs do not start before load (never hold window.onload / video)", early_thumbs == 0, early_thumbs)
             check(f"{vt} cls: no layout shift from the player over the whole load (layout-shift sources; page total {cls:.4f})", clsp == 0, [clsp, cls])
             budget = 8000 if engine == "webkit" and sys.platform == "linux" else 3000   # Linux WebKit decodes in software on a CI runner: 631-4439 ms (measured); phone Chromium keeps 3 s here, WebKit on a Mac too
             check(f"{vt} first video frame < {budget // 1000} s after DOMContentLoaded ({'Fast 4G' if engine == 'chromium' else 'WebKit, unthrottled'})", frm is not None and frm < budget and s["live"], frm)
