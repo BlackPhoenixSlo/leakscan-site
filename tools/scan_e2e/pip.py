@@ -85,15 +85,22 @@ STILL_PX = """async (png) => { const load = u => new Promise((ok, no) => { const
 
 
 PIP_OVER_PLANS = """async () => {
-  const p = document.querySelector('.pip'), g = document.querySelector('.plans'), top = g.getBoundingClientRect().top + scrollY, hits = [];
-  const wait = () => new Promise(r => setTimeout(r, 300));
-  for (let y = top - innerHeight; y <= top + g.offsetHeight; y += 200) {
-    scrollTo({ top: y, behavior: 'instant' }); await wait();
+  const p = document.querySelector('.pip'), g = document.querySelector('.plans'), top = g.getBoundingClientRect().top + scrollY, hits = [], ms = [];
+  const wait = t => new Promise(r => setTimeout(r, t));
+  const over = () => {
     const a = p.getBoundingClientRect(), b = g.getBoundingClientRect();
-    if (getComputedStyle(p).visibility !== 'hidden' && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top) hits.push(Math.round(y));
+    return getComputedStyle(p).visibility !== 'hidden' && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  };
+  for (let y = top - innerHeight; y <= top + g.offsetHeight; y += 200) {
+    scrollTo({ top: y, behavior: 'instant' });
+    const t0 = performance.now();
+    await wait(50);
+    while (over() && performance.now() - t0 < 1000) await wait(25);   // the .2s fade, late on CI's software-rendered WebKit
+    ms.push(Math.round(performance.now() - t0));
+    if (over()) hits.push(Math.round(y));
   }
-  scrollTo({ top: document.querySelector('#why').offsetTop, behavior: 'instant' }); await wait();
-  return { hits, back: getComputedStyle(p).visibility === 'visible' };
+  scrollTo({ top: document.querySelector('#why').offsetTop, behavior: 'instant' }); await wait(300);
+  return { hits, ms, back: getComputedStyle(p).visibility === 'visible' };
 }"""
 
 
