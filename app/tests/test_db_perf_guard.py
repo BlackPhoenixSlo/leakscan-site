@@ -67,3 +67,32 @@ def test_scan_result_single_db_query(monkeypatch):
         assert sent["obj"]["as_of"] == "2026-11-23T00:00:00Z"
         assert len(calls) == 0, f"expected 0 new sqlite3.connect (pooled), got {len(calls)}"
         assert len(db_entries) == 1, f"expected 1 DB query in api_scan_result, got {len(db_entries)}"
+
+
+def test_pool_discards_conn_on_base_exception():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "test.db")
+        db.init_db(p)
+        try:
+            with db._db(p) as c:
+                c.execute(
+                    "INSERT INTO scans (slug, level, platform, handle, created_at, status, result_json) "
+                    "VALUES ('aborted1', 'low', 'onlyfans.com', 'h', '2026-01-01T00:00:00Z', 'complete', '[]')"
+                )
+                raise SystemExit(1)
+        except SystemExit:
+            pass
+        assert not db._POOL.get(p), "aborted connection must not be returned to pool"
+        assert db.get_scan("aborted1", path=p) is None, "uncommitted insert must be rolled back"
+
+
+def test_pool_discards_conn_when_file_replaced_mid_request():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "test.db")
+        p2 = os.path.join(d, "new.db")
+        db.init_db(p)
+        db.init_db(p2)
+        with db._db(p) as c:
+            c.execute("SELECT 1").fetchall()
+            os.replace(p2, p)
+        assert not db._POOL.get(p), "old connection must not be pooled under replaced file's inode"

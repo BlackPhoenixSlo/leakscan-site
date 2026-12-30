@@ -92,7 +92,7 @@ def new_verify_code():
 # upstream ends in "# one-project" (app/tests/test_one_project.py lists the sites). Re-sync: README.
 _POOL_LOCK = threading.Lock()
 _POOL = {}  # path -> list of (ino, conn)
-_POOL_MAX = 8
+_POOL_MAX = 32
 
 
 def _file_ino(p):
@@ -131,16 +131,17 @@ def _pooled_db(p, timeout=30):
                     pass
     if conn is None:
         conn = sqlite3.connect(p, timeout=timeout, check_same_thread=False)
-        conn.execute("PRAGMA synchronous=NORMAL")
+        if ino is None:
+            ino = _file_ino(p)
         conn.row_factory = sqlite3.Row
-    else:
-        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-    bad = False
+    bad = True
     try:
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        conn.execute("PRAGMA synchronous=NORMAL")
         yield conn
         conn.commit()
-    except Exception:
-        bad = True
+        bad = False
+    except BaseException:
         try:
             if conn.in_transaction:
                 conn.rollback()
@@ -150,7 +151,7 @@ def _pooled_db(p, timeout=30):
     finally:
         cur_ino = None if bad else _file_ino(p)
         returned = False
-        if not bad and cur_ino is not None:
+        if not bad and not conn.in_transaction and ino is not None and cur_ino == ino:
             with _POOL_LOCK:
                 if len(_POOL) >= _POOL_MAX and p not in _POOL:
                     oldest = next(iter(_POOL))
@@ -161,7 +162,7 @@ def _pooled_db(p, timeout=30):
                             pass
                 bucket = _POOL.setdefault(p, [])
                 if len(bucket) < _POOL_MAX:
-                    bucket.append((cur_ino, conn))
+                    bucket.append((ino, conn))
                     returned = True
         if not returned:
             try:
