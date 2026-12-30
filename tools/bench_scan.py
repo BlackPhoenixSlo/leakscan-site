@@ -494,6 +494,9 @@ CLIENT_INIT_JS = r"""
     resultFetchStart: null,
     resultFetchEnd: null,
   };
+  document.addEventListener('submit', e => {
+    if (e.target && e.target.id === 'scan') B.clickAt = performance.now();
+  }, true);
   const origFetch = window.fetch;
   window.fetch = function(input, init) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
@@ -658,7 +661,6 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                         });
                     }""")
 
-                    page.evaluate("() => { window.__BENCH.clickAt = performance.now(); }")
                     page.click("#scan button[type=submit]")
                     page.evaluate("() => window.__BENCH_DONE")
                     # Let any synchronous post-result handlers settle for 1 frame
