@@ -200,17 +200,15 @@
   // logos / banners out, 134 of 134 people photos kept (misses: two drawn posters). photoStats(im) → {tex, skin} (0..1),
   // or null when the pixels can't be read (tainted canvas): isPhoto is then true (fail open, never an empty strip).
   // Callers read the image they already load (same origin: no extra request; XO: loaded with crossOrigin).
-  var PX = 48;
+  var PX = 48, _pc = null, _px = null, _pY = new Uint8Array(PX * PX);
   function photoStats(im) {
     try {
-      var c = document.createElement('canvas');
-      c.width = c.height = PX;
-      var x = c.getContext('2d', { willReadFrequently: true });
-      x.fillStyle = '#fff'; x.fillRect(0, 0, PX, PX);   // a transparent logo reads as on white
-      x.drawImage(im, 0, 0, PX, PX);
-      var p = x.getImageData(0, 0, PX, PX).data;
+      if (!_pc) { _pc = document.createElement('canvas'); _pc.width = _pc.height = PX; _px = _pc.getContext('2d', { willReadFrequently: true }); }
+      _px.fillStyle = '#fff'; _px.fillRect(0, 0, PX, PX);   // a transparent logo reads as on white
+      _px.drawImage(im, 0, 0, PX, PX);
+      var p = _px.getImageData(0, 0, PX, PX).data;
     } catch (e) { return null; }
-    var n = PX * PX, Y = [], skin = 0, tex = 0, pairs = 0, i;
+    var n = PX * PX, Y = _pY, skin = 0, tex = 0, pairs = 0, i;
     for (i = 0; i < n; i++) {
       var r = p[i * 4], g = p[i * 4 + 1], b = p[i * 4 + 2], cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b, cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
       Y[i] = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -330,8 +328,11 @@
         // an API that doesn't echo socials yet: what she typed next to the scan
         if (o.social && !(result.socials && typeof result.socials === 'object')) { result.socials = {}; result.socials[o.social.net] = o.social.handle; }
         o.onResult(result);
-        // a fresh result landed on this page: js/personalize.js, js/removals.js re-render from it (read only)
-        document.dispatchEvent(new CustomEvent('leakscan:result', { detail: result }));
+        // Dispatch synchronously so analytics.js fires even when rAF is held (background tab);
+        // _deferring lets personalize.js / removals.js defer below-the-fold DOM work past hero paint.
+        window.LeakScanEngine._deferring = true;
+        try { document.dispatchEvent(new CustomEvent('leakscan:result', { detail: result })); }
+        finally { window.LeakScanEngine._deferring = false; }
       }
       else { var n = new Error('network'); n.kind = 'network'; o.onError(n); }
     }, function (e) { o.onError(e); });
@@ -366,15 +367,31 @@
     if (s) { s.got.forEach(function (c) { each(c[0], c[1]); }); s.subs.push(each); return s.end; }
     s = sheets[slug] = { got: [], subs: [each] };
     var say = function (src, u) { s.got.push([src, u]); s.subs.forEach(function (fn) { try { fn(src, u); } catch (e) {} }); };   // a frame may be gone
-    var buf = new Uint8Array(0), size = 0, list = null, at = 0, text = function (b) { return new TextDecoder().decode(b); };
-    var chew = function () {   // cuts off buf what is complete
+    var chunks = [], bufLen = 0, size = 0, list = null, at = 0, dec = new TextDecoder();
+    var take = function (n) {
+      if (chunks.length === 1 && chunks[0].length >= n) {
+        var p = chunks[0].subarray(0, n);
+        chunks[0] = chunks[0].subarray(n);
+        if (!chunks[0].length) chunks.length = 0;
+        bufLen -= n;
+        return p;
+      }
+      var out = new Uint8Array(n), off = 0;
+      while (off < n) {
+        var c = chunks[0], need = n - off;
+        if (c.length <= need) { out.set(c, off); off += c.length; chunks.shift(); }
+        else { out.set(c.subarray(0, need), off); chunks[0] = c.subarray(need); off += need; }
+      }
+      bufLen -= n;
+      return out;
+    };
+    var chew = function () {   // cuts off chunks what is complete
       for (;;) {
         var n = !size ? 8 : !list ? size : list[at] ? list[at][2] : Infinity;
-        if (buf.length < n) return;
-        var part = buf.subarray(0, n);
-        buf = buf.subarray(n);
-        if (!size) size = +text(part);
-        else if (!list) { var j = JSON.parse(text(part)); list = j.cells; j.dead.forEach(function (u) { say(u, null); }); }
+        if (bufLen < n) return;
+        var part = take(n);
+        if (!size) size = +dec.decode(part);
+        else if (!list) { var j = JSON.parse(dec.decode(part)); list = j.cells; j.dead.forEach(function (u) { say(u, null); }); }
         else { say(list[at][0], URL.createObjectURL(new Blob([part], { type: list[at][1] }))); at++; }
       }
     };
@@ -384,11 +401,7 @@
       var reader = res.body.getReader(), next = function () {
         return reader.read().then(function (r) {
           if (r.done) return;
-          var b = new Uint8Array(buf.length + r.value.length);
-          b.set(buf);
-          b.set(r.value, buf.length);
-          buf = b;
-          chew();
+          if (r.value && r.value.length) { chunks.push(r.value); bufLen += r.value.length; chew(); }
           return next();
         });
       };
