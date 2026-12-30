@@ -5,8 +5,8 @@ Usage:
   uv run --with playwright python tools/measure_bytes.py [--base URL] [--wait 8] [--workers 4] [--json OUT.json]
 
 Without --base, starts a local stdlib server backed by app/site_static.py (same headers and compression as prod).
-Uses Chromium CDP Network events (responseReceived + dataReceived + loadingFinished) so in-flight Range
-streams (e.g. <video>) are counted accurately at both `load` and `load + 8 s`.
+Uses Chromium CDP Network events (responseReceived + dataReceived + loadingFinished) to record
+bytes the browser has consumed; in-flight video may be under-counted at both `load` and `load + 8 s`.
 """
 import argparse
 import asyncio
@@ -75,10 +75,31 @@ def _short_key(url, base_origin):
     return f"{sp.netloc}{sp.path}", False
 
 
+GOOGLE_HOSTS = (
+    "googletagmanager.com",
+    "google-analytics.com",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "doubleclick.net",
+    "google.com",
+)
+VIDEO_EXTS = (".webm", ".mp4")
+
+
+def _is_google_host(host):
+    h = (host or "").lower().split(":", 1)[0]
+    return any(h == g or h.endswith("." + g) for g in GOOGLE_HOSTS)
+
+
+def _is_video_path(key):
+    return urlsplit(key).path.lower().endswith(VIDEO_EXTS)
+
+
 def _snapshot(reqs, base_origin):
     files = {}
     first_total = 0
     third_total = 0
+    video_total = 0
     for r in reqs.values():
         url = r.get("url") or ""
         if not url.startswith(("http://", "https://")):
@@ -94,20 +115,31 @@ def _snapshot(reqs, base_origin):
             first_total += wire
         else:
             third_total += wire
+        if _is_video_path(key):
+            video_total += wire
+    total = first_total + third_total
     return {
-        "total": first_total + third_total,
+        "total": total,
         "first_party": first_total,
         "third_party": third_total,
+        "non_video": total - video_total,
         "files": files,
     }
 
 
-async def measure_one(browser, base_url, path, vp_name, vp_opts, wait_s, sem):
+async def measure_one(browser, base_url, path, vp_name, vp_opts, wait_s, sem, block_google=False):
     sp_base = urlsplit(base_url)
     base_origin = f"{sp_base.scheme}://{sp_base.netloc}"
     url = base_origin + path
     async with sem:
         ctx = await browser.new_context(**vp_opts)
+        if block_google:
+            async def _abort_google(route):
+                if _is_google_host(urlsplit(route.request.url).netloc):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await ctx.route("**/*", _abort_google)
         page = await ctx.new_page()
         cdp = await ctx.new_cdp_session(page)
         await cdp.send("Network.enable")
@@ -189,21 +221,25 @@ def kb(n):
 
 def print_report(results, wait_s):
     print(f"## Wire bytes summary (KB; cold cache; load and load + {wait_s:g} s)\n")
-    print(f"| Page | Viewport | load (ms) | load KB | 1st / 3rd | load+{wait_s:g}s KB | 1st / 3rd |")
-    print("| --- | --- | ---: | ---: | --- | ---: | --- |")
+    print(f"| Page | Viewport | load (ms) | load KB | 1st / 3rd | load+{wait_s:g}s KB | non-video KB | 1st / 3rd |")
+    print("| --- | --- | ---: | ---: | --- | ---: | ---: | --- |")
     for r in results:
         l, w = r["at_load"], r["at_wait"]
         print(
             f"| `{r['page']}` | {r['viewport']} | {r['load_ms']} | {kb(l['total'])} | "
             f"{kb(l['first_party'])} / {kb(l['third_party'])} | "
-            f"**{kb(w['total'])}** | {kb(w['first_party'])} / {kb(w['third_party'])} |"
+            f"**{kb(w['total'])}** | {kb(w['non_video'])} | {kb(w['first_party'])} / {kb(w['third_party'])} |"
         )
 
     for vp in ("phone", "desktop"):
         home = next((r for r in results if r["page"] == "/" and r["viewport"] == vp), None)
         if not home:
             continue
-        print(f"\n### Scoreboard: `/` ({vp}, load + {wait_s:g} s) — total {kb(home['at_wait']['total'])} KB\n")
+        w = home["at_wait"]
+        print(
+            f"\n### Scoreboard: `/` ({vp}, load + {wait_s:g} s) — "
+            f"total {kb(w['total'])} KB (non-video {kb(w['non_video'])} KB)\n"
+        )
         print("| File | Party | Encoding | Reqs | Wire KB | Share |")
         print("| --- | --- | --- | ---: | ---: | ---: |")
         total = max(1, home["at_wait"]["total"])
@@ -218,7 +254,8 @@ def print_report(results, wait_s):
 async def run(args):
     srv = None
     base_url = args.base
-    if not base_url:
+    local = not base_url
+    if local:
         srv, base_url = start_local_server()
     try:
         t0 = time.monotonic()
@@ -229,7 +266,7 @@ async def run(args):
             except Exception:
                 browser = await p.chromium.launch(channel="chrome")
             tasks = [
-                measure_one(browser, base_url, path, vp_name, vp_opts, args.wait, sem)
+                measure_one(browser, base_url, path, vp_name, vp_opts, args.wait, sem, block_google=local)
                 for path in args.pages
                 for vp_name, vp_opts in VIEWPORTS.items()
             ]
