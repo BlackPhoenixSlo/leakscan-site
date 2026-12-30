@@ -128,9 +128,7 @@
   }
   // fresh(t): the same /api/thumb URL under another cache key (api_thumb reads only u). A CORS load that fails may have
   // hit a copy cached before the API sent ACAO / Vary (max-age a day): it retries once on this before the plain load.
-  // unfresh(t): back to the plain URL (the key a thumb is known by).
   function fresh(t) { return t.replace('/api/thumb?u=', '/api/thumb?c=1&u='); }
-  function unfresh(t) { return (t || '').replace('/api/thumb?c=1&u=', '/api/thumb?u='); }
   function who(handle, platform) { return '@' + handle + ' (' + (PLATFORMS[platform] || platform) + ')'; }
 
   // ---------- message links ----------
@@ -890,11 +888,11 @@
 
   window.LeakScanEngine = {
     API: API, SCAN_API: SCAN_API, reportUrl: reportUrl, PLATFORMS: PLATFORMS, NEW_TAB: NEW_TAB,
-    clean: clean, under: under, currentSlug: currentSlug, rankHosts: rankHosts, thumb: thumb, fresh: fresh, unfresh: unfresh,
+    clean: clean, under: under, currentSlug: currentSlug, rankHosts: rankHosts, thumb: thumb,
     who: who, setMessages: setMessages, reportLinks: reportLinks, sendReport: sendReport, remember: remember, forget: forget, runScan: runScan,
     fetchResult: fetchResult, progressInfo: progressInfo, favColor: favColor, fav: fav, imageItems: imageItems, isVideo: isVideo,
     watchThumb: watchThumb, tablist: tablist, pager: pager, revealButton: revealButton, make: make, icon: icon,
     agedLine: agedLine, expiredOf: expiredOf, expiredNote: expiredNote, socialsOf: socialsOf, siteGroups: siteGroups, reportModel: reportModel, gallery: gallery, linked: linked, plural: plural,
-    photoStats: photoStats, isPhoto: isPhoto, photo: photo, put: put, paced: paced, sheet: sheet, readSheet: readSheet, askStatus: askStatus, XO: XO
+    photo: photo, put: put, paced: paced, readSheet: readSheet, askStatus: askStatus
   };
 })();
