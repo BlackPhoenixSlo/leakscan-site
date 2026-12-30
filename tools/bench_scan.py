@@ -662,7 +662,7 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                     # Start observer for first real result visible & full report card painted (post-paint rAF->setTimeout(0))
                     page.evaluate("""() => {
                         window.__BENCH_DONE = new Promise((resolve, reject) => {
-                            let firstAt = null, settled = false;
+                            let firstAt = null, fullScheduled = false, settled = false;
                             const finish = (err) => {
                                 if (settled) return;
                                 settled = true;
@@ -683,18 +683,20 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                                     const r = rows[0].getBoundingClientRect();
                                     if (r.height > 0 && r.width > 0) {
                                         firstAt = performance.now();
-                                        requestAnimationFrame(() => setTimeout(() => { window.__BENCH.firstVisibleAt = performance.now(); }, 0));
+                                        requestAnimationFrame(() => setTimeout(() => { if (window.__BENCH.firstVisibleAt == null) window.__BENCH.firstVisibleAt = performance.now(); }, 0));
                                     }
                                 }
                                 const busy = card.getAttribute('aria-busy') === 'true';
                                 const done = card.classList.contains('is-live') && !busy &&
                                              (rows.length > 0 || card.querySelector('.live-empty')) &&
                                              card.querySelector('.live-actions');
-                                if (done) {
+                                if (done && !fullScheduled) {
+                                    fullScheduled = true;
+                                    obs.disconnect();
                                     requestAnimationFrame(() => setTimeout(() => {
                                         const fullAt = performance.now();
                                         if (window.__BENCH.firstVisibleAt == null) window.__BENCH.firstVisibleAt = fullAt;
-                                        window.__BENCH.fullPaintedAt = fullAt;
+                                        if (window.__BENCH.fullPaintedAt == null) window.__BENCH.fullPaintedAt = fullAt;
                                         finish(null);
                                     }, 0));
                                     return true;

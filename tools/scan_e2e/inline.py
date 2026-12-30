@@ -159,10 +159,9 @@ def before_submit(run):
     check(f"{tag} form: a pasted URL / @name shows as the bare handle in the fields", fv == ["demo.creator", "demo.ig"], fv)
     page.wait_for_selector(".report-card .live-partial-hit", timeout=5000)
     pm = page.evaluate("""() => {
-      const li = document.querySelector('.report-card .live-partial-hit'), d = li && li.querySelector('.live-dom');
-      const hd = document.querySelector('.report-card .live .report-head');
-      return li && d && hd ? { w: d.getBoundingClientRect().width, hidden: !!li.closest('[aria-hidden="true"]'),
-        dy: li.getBoundingClientRect().top - hd.getBoundingClientRect().bottom } : null;
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-partial-hit'), d = li && li.querySelector('.live-dom');
+      return li && d ? { w: d.getBoundingClientRect().width, hidden: !!li.closest('[aria-hidden="true"]'),
+        dy: li.getBoundingClientRect().top - c.getBoundingClientRect().top } : null;
     }""")
     check(f"{tag} partial: domain visible (width > 0) and not inside aria-hidden", bool(pm and pm["w"] > 0 and not pm["hidden"]), pm)
     run.partial_dy = pm["dy"] if pm else None
@@ -189,10 +188,10 @@ def hero_card(run):
     cls = page.evaluate("() => window.__ls.reduce((s, e) => s + (e[2] ? 0 : e[1]), 0)")
     check(f"{tag} hero: CLS <= 0.01 across scan, partial stream and settle", cls <= 0.01, round(cls, 4))
     fdy = page.evaluate("""() => {
-      const li = document.querySelector('.report-card .live-rows li'), hd = document.querySelector('.report-card .live .report-head');
-      return li && hd ? li.getBoundingClientRect().top - hd.getBoundingClientRect().bottom : null;
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-rows li');
+      return li ? li.getBoundingClientRect().top - c.getBoundingClientRect().top : null;
     }""")
-    check(f"{tag} partial: rows stay within 4 px of head when final list replaces them",
+    check(f"{tag} partial: rows stay within 4 px of card top when final list replaces them (with aliases)",
           run.partial_dy is not None and fdy is not None and abs(fdy - run.partial_dy) <= 4, (run.partial_dy, fdy))
     slug = parse_qs(urlsplit(page.url).query).get("r", [""])[0]
     d = served(slug)   # the oracle: what the API sent for this report
@@ -522,7 +521,18 @@ def reload_rescan(run):
     mid = card(page)
     check(f"{tag} second scan resets hero card + illustration", not mid["rows"] and mid["title"] == "@stub-mixed" and mid["count"] is None
           and not ill(page)["live"] and mid["socials"] is None, mid)
+    page.wait_for_selector(".report-card .live-partial-hit", timeout=5000)
+    pdy_no_alias = page.evaluate("""() => {
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-partial-hit');
+      return li ? li.getBoundingClientRect().top - c.getBoundingClientRect().top : null;
+    }""")
     settled(page)
+    fdy_no_alias = page.evaluate("""() => {
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-rows li');
+      return li ? li.getBoundingClientRect().top - c.getBoundingClientRect().top : null;
+    }""")
+    check(f"{tag} partial: rows stay within 4 px of card top when final list replaces them (no aliases)",
+          pdy_no_alias is not None and fdy_no_alias is not None and abs(fdy_no_alias - pdy_no_alias) <= 4, (pdy_no_alias, fdy_no_alias))
     mixed = links(served(parse_qs(urlsplit(page.url).query).get("r", [""])[0]))
     c = card(page)
     check(f"{tag} hero: badges only what the data says (Live / Found / Indexed)", [r["badge"] for r in c["rows"]] == ["Live", "Found", "Found", "Indexed", "Indexed"]

@@ -61,18 +61,24 @@
     card.removeAttribute('aria-busy');
     if (saved) { card.setAttribute('role', saved.role); card.setAttribute('aria-label', saved.label); }
   }
-  function heroOpen(handle, platform) {
+  function socialsText(so) {
+    return [['instagram', 'Instagram'], ['x', 'X']].filter(function (k) { return so && so[k[0]]; })
+      .map(function (k) { return k[1] + ' @' + so[k[0]]; }).join(' · ');
+  }
+  function heroOpen(handle, platform, socials) {
     heroReset();
     if (!saved) saved = { role: card.getAttribute('role'), label: card.getAttribute('aria-label') };
     card.style.minHeight = card.offsetHeight + 'px';   // never shorter than the illustration: no collapse while scanning
     card.removeAttribute('role');
     card.removeAttribute('aria-label');
     card.classList.add('is-live');
+    var st = socialsText(socials);
     live = make('div', 'live', [
       make('div', 'report-head', [
         make('div', '', [make('p', 'report-kicker live-kicker', ['Free scan · ' + E.PLATFORMS[platform]]),
-          make('p', 'report-title live-title', ['@' + handle], { tabindex: '-1' }), make('p', 'live-socials', [], { hidden: '' }),
-          make('p', 'live-aliases', [], { hidden: '' }), make('div', 'live-aged')]),
+          make('p', 'report-title live-title', ['@' + handle], { tabindex: '-1' }),
+          make('p', 'live-socials', st ? [st] : [], st ? {} : { hidden: '' }),
+          make('div', 'live-aged')]),
         make('div', 'live-head-end', [make('span', 'chip chip-live live-count', [], { hidden: '' }),
           make('a', 'live-open-top', ['Open full report ', make('span', '', ['→'], { 'aria-hidden': 'true' })], { hidden: '' })])]),
       make('div', 'live-prog', [
@@ -169,12 +175,9 @@
     card.removeAttribute('aria-busy');
     q('.live-kicker').textContent = 'Free scan report · ' + E.PLATFORMS[m.platform];
     q('.live-title').textContent = '@' + m.handle;
-    var soc = [['instagram', 'Instagram'], ['x', 'X']].filter(function (k) { return m.socials[k[0]]; })
-      .map(function (k) { return k[1] + ' @' + m.socials[k[0]]; });
-    q('.live-socials').textContent = soc.join(' · ');
-    q('.live-socials').hidden = !soc.length;
-    q('.live-aliases').textContent = m.discovered.length ? 'Also found as ' + m.discovered.map(function (a) { return '@' + a; }).join(', ') : '';
-    q('.live-aliases').hidden = !m.discovered.length;
+    var st = socialsText(m.socials);
+    q('.live-socials').textContent = st;
+    q('.live-socials').hidden = !st;
     q('.live-bar').hidden = true;
     var aged = E.agedLine(m.asOf, m.expired, function () { if (!busy) scan(m.handle, m.platform, null, m.socials); });
     q('.live-aged').textContent = '';
@@ -247,6 +250,7 @@
       }
       if (strip) strip.start(); else if (D) D.stop();
     }
+    if (m.discovered.length) body.appendChild(make('p', 'live-aliases', ['Also found as ' + m.discovered.map(function (a) { return '@' + a; }).join(', ')]));
     var send = msgLinks();
     body.appendChild(make('div', 'live-actions', [
       make('a', 'btn btn-primary btn-sm live-open', ['Open full report'], { href: E.reportUrl(m.slug) }),
@@ -432,7 +436,8 @@
     setBusy(true);
     if (F) F.reset();
     var h0 = card.offsetHeight;
-    heroOpen(handle, platform).setAttribute('data-handle', handle);
+    var initSoc = again || (social ? (function (o) { o[social.net] = social.handle; return o; })({}) : null);
+    heroOpen(handle, platform, initSoc).setAttribute('data-handle', handle);
     card.setAttribute('aria-busy', 'true');
     q('.live-status').textContent = 'Starting the scan…';
     grow(h0);
