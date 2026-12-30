@@ -84,6 +84,26 @@ STILL_PX = """async (png) => { const load = u => new Promise((ok, no) => { const
   return {diff: +(d / (L.length * 3)).toFixed(1), lum: +m.toFixed(1), sd: +Math.sqrt(L.reduce((s, y) => s + (y - m) ** 2, 0) / L.length).toFixed(1)}; }"""
 
 
+PIP_OVER_PLANS = """async () => {
+  const p = document.querySelector('.pip'), g = document.querySelector('.plans'), top = g.getBoundingClientRect().top + scrollY, hits = [], ms = [];
+  const wait = t => new Promise(r => setTimeout(r, t));
+  const over = () => {
+    const a = p.getBoundingClientRect(), b = g.getBoundingClientRect();
+    return getComputedStyle(p).visibility !== 'hidden' && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  };
+  for (let y = top - innerHeight; y <= top + g.offsetHeight; y += 200) {
+    scrollTo({ top: y, behavior: 'instant' });
+    const t0 = performance.now();
+    await wait(50);
+    while (over() && performance.now() - t0 < 1000) await wait(25);   // the .2s fade, late on CI's software-rendered WebKit
+    ms.push(Math.round(performance.now() - t0));
+    if (over()) hits.push(Math.round(y));
+  }
+  scrollTo({ top: document.querySelector('#why').offsetTop, behavior: 'instant' }); await wait(300);
+  return { hits, ms, back: getComputedStyle(p).visibility === 'visible' };
+}"""
+
+
 def gesture_check(tag, engine):
     """check(), but declared in e2e.yml: on Linux WebKit, on and off, these mouse gestures miss a runner's wall-clock timing, or the mouse stops at the header's edge
     (measured: stuck at finger y 72-80, no pointerup). They print SKIP with their result; Chromium here (real touch, mouse) runs the same pip.js, WebKit on a Mac runs them."""
@@ -396,6 +416,8 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
                 shot(pg, f"{name}-scroll-form")
                 pg.evaluate("scrollTo(0, document.querySelector('#why').offsetTop)"); pg.wait_for_timeout(900); s = st(pg)
                 check(f"{vt} scrolled down the page: floating top-right, fully on screen", on_screen(s) and top_right(s), [s["box"], s["hdr"]])
+                over = pg.evaluate(PIP_OVER_PLANS)
+                check(f"{vt} pricing: the muted mini never paints over a plan card, back once past it", not over["hits"] and over["back"], over)
                 shot(pg, f"{name}-scrolled")
             ctx.close()
 
@@ -849,8 +871,8 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
               e["capOn"] and "real" in e["capText"] and not f["capOn"] and e["capShown"] == (not tiny), [e["capOn"], e["capText"], e["capShown"], e["sw"], f["capOn"]])
         ctx.close()
 
-    # mini: a phone's mini plays the 360p files, chosen while the page parses (no 720p request before expand); a computer's and
-    # /video/ opened directly 720p only. Requests as the route saw them (bypass, declared: page.route = no HTTP cache here)
+    # mini: the mini (phone and desktop) plays the 360p files, chosen while the page parses (no 720p request before expand),
+    # and expanding reveals the 720p layer; /video/ opened directly stays 720p only. Requests as the route saw them (bypass, declared: page.route = no HTTP cache here)
     def fr(pg):
         return pg.query_selector(".pip iframe").content_frame()
 
@@ -886,18 +908,11 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
         video_up(f)
         pg.wait_for_timeout(800)
         a, got, q = f.evaluate(HD_J), vfiles(n0), parse_qs(urlsplit(s["src"]).query)
-        if phone:
-            check(f"{tag} mini: {what}: 360p file playing (640 px), ?mini=1, no 720p request and no HD layer before expand", a["src"] in F360 and a["w"] == 640 and q.get("mini") == ["1"] and got and all(x in F360 for x in got) and not a["hd"], [a["src"], a["w"], q, got, a["hd"]])
-            if what != "report":   # the main flow below has the details
-                pg.tap(".pip-exp")
-                ok = hd_on(f)
-                check(f"{tag} hd: {what}: expand reveals the 720p layer", ok and hd_ok(f.evaluate(HD_J)), f.evaluate(HD_J))
-        else:
-            check(f"{tag} mini: {what}: computer: 720p file (1280 px), no ?mini, no jack-360 request", a["src"] in F720 and a["w"] == 1280 and "mini" not in q and got and all(x in F720 for x in got), [a["src"], a["w"], q, got])
-            pg.click(".pip-exp")
-            pg.wait_for_timeout(1200)
-            a = f.evaluate(HD_J)
-            check(f"{tag} mini: {what}: computer: expand adds no second video", a["n"] == 1 and not a["hd"] and a["src"] in F720, [a["n"], a["hd"], a["src"]])
+        check(f"{tag} mini: {what}: 360p file playing (640 px), ?mini=1, no 720p request and no HD layer before expand", a["src"] in F360 and a["w"] == 640 and q.get("mini") == ["1"] and got and all(x in F360 for x in got) and not a["hd"], [a["src"], a["w"], q, got, a["hd"]])
+        if what != "report":   # the main flow below has the details
+            (pg.tap if phone else pg.click)(".pip-exp")
+            ok = hd_on(f)
+            check(f"{tag} hd: {what}: expand reveals the 720p layer", ok and hd_ok(f.evaluate(HD_J)), f.evaluate(HD_J))
         ctx.close()
     ctx, pg, cdp = new_ctx()
     n0 = len(net["video"])

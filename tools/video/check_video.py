@@ -60,8 +60,8 @@ CTA_TEXT = "Type your name in the link → this video rebuilds with YOUR leaks"
 MIN_HOLD = 1.95                     # seconds from removed to out: wipe + stamp + slide-out
 EPS = 1e-6                          # cues are 2-decimal seconds: 17.96 - 16.01 is 1.9499.. in floats
 CUES = ("data-cue-live", "data-cue-removed", "data-cue-out")
-VIDEO_BUDGET = 60_000_000   # the real recording replaces the ~0.2 MB placeholder; keep the repo sane
-MINI_BUDGET = 4_000_000   # jack-360.*: what a phone's mini player streams on Slow 4G
+VIDEO_BUDGET = 7_000_000    # jack.*: 720p 2-pass VP9 / H.264 (~5.2-6.0 MB)
+MINI_BUDGET = 2_300_000     # jack-360.*: 360p 2-pass VP9 / H.264 (~2.1-2.3 MB)
 WHITEBOARD = ("Telegram", "Fapello", "Nudogram", "Erome", "Leakheaven", "Pornhub", "YouPorn", "JustTheGays")   # his whiteboard's site list
 PILL = 2.0   # js/video-overlays.js: the named "for <name>" pill shows 0 .. 2 s, then from data-cue-say
 

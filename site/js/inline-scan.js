@@ -366,14 +366,6 @@
     var tok = ++token;
     asked = Date.now();
     mediaTok++;
-    setBusy(true);
-    if (F) F.reset();
-    var h0 = card.offsetHeight;
-    heroOpen(handle, platform).setAttribute('data-handle', handle);
-    card.setAttribute('aria-busy', 'true');
-    q('.live-status').textContent = 'Starting the scan…';
-    grow(h0);
-    bring();
     E.runScan({ platform: platform, handle: handle, social: social, socials: again, fresh: !!again,
       onProgress: function (t) { if (tok === token) progress(t); },
       onResult: function (raw) {
@@ -396,6 +388,14 @@
         heroError(e.kind, handle, platform);
         settle();
       } });
+    setBusy(true);
+    if (F) F.reset();
+    var h0 = card.offsetHeight;
+    heroOpen(handle, platform).setAttribute('data-handle', handle);
+    card.setAttribute('aria-busy', 'true');
+    q('.live-status').textContent = 'Starting the scan…';
+    grow(h0);
+    bring();
   }
 
   // ---------- boot ----------

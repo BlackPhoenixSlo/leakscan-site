@@ -601,6 +601,82 @@ SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
     "rest).", 1)
 
 
+def start_prefetch(platform, handle, fetch=None, socials=None):
+    """Run IG/OG profile fetches + avatar download in a background thread while CSE runs.
+    Returns join(timeout) -> (instagram, og, avatar) or None on failure/timeout."""
+    fetch = fetch or urlopen
+    if not valid_handle(handle):
+        return lambda timeout=0: (None, None, None)
+    declared = clean_socials(socials)
+    ig_h = declared.get("instagram") or handle
+    short_p = _short_platform(platform)
+    og_targets = ["tiktok"]
+    if short_p in OG_PAGES and short_p not in og_targets:
+        og_targets.append(short_p)
+    box, done = {}, __import__("threading").Event()
+
+    def run():
+        try:
+            with _cf.ThreadPoolExecutor(max_workers=2 + len(og_targets)) as ex:
+                f_html = ex.submit(_ig_html, fetch, ig_h)
+                f_api = ex.submit(_ig_api, fetch, ig_h)
+                f_og = {p: ex.submit(_og_page, fetch, p, handle) for p in og_targets}
+                html_res, api_res = f_html.result(), f_api.result()
+                og = {p: f.result() for p, f in f_og.items()}
+            ig = None
+            if html_res or api_res:
+                ig = dict(html_res or {})
+                for k, v in (api_res or {}).items():
+                    if v not in (None, [], ""):
+                        ig[k] = v
+                for k in ("full_name", "followers", "avatar_url", "biography", "bio_links"):
+                    ig.setdefault(k, [] if k == "bio_links" else None)
+            og = {p: v for p, v in og.items() if v} or None
+            av = fetch_avatar({"instagram": ig, "og": og}, fetch=fetch, timeout=FETCH_TIMEOUT)
+            box["r"] = (ig, og, av)
+        except Exception:
+            box["r"] = (None, None, None)
+        finally:
+            done.set()
+
+    __import__("threading").Thread(target=run, daemon=True).start()
+    return lambda timeout=FETCH_TIMEOUT: box["r"] if done.wait(max(0.0, timeout)) and "r" in box else None
+
+
+def build_profile_prefetched(platform, handle, cse_items, prefetch_join, fetch=None, llm=None,
+                             budget=PROFILE_BUDGET, socials=None, hints=None):
+    """Like build_profile(), reusing already-started IG/OG + avatar fetches."""
+    if not prefetch_join:
+        return build_profile(platform, handle, cse_items, fetch=fetch, llm=llm, budget=budget, socials=socials, hints=hints)
+    llm = llm or deepseek_json
+    t0 = time.monotonic()
+    declared = clean_socials(socials)
+    src = {"handle": handle, "platform": _short_platform(platform),
+           "instagram": None, "og": None, "google": []}
+    if declared:
+        src["declared"] = declared
+    if clean_hints(hints):
+        src["other_names"] = clean_hints(hints)
+    ig_h = declared.get("instagram") or handle
+    if ig_h != handle:
+        src["ig_handle"] = ig_h
+    for it in (cse_items or [])[:200]:
+        link = it.get("link") if isinstance(it, dict) else None
+        if not link:
+            continue
+        src["google"].append({"title": (it.get("title") or "")[:200], "link": link[:300],
+                              "snippet": (it.get("snippet") or "")[:300]})
+    src["google"].sort(key=lambda g: _account_of(g["link"]) is None)
+    src["google"] = src["google"][:GOOGLE_CAP]
+    got = prefetch_join(max(1.0, budget - 3.0))
+    ig, og, av = got if got is not None else (None, None, None)
+    src["instagram"], src["og"] = ig, og
+    llm_timeout = min(LLM_TIMEOUT, budget - (time.monotonic() - t0) - 0.5)
+    if llm_timeout < 2:
+        return fallback_profile(src, avatar=bool(av)), av, src
+    return extract_profile(src, llm=llm, timeout=llm_timeout, avatar=bool(av)), av, src
+
+
 def clean_hints(hints):
     """{"names": [display-name candidates], "aliases": [other handles]} from leak pages, capped."""
     h = hints if isinstance(hints, dict) else {}
