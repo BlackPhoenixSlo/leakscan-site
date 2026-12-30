@@ -87,10 +87,12 @@ STILL_PX = """async (png) => { const load = u => new Promise((ok, no) => { const
 PIP_OVER_PLANS = """async () => {
   const p = document.querySelector('.pip'), g = document.querySelector('.plans'), top = g.getBoundingClientRect().top + scrollY, hits = [], ms = [];
   const wait = t => new Promise(r => setTimeout(r, t));
+  const vid = () => { try { return p.querySelector('iframe').contentDocument.querySelector('.vo-video'); } catch (e) { return null; } };
   const over = () => {
     const a = p.getBoundingClientRect(), b = g.getBoundingClientRect();
     return getComputedStyle(p).visibility !== 'hidden' && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
   };
+  let yielded = false, pausedWhileYield = true;
   for (let y = top - innerHeight; y <= top + g.offsetHeight; y += 200) {
     scrollTo({ top: y, behavior: 'instant' });
     const t0 = performance.now();
@@ -98,9 +100,15 @@ PIP_OVER_PLANS = """async () => {
     while (over() && performance.now() - t0 < 1000) await wait(25);   // the .2s fade, late on CI's software-rendered WebKit
     ms.push(Math.round(performance.now() - t0));
     if (over()) hits.push(Math.round(y));
+    if (p.classList.contains('yield')) {
+      yielded = true;
+      const v = vid();
+      if (v && !v.paused) pausedWhileYield = false;
+    }
   }
   scrollTo({ top: document.querySelector('#why').offsetTop, behavior: 'instant' }); await wait(300);
-  return { hits, ms, back: getComputedStyle(p).visibility === 'visible' };
+  const v = vid();
+  return { hits, ms, back: getComputedStyle(p).visibility === 'visible', yielded, pausedWhileYield, resumedAfterYield: !v || !v.paused };
 }"""
 
 
@@ -417,7 +425,87 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
                 pg.evaluate("scrollTo(0, document.querySelector('#why').offsetTop)"); pg.wait_for_timeout(900); s = st(pg)
                 check(f"{vt} scrolled down the page: floating top-right, fully on screen", on_screen(s) and top_right(s), [s["box"], s["hdr"]])
                 over = pg.evaluate(PIP_OVER_PLANS)
-                check(f"{vt} pricing: the muted mini never paints over a plan card, back once past it", not over["hits"] and over["back"], over)
+                check(f"{vt} pricing: the muted mini never paints over a plan card, pauses while yielded, resumes past it",
+                      not over["hits"] and over["back"] and (not over["yielded"] or (over["pausedWhileYield"] and over["resumedAfterYield"])), over)
+                if scheme == "light":
+                    def set_hidden(val):
+                        pg.evaluate("""(h) => {
+                            Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+                            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => h ? 'hidden' : 'visible' });
+                            document.dispatchEvent(new Event('visibilitychange'));
+                        }""", val)
+                    try:
+                        # 1. muted + hidden pauses and resumes at the same spot
+                        set_hidden(True)
+                        pg.wait_for_timeout(250)
+                        s_hid = st(pg)
+                        t_hid = s_hid["v"]["t"] if isinstance(s_hid["v"], dict) else -1
+                        set_hidden(False)
+                        pg.wait_for_timeout(450)
+                        s_vis = st(pg)
+                        t_vis = s_vis["v"]["t"] if isinstance(s_vis["v"], dict) else -1
+                        check(f"{vt} hidden tab: muted mini pauses when hidden and resumes at same spot when visible",
+                              isinstance(s_hid["v"], dict) and s_hid["v"]["paused"] and not s_vis["v"]["paused"] and t_vis >= t_hid,
+                              {"hid": s_hid["v"], "vis": s_vis["v"]})
+                        # 2. scrolled past .plans while hidden resumes once visible
+                        pg.evaluate("""() => {
+                            const g = document.querySelector('.plans');
+                            scrollTo({ top: g.getBoundingClientRect().top + scrollY - 120, behavior: 'instant' });
+                        }""")
+                        pg.wait_for_timeout(350)
+                        set_hidden(True)
+                        pg.wait_for_timeout(150)
+                        pg.evaluate("scrollTo({ top: document.querySelector('#why').offsetTop, behavior: 'instant' })")
+                        pg.wait_for_timeout(250)
+                        s_past_hid = st(pg)
+                        set_hidden(False)
+                        pg.wait_for_timeout(450)
+                        s_past_vis = st(pg)
+                        check(f"{vt} hidden tab: scrolled past plans while hidden stays paused until visible, then resumes",
+                              isinstance(s_past_hid["v"], dict) and s_past_hid["v"]["paused"] and not s_past_vis["v"]["paused"],
+                              {"hid": s_past_hid["v"], "vis": s_past_vis["v"]})
+                        # 3. sound on + hidden keeps playing
+                        pg.locator(".pip-snd").click()
+                        pg.wait_for_timeout(200)
+                        set_hidden(True)
+                        pg.wait_for_timeout(300)
+                        s_snd = st(pg)
+                        set_hidden(False)
+                        pg.wait_for_timeout(150)
+                        check(f"{vt} hidden tab: sound on keeps playing while hidden",
+                              isinstance(s_snd["v"], dict) and not s_snd["v"]["muted"] and not s_snd["v"]["paused"], s_snd["v"])
+                        pg.locator(".pip-snd").click()
+                        pg.wait_for_timeout(150)
+                        # 4. paused by visitor + hidden + visible stays paused
+                        pg.locator(".pip-pp").click()
+                        pg.wait_for_timeout(150)
+                        set_hidden(True)
+                        pg.wait_for_timeout(150)
+                        set_hidden(False)
+                        pg.wait_for_timeout(300)
+                        s_usr = st(pg)
+                        check(f"{vt} hidden tab: stays paused on return if visitor paused it",
+                              isinstance(s_usr["v"], dict) and s_usr["v"]["paused"], s_usr["v"])
+                        pg.evaluate("() => { const v = document.querySelector('.pip iframe').contentDocument.querySelector('.vo-video'); if (v) v.play(); }")
+                        pg.wait_for_timeout(200)
+                        # 5. tucked while hidden stays paused when visible
+                        set_hidden(True)
+                        pg.wait_for_timeout(150)
+                        pg.locator(".pip-pp").focus()
+                        pg.keyboard.press("Escape")
+                        pg.wait_for_timeout(150)
+                        set_hidden(False)
+                        pg.wait_for_timeout(300)
+                        s_tuck = st(pg)
+                        check(f"{vt} hidden tab: tucked while hidden stays paused when visible",
+                              s_tuck["tucked"] and isinstance(s_tuck["v"], dict) and s_tuck["v"]["paused"], s_tuck["v"])
+                        pg.locator(".pip-tab").click()
+                        pg.wait_for_timeout(200)
+                    finally:
+                        pg.evaluate("""() => {
+                            delete document.hidden; delete document.visibilityState;
+                            document.dispatchEvent(new Event('visibilitychange'));
+                        }""")
                 shot(pg, f"{name}-scrolled")
             ctx.close()
 
