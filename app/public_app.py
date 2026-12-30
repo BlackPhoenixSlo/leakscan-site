@@ -227,7 +227,7 @@ def _profile_cse_items(handle, items):
         return []
 
 
-def _quick_profile(handle, platform, items, socials=None, hints=None):  # one-project: hints
+def _quick_profile(handle, platform, items, socials=None, hints=None, prefetch=None):  # one-project: hints
     """-> (profile|None, avatar(bytes, ext)|None, sources|None). Never raises, never exceeds
     ~budget+2s. sources go on to media_gather (profile refine with web snippets)."""
     box = {}
@@ -237,8 +237,8 @@ def _quick_profile(handle, platform, items, socials=None, hints=None):  # one-pr
             t0 = time.monotonic()
             more = _profile_cse_items(handle, items)
             budget = profile_extract.PROFILE_BUDGET - (time.monotonic() - t0)
-            prof, av, src = profile_extract.build_profile(platform, handle, more + list(items or []),
-                                                          budget=budget, socials=socials, hints=hints)  # one-project: hints
+            prof, av, src = profile_extract.build_profile_prefetched(platform, handle, more + list(items or []),  # one-project: profile prefetch
+                                                                     prefetch, budget=budget, socials=socials, hints=hints)  # one-project: hints
             box["r"] = (prof, av, src)
         except Exception as e:
             _event(f"profile failed: {type(e).__name__}")
@@ -1553,14 +1553,14 @@ def scan_begin(handle, platform, aliases, socials, rows, results, prog, started,
     return {"aliases": info, "hints": {"names": names, "aliases": found}, "join": join}, rows, results
 
 
-def quick_google(handle, aliases, prog=None, errors=None):
+def quick_google(handle, aliases, prog=None, errors=None, on_call=None):
     """The Quick scan's Google step (handle first in aliases): each alias's bare query, then the prefixed seeds (+1 call
     per extra alias), and a shallow depth fallback when too few sites turned up -> (per-URL items, per-host rows,
     Google's raw total). Raises what cse_search_wide raises; failed calls go to `errors`."""
     seeds = [(a, a) for a in aliases] + [(f"{p} {a}", a) for a in aliases for p in CSE_PREFIXES]
     results, raw_total = cse_scanner.cse_search_wide(
         [q for q, _ in seeds], max_calls=CSE_QUICK_CALLS + len(aliases) - 1, on_progress=prog,
-        tags=[a for _, a in seeds], errors=errors)
+        tags=[a for _, a in seeds], errors=errors, on_call=on_call)
     rows = cse_scanner.summarize_cse(results)
     if len(rows) < MIN_SITES_FOR_FALLBACK and FALLBACK_EXTRA_PAGES > 0:
         try:
@@ -1570,6 +1570,17 @@ def quick_google(handle, aliases, prog=None, errors=None):
         except Exception:
             pass
     return results, rows, raw_total
+
+
+def _profile_prefetch_hook(platform, handle, socials):
+    """Returns (on_call_hook, get_join): starts IG/OG + avatar prefetch on the first CSE call that returns items."""
+    box = [None]
+
+    def on_call(_call_idx, items):
+        if items and PROFILE_ENABLED and box[0] is None:
+            box[0] = profile_extract.start_prefetch(platform, handle, socials=socials)
+
+    return on_call, lambda: box[0]
 
 
 def quick_candidates(handle, aliases):
@@ -2335,8 +2346,9 @@ class Handler(BaseHTTPRequestHandler):
         if not cse_scanner.cse_available():
             return wc.sse_fail(self, "Quick search isn't configured right now. Try the deep scan.")
         prog = lambda m: wc.sse(self, "progress", m)
+        on_call, get_prefetch = _profile_prefetch_hook(platform, handle, socials)  # one-project: profile prefetch
         try:
-            results, rows, raw_total = quick_google(handle, aliases, prog, errors)  # one-project: tracker candidates
+            results, rows, raw_total = quick_google(handle, aliases, prog, errors, on_call=on_call)  # one-project: tracker candidates
         except Exception:
             return wc.sse_fail(self, "Quick search is temporarily unavailable. Please try again.")
         if errors and not rows:  # one-project: scan unfinished
@@ -2359,7 +2371,7 @@ class Handler(BaseHTTPRequestHandler):
         profile, avatar, sources = None, None, None
         if PROFILE_ENABLED:
             prog("Reading your public profile…")
-            profile, avatar, sources = _quick_profile(handle, platform, results, socials, hints=op["hints"])  # one-project: hints
+            profile, avatar, sources = _quick_profile(handle, platform, results, socials, hints=op["hints"], prefetch=get_prefetch())  # one-project: hints
             profile = profile_extract.merge_found_accounts(profile, op["aliases"]["socials"], socials, platform)  # one-project: hints
         rows, results, status, pub, mega_key = scan_end(op, handle, rows, results, google_total)  # one-project: scan_end
         if errors and not rows:  # one-project: scan unfinished (all it found was on an aggregator's host)
