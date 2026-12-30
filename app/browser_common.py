@@ -39,7 +39,6 @@ def _resolve_ws_bounded(profile_id, timeout):
     """Resolve the Incogniton CDP ws in a SUBPROCESS with a hard timeout, so the
     tool can never hang on the connect module's internal 90s GUI-capture wait.
     Returns the ws string or None."""
-    import subprocess
     pid = profile_id or ""
     # resolve_cdp_ws() print()s diagnostics to stdout; we capture stdout as the ws
     # URL, so divert the library's chatter to stderr and emit ONLY the ws on stdout.
@@ -96,10 +95,6 @@ def acquire_browser(pw, *, headful=True, use_incogniton=True, profile_id=None, l
 
 
 # ── captcha operator alert (macOS) ──────────────────────────────────────────
-_BLOCK_HINTS = ("/sorry/", "captcha", "unusual traffic", "are you a robot",
-                "verify you are human", "whoa there", "blocked")
-
-
 def looks_blocked(page):
     """Generic check: does this page look like a bot-wall right now?"""
     try:

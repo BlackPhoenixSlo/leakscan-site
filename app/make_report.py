@@ -475,20 +475,6 @@ def bar(label, val, mx):
             f'<span class="bv">{val}</span></div>')
 
 
-def dom_table(dom_map, contacts, show_contact, cls_badge):
-    rows = ""
-    for d in sorted(dom_map, key=lambda x: -len(dom_map[x])):
-        urls = dom_map[d]
-        contact = ""
-        if show_contact:
-            em = (contacts.get(d, {}) or {}).get("best_email", "")
-            contact = f'<td><code>{esc(em)}</code></td>' if em else '<td><span class="mut">—</span></td>'
-        rows += (f'<tr><td class="dom">{esc(d)} {cls_badge}</td>'
-                 f'<td class="num">{len(urls)}</td>{contact}'
-                 f'<td><a href="{esc(urls[0])}" target="_blank" rel="noopener">open ↗</a></td></tr>')
-    return rows
-
-
 def links_block(dom_map, kind):
     """Collapsible, grouped, scrollable list of every URL (printed at the bottom)."""
     blocks = ""

@@ -1,5 +1,5 @@
 """Scenario parts `expired` (see tools/scan_e2e.py): reports retention trimmed, what a visitor reads at each tier."""
-from .again import asked_fresh, scan_log, slug_of
+from .again import scan_log, slug_of
 from .common import FX, PIP_AWAY, PROFILE, cfg, check, digits, new_ctx, served, top_ok
 
 TRIMMED, SUMMARY = "demoTrimmed1", "demoSummary1"

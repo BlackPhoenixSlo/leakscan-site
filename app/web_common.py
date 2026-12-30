@@ -88,63 +88,9 @@ def sse_fail(h, msg):
     sse(h, "done", "end")
 
 
-# --------------------------------------------------------- subprocess streamer
-def stream_subprocess(h, argv, timeout, cwd=None, on_progress=None):
-    """Run `argv`, forwarding each stderr line to the browser as an SSE
-    'progress' event (mirrors server.py:507-536). A watchdog Timer kills the
-    process after `timeout`s; if the client disconnects mid-stream the process
-    is killed too.
-
-    Returns the process return code on normal completion, or None if it could
-    not start or was killed by a client disconnect. The caller reads the tool's
-    output file afterwards (the scanners write results to <out>.json, not stdout).
-    """
-    try:
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE)
-    except Exception as e:
-        sse_fail(h, f"could not start scan: {e}")
-        return None
-
-    killer = threading.Timer(timeout, proc.kill)
-    killer.daemon = True
-    killer.start()
-    disconnected = False
-    buf = b""
-    try:
-        while True:
-            chunk = proc.stderr.read1(1024)
-            if not chunk:
-                break
-            buf += chunk
-            parts = re.split(rb"[\r\n]", buf)
-            buf = parts.pop()
-            for ln in parts:
-                s = ln.decode("utf-8", "replace").rstrip()
-                if not s.strip():
-                    continue
-                if on_progress:
-                    on_progress(s)
-                if not sse(h, "progress", s):
-                    proc.kill()
-                    disconnected = True
-                    return None
-        if buf.strip():
-            s = buf.decode("utf-8", "replace").rstrip()
-            if on_progress:
-                on_progress(s)
-            sse(h, "progress", s)
-    finally:
-        killer.cancel()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
-    return None if disconnected else proc.returncode
-
-
+# --------------------------------------------------------- subprocess runner
 def run_subprocess(argv, timeout, cwd=None, on_line=None, env=None):
-    """Headless variant of stream_subprocess for background jobs: run `argv` and
+    """Run `argv` for a background job and
     invoke on_line(str) for each stderr line. No HTTP handler and no client-
     disconnect kill — the job outlives any single connection (this is what lets a
     scan survive a page reload). A watchdog Timer still kills it after `timeout`s.

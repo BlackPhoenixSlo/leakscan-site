@@ -48,7 +48,6 @@ SHIPPABLE_EXT = (
     "webp|jpg|jpeg|png|svg|gif|ico|avif|"
     "mp4|mov|webm|pdf|woff2?"
 )
-HAS_EXT = re.compile(rf"\.(?:{SHIPPABLE_EXT})$", re.I)
 
 CSS_URL = re.compile(r"""url\(\s*['"]?([^'")]+)['"]?\s*\)""", re.I)
 QUOTED_PATH = re.compile(rf"""["']((?:https?:)?//?[^"'\s]+|[^"'\s]+\.(?:{SHIPPABLE_EXT}))["']""", re.I)
