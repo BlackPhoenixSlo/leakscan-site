@@ -108,8 +108,8 @@ h1 { font-size: clamp(30px, 7vw, 46px); line-height: 1.1; margin: 6px 0 14px; le
 .results-head .big { font-size: clamp(26px, 6vw, 38px); font-weight: 800; margin: 4px 0; }
 .results-head .aged { margin-top: 10px; }
 .results-head .aged-again { color: inherit; text-decoration: underline; }
-.results-head .found .big { color: var(--danger); }
-.results-head .clear .big { color: var(--ok); }
+.results-head.found .big { color: var(--danger); }
+.results-head.clear .big { color: var(--ok); }
 .results-list { display: grid; gap: 10px; margin: 10px 0 22px; }
 
 .share-row { display: flex; gap: 12px; align-items: center; justify-content: center; flex-wrap: wrap; margin-bottom: 26px; }

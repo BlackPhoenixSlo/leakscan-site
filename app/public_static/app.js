@@ -505,16 +505,16 @@ function _liveScaffold(handle) {
     stats.innerHTML =
       '<div class="stat"><div class="k">Confirmed leaks</div>' +
         '<div class="v" id="live-stat-leaks"><span class="skel-pill">confirming…</span></div>' +
-        '<div class="sub">verified once the scan finishes</div></div>' +
+        '<div class="s">verified once the scan finishes</div></div>' +
       '<div class="stat"><div class="k">Candidates found</div>' +
         '<div class="v" id="live-stat-cand">0</div>' +
-        '<div class="sub">media detected so far</div></div>' +
+        '<div class="s">media detected so far</div></div>' +
       '<div class="stat"><div class="k">Sites</div>' +
         '<div class="v" id="live-stat-sites">0</div>' +
-        '<div class="sub">where copies were detected</div></div>' +
+        '<div class="s">where copies were detected</div></div>' +
       '<div class="stat q"><div class="k">Takedown quote</div>' +
         '<div class="v" id="live-stat-quote"><span class="skel-pill">pending</span></div>' +
-        '<div class="sub">calculated at confirmation</div></div>';
+        '<div class="s">calculated at confirmation</div></div>';
   }
   _liveSigs = {};
 }
@@ -1891,7 +1891,6 @@ function initHome() {
     clearResumeHash();
     $("handle").value = ""; showPanel("landing"); $("handle").focus();
   });
-  wireShareButton();
 
   // A deep scan in the URL hash means we reloaded / returned mid-scan -> resume it.
   const hm = (location.hash || "").match(/^#s=([A-Za-z0-9_-]{6,24})$/);
