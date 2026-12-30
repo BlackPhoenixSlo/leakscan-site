@@ -270,7 +270,12 @@
   }
 
   var scanned = false;
-  document.addEventListener('leakscan:result', function (e) { scanned = true; render(e.detail); });   // an in-page scan
+  document.addEventListener('leakscan:result', function (e) {   // an in-page scan; defer below-the-fold DOM rebuild past hero paint
+    scanned = true;
+    var d = e.detail;
+    if (window.requestAnimationFrame) requestAnimationFrame(function () { setTimeout(function () { render(d); }, 0); });
+    else setTimeout(function () { render(d); }, 0);
+  });
   var slug = E.currentSlug();
   if (slug && window.fetch) E.fetchResult(slug).then(function (r) { if (!scanned) render(r); }, function () { /* the demo */ });
 })();
