@@ -19,7 +19,7 @@
 ## Free, before you pay anything
 - Free scan: runs right here on the site. Type your OnlyFans handle into the box at the top of the page and press "Scan now". It searches for copies of your content and gives you a report link with every link it found. "Free. No account. You see every link it finds." No account, no card. The scan also has its own page (scan/). Or just message Jaka on Telegram, WhatsApp or email.
 - One page removed free, so you see it work: send Jaka the report link. He picks one leak page, usually the simplest site, and gets it taken down. You see the work and the result before any money changes hands.
-- Then €900/month or €500 one-time, only if you continue.
+- Then €900/month or €2,470 one-time, only if you continue.
 
 ## Pricing (prices in EUR), "Two plans."
 "Prices in EUR. One page removed free first; pay only if you continue." Both plans include notices to sites, hosts and registrars, and Google de-indexing. Every removal, the free page too, starts with a signed one-page Copyright Enforcement Authorization. Signing is free. Both plans also include your website (see "Your website").
@@ -31,7 +31,7 @@ Monthly removal: €900 / month ("I keep watching.")
 - Renews monthly; cancel anytime
 - Button: "Ask about monthly" (Telegram)
 
-One-time clean: €500 one-time ("One big clean-up.")
+One-time clean: €2,470 one-time ("One big clean-up.")
 - Everything found is filed in week 1
 - 40 days of re-upload filing
 - Day 40: you decide what's next
@@ -106,7 +106,7 @@ A: No. There's no account, no app and no card. The free scan runs right here fro
 - #free: the Before / After Google phones (inside #website).
 - #pricing: "Two plans.": both plans and prices, a Telegram button per plan.
 - #plan-monthly: Monthly removal plan (€900 / month).
-- #plan-once: One-time clean plan (€500 one-time).
+- #plan-once: One-time clean plan (€2,470 one-time).
 - #faq: FAQ, straight answers.
 - #removals: "Where I remove from": re-enacted removals on Mega, X, Reddit and a leak site.
 - #contact: "Ran the scan? Send me the report link." Telegram, WhatsApp, email.

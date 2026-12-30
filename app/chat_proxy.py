@@ -85,7 +85,7 @@ reply."""
 
 # Landing-site FAQ mode (the "Ask AI before you DM me" popup on the GitHub Pages landing).
 # Grounded ONLY in kb_landing.md; replies render as markdown links in the popup.
-LANDING_PRICE = "€900/month or €500 one-time"
+LANDING_PRICE = "€900/month or €2,470 one-time"
 LANDING_SYSTEM_PROMPT = f"""You are the "Ask AI" helper on the LeakScan landing page. LeakScan is run by \
 Jaka, a real person who checks every link and files every takedown himself. Visitors ask you questions \
 before they decide to DM him.
