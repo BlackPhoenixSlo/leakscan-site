@@ -42,6 +42,17 @@ class TestCandidates(Base):
         self.assertEqual(st.candidates(PAGE, "<img src='javascript:x'><img src='/a.svg'>", ["miavale"]), [])
         self.assertEqual(st.candidates(PAGE, "<img src=", ["miavale"]), [])
 
+    def test_malformed_src_skips_only_that_image(self):
+        html = (
+            '<img src="http://[::1" alt="miavale">'
+            '<img src="/content/miavale/good_1.jpg" alt="miavale">'
+            '<img src="http://bad]ipv6/miavale.jpg" alt="miavale">'
+        )
+        self.assertEqual(
+            st.candidates(PAGE, html, ["miavale"]),
+            ["https://example-leaks.test/content/miavale/good_1.jpg"],
+        )
+
     def test_shrink(self):
         mime, out = st.shrink(picture())
         self.assertEqual(mime, "image/jpeg")

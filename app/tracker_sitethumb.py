@@ -81,8 +81,12 @@ def candidates(page_url, html, names):
     keys = [k for k in (_NOT.sub("", n.lower()) for n in names) if len(k) >= 3]
     scored, seen = [], set()
     for i, (src, a) in enumerate(p.found):
-        url = urljoin(page_url, src.strip())
-        if urlsplit(url).scheme not in ("http", "https") or url in seen or _JUNK.search(url) or _small(a):
+        try:
+            url = urljoin(page_url, src.strip())
+            scheme = urlsplit(url).scheme
+        except ValueError:
+            continue
+        if scheme not in ("http", "https") or url in seen or _JUNK.search(url) or _small(a):
             continue
         seen.add(url)
         flat, alt = _NOT.sub("", url.lower()), a.get("alt", "")
