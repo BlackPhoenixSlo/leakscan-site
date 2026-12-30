@@ -182,28 +182,38 @@
           r.domain + ': ' + (r.title || path) + ' (' + r.badge + ', opens in a new tab)')]);
       }))]);
       if (n > ROWS) links.appendChild(make('p', 'live-more', ['+ ' + (n - ROWS) + ' more in the full report']));
-      var tabs = [['links', 'Links', n, links]], strip = null;
+      var tabs = [['links', 'Links', n, links]], strip = null, deferred = [];
       pics = E.gallery(m.images, m.slug);
       if (pics.count().alive) {
-        strip = heroStrip(m, pics, links);
+        strip = heroStrip(m, pics, links, deferred);
         links.appendChild(strip.box);
-        // Images: a grid of the first ones
-        // GRID_ROWS rows of the grid's columns (CSS --live-grid-cols: 3 on phones, else 4): fills the Links panel's height
-        var GRID = GRID_ROWS * (parseInt(getComputedStyle(document.documentElement).getPropertyValue('--live-grid-cols'), 10) || 4);
-        var imgsN = make('p'), imgsMore = make('a', 'live-more live-more-a', [], { href: E.reportUrl(m.slug) }), grid = make('div', 'live-panel', [
-          make('div', 'live-imgs-head', [imgsN, E.revealButton(live)]), pics.view(make('div', 'live-grid'), GRID, pics.tile()), imgsMore]);
+        // Images: a grid of the first ones (populated on tab select or right after first paint)
+        var GRID = GRID_ROWS * (window.innerWidth <= 559 ? 3 : 4);
+        var imgsN = make('p'), imgsMore = make('a', 'live-more live-more-a', [], { href: E.reportUrl(m.slug) }), gridBox = make('div', 'live-grid');
+        var grid = make('div', 'live-panel', [make('div', 'live-imgs-head', [imgsN, E.revealButton(live)]), gridBox, imgsMore]);
+        var fillGrid = function () { if (gridBox.isConnected && !gridBox.children.length) pics.view(gridBox, GRID, pics.tile()); };
+        deferred.push(fillGrid);
         tabs.push(['images', 'Images', pics.count().text, grid]);
       }
-      // Sites: per site, its first link
-      var sites = make('div', 'live-panel live-panel-sites', [make('ul', 'report-rows live-sites', m.sites.slice(0, MAX_SITES).map(function (s) {
-        return make('li', '', [rowLink(m, s.url, s.domain, s.thumb, [make('span', 'live-dom', [s.domain]),
-          make('span', 'live-ttl', [s.url.replace(/^https?:\/\/(www\.)?/, '')])],
-          make('span', 'chip chip-soft', [s.n + ' ' + E.plural(s.n, 'link', 'links')]), s.domain + ': ' + s.n + ' ' + E.plural(s.n, 'link', 'links') + ' (opens its first link in a new tab)')]);
-      }))]);
-      sites.appendChild(make('a', 'live-more live-more-a', [], { href: E.reportUrl(m.slug) }));
+      // Sites: per site, its first link (populated on tab select or right after first paint)
+      var sitesList = make('ul', 'report-rows live-sites'), sitesMore = make('a', 'live-more live-more-a', [], { href: E.reportUrl(m.slug) });
+      var sites = make('div', 'live-panel live-panel-sites', [sitesList, sitesMore]);
+      var fillSites = function () {
+        if (!sitesList.isConnected || sitesList.children.length) return;
+        m.sites.slice(0, MAX_SITES).forEach(function (s) {
+          sitesList.appendChild(make('li', '', [rowLink(m, s.url, s.domain, s.thumb, [make('span', 'live-dom', [s.domain]),
+            make('span', 'live-ttl', [s.url.replace(/^https?:\/\/(www\.)?/, '')])],
+            make('span', 'chip chip-soft', [s.n + ' ' + E.plural(s.n, 'link', 'links')]), s.domain + ': ' + s.n + ' ' + E.plural(s.n, 'link', 'links') + ' (opens its first link in a new tab)')]));
+        });
+        fitSites(sites, m.sites.length);
+      };
+      deferred.push(fillSites);
       tabs.push(['sites', 'Sites', m.sites.length, sites]);
       body.appendChild(tabBar(tabs));
       body.appendChild(make('div', 'live-panels', tabs.map(function (t) { return t[3]; })));
+      var runDeferred = function () { deferred.splice(0).forEach(function (fn) { fn(); }); };
+      body.querySelector('.live-tabs').addEventListener('click', runDeferred, { once: true });
+      if (window.requestAnimationFrame) requestAnimationFrame(function () { setTimeout(runDeferred, 0); }); else setTimeout(runDeferred, 0);
       if (strip) {   // the counts say what shows (E.gallery: "24+" until every image is checked, never more)
         var tabN = body.querySelector('#tab-report-images .live-tab-n'), counts = function (c) {
           var sure = c.ok === c.alive;
@@ -214,7 +224,6 @@
         };
         pics.onCount(counts);
       }
-      fitSites(sites, m.sites.length);
       if (strip) strip.start(); else if (D) D.stop();
     }
     var send = msgLinks();
@@ -228,8 +237,11 @@
   }
   // The Links panel's strip of what Google Images shows (pics.view): the idle drift (js/strip-drift.js), ← / → nav (off at
   // the ends), Pause / Play, Reveal; hidden once no image is left. → {box, start()}: start() once the card is laid out.
-  function heroStrip(m, pics, links) {
-    var strip = make('div', 'live-strip', [pics.view(make('div', 'live-strip-track'), STRIP, pics.tile())],
+  function heroStrip(m, pics, links, deferred) {
+    var track = make('div', 'live-strip-track'), tile = pics.tile();
+    pics.view(track, Math.min(8, STRIP), tile);
+    if (deferred && STRIP > 8) deferred.push(function () { if (track.isConnected) pics.view(track, STRIP); });
+    var strip = make('div', 'live-strip', [track],
       { role: 'group', 'aria-label': 'Google Images results for @' + m.handle }), sbox;
     var edges = function (x) {   // the nav buttons: back off at the start, forward off at the end
       var max = strip.scrollWidth - strip.clientWidth;
@@ -279,8 +291,9 @@
         more.textContent = '+ ' + left + ' more ' + E.plural(left, 'site', 'sites') + ' in the full report';
       }
     };
-    fit();
     if (window.ResizeObserver) new ResizeObserver(fit).observe(panel);
+    else if (window.requestAnimationFrame) requestAnimationFrame(fit);
+    else fit();
   }
   // [[key, label, count, panel]] → a tablist (E.tablist on the card handles click / keys); the panels share one grid
   // cell and a hidden one keeps its place (CSS), so switching never moves anything else.
@@ -359,7 +372,7 @@
     setBusy(false);
     var t = q('.live-title');
     if (t) t.focus({ preventScroll: true });
-    bring();
+    if (window.requestAnimationFrame) requestAnimationFrame(bring); else bring();
   }
   // again: the socials of a report's "Scan again" (a fresh scan of the same inputs, no reuse)
   function scan(handle, platform, social, again) {
@@ -383,8 +396,11 @@
         if (history.replaceState) history.replaceState(null, '', location.pathname + '?r=' + encodeURIComponent(m.slug) + location.hash);
         E.remember(raw, m.slug, m.handle, m.platform);
         heroResult(m, true);
-        if (F) F.render(m);
-        settle();   // then the engine's leakscan:result event re-personalizes the rest of the page
+        settle();
+        if (F) {
+          var rf = function () { if (tok === token) F.render(m); };
+          if (window.requestAnimationFrame) requestAnimationFrame(function () { setTimeout(rf, 0); }); else setTimeout(rf, 0);
+        }
       },
       onError: function (e) {
         if (tok !== token) return;
