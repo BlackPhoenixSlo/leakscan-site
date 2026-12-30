@@ -792,7 +792,7 @@ html.pop-lock { overflow: hidden; scrollbar-gutter: stable; }
 a.live-more-a { display: inline-flex; align-items: center; min-height: 32px; color: var(--accent); }
 
 /* tabs: Links / Images / Sites. The panels share one grid cell: the card is as tall as the tallest, switching moves nothing. */
-.live-tabs { display: flex; gap: 2px; margin: 10px 0 2px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.live-tabs { display: flex; gap: 2px; margin: 10px 0 2px; border-bottom: 1px solid var(--line); overflow: auto hidden; scrollbar-width: none; }
 .live-tabs::-webkit-scrollbar { display: none; }
 .live-tab { flex: none; display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 12px; margin-bottom: -1px; border: 0;
   border-bottom: 2px solid transparent; border-radius: 10px 10px 0 0; background: none; color: var(--muted); font: 600 .93rem/1 var(--sans);
