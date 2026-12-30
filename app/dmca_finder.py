@@ -92,7 +92,6 @@ _BRACKET_AT = r"(?:\(\s*at\s*\)|\[\s*at\s*\]|\{\s*at\s*\})"
 _DOTSEG = r"(?:\(\s*dot\s*\)|\[\s*dot\s*\]|\{\s*dot\s*\}|\.)"
 OBFUS_BRACKET = re.compile(
     rf"([a-z0-9._%+\-]+)\s*{_BRACKET_AT}\s*([a-z0-9][a-z0-9\-]*(?:\s*{_DOTSEG}\s*[a-z0-9\-]+)+)", re.I)
-DOT_SUB = re.compile(_DOT, re.I)
 MAILTO = re.compile(r"""mailto:([^"'>?\s]+)""", re.I)
 # Cloudflare email obfuscation: <span class="__cf_email__" data-cfemail="HEX"> and
 # <a href="/cdn-cgi/l/email-protection#HEX">. First hex byte is an XOR key for the rest.

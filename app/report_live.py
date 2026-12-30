@@ -26,7 +26,6 @@ import json
 import os
 import re
 import threading
-from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # 0 = no per-domain cap on the live candidate view (leakgallery prints in full); the total is

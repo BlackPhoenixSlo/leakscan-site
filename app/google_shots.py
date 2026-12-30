@@ -33,7 +33,6 @@ import io
 import json
 import os
 import re
-import sys
 from urllib.parse import quote_plus
 
 # Fully-unattended: a walled page is skipped, never voice-pinged/waited on.

@@ -12,7 +12,6 @@ import argparse
 import asyncio
 import http.server
 import json
-import os
 import pathlib
 import socketserver
 import sys

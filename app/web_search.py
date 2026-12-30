@@ -30,7 +30,7 @@ import re
 import signal
 import sys
 import time
-from urllib.parse import quote_plus, urlparse, parse_qs, unquote
+from urllib.parse import quote_plus, urlparse, parse_qs
 
 from netloc import registrable_domain, is_lowvalue_subdomain, norm_url
 
