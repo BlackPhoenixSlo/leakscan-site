@@ -421,6 +421,36 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
                 shot(pg, f"{name}-scrolled")
             ctx.close()
 
+    if not phone:
+        held_gtag = []
+        gtag_init = SCAN + "document.addEventListener('DOMContentLoaded', () => { const s = document.createElement('script'); s.async = true; s.src = '/__fake_gtag.js'; document.head.appendChild(s); }, {once: true});"
+        ctx, pg, _ = new_ctx(scheme="dark", init="try { " + gtag_init + " } catch (e) {}")
+        ctx.route("**/__fake_gtag.js", lambda r: held_gtag.append(r))
+        pg.goto(cfg.base, wait_until="domcontentloaded")
+        pg.wait_for_timeout(2000)
+        pre = pg.evaluate("""() => {
+            const le = performance.getEntriesByType('navigation')[0].loadEventStart;
+            const live = !!document.querySelector('.hero .report-card.is-live');
+            const thumbs = performance.getEntriesByType('resource').filter(e => e.name.includes('/api/thumb?')).length;
+            return {le: Math.round(le), live, thumbs};
+        }""")
+        check(f"{tag} vis: stored scan (gtag held 2 s): report renders before load and no /api/thumb starts before load",
+              bool(held_gtag) and pre["le"] == 0 and pre["live"] and pre["thumbs"] == 0, pre)
+        for r in held_gtag:
+            r.fulfill(status=200, body="", content_type="application/javascript")
+        try:
+            pg.wait_for_function("() => performance.getEntriesByType('navigation')[0].loadEventStart > 0 && performance.getEntriesByType('resource').some(e => e.name.includes('/api/thumb?'))", timeout=8000)
+        except Exception:   # noqa: BLE001 - reported below
+            pass
+        post = pg.evaluate("""() => {
+            const le = performance.getEntriesByType('navigation')[0].loadEventStart;
+            const rs = performance.getEntriesByType('resource').filter(e => e.name.includes('/api/thumb?'));
+            return {le: Math.round(le), total: rs.length, early: rs.filter(e => e.startTime < le).length};
+        }""")
+        check(f"{tag} vis: stored scan (gtag held 2 s): thumbs load after load fires",
+              post["le"] > 0 and post["total"] > 0 and post["early"] == 0, post)
+        ctx.close()
+
     # follow (Jack: "when I scroll up and down it didn't follow, it got hidden"): landing after a stored scan, dark. Every
     # animation frame (rAF sampler) while scrolling 3 screens down and back, slowly and with fast flicks: phone = the same
     # rect (±1 px) at every scroll position; desktop = fully on screen in every frame, the same rect whenever floating.
