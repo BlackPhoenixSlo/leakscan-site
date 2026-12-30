@@ -754,7 +754,7 @@ html.pop-lock { overflow: hidden; scrollbar-gutter: stable; }
 .live-skel-strip > span { display: flex; gap: 8px; overflow: hidden; }
 .live-skel-strip i { flex: none; width: 72px; height: 96px; border-radius: 10px; }
 @media (max-width: 559px) { .live-skel-strip i { width: 82px; } }
-.live-skel-act { display: grid; gap: 14px; margin-top: 12px; padding: 16px 14px; min-height: 160px; align-content: start; background: color-mix(in srgb, var(--surface-2) 55%, transparent); border-radius: 14px; }
+.live-skel-act { display: grid; gap: 14px; margin-top: 12px; padding: 16px 14px; min-height: 290px; align-content: start; background: color-mix(in srgb, var(--surface-2) 55%, transparent); border-radius: 14px; }
 .live-skel-act b { width: 150px; height: 44px; border-radius: 22px; }
 .live-skel-act b + b { width: 70%; height: 44px; }
 .live-skel i, .live-skel b { background: linear-gradient(90deg, var(--surface-2) 30%, color-mix(in srgb, var(--surface-2) 55%, var(--surface)) 50%, var(--surface-2) 70%) 0 0 / 300% 100%;
@@ -947,7 +947,7 @@ a.gi-card:focus-visible .gi-go { opacity: 1; transform: none; }
   .live-skel-strip { margin-top: 26px; padding-top: 8px; gap: 6px; }
   .live-skel-strip > b { margin: 4px 0 10px; }
   .live-skel-strip i { height: 72px; }
-  .live-skel-act { margin-top: 8px; min-height: 112px; padding: 10px 12px; gap: 10px; }
+  .live-skel-act { margin-top: 8px; min-height: 180px; padding: 10px 12px; gap: 10px; }
 }
 
 
