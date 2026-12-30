@@ -365,12 +365,15 @@ async def collect_layers(ctx, page):
 
 
 async def collect_hidden_audit(ctx, page):
-    """Switch to a blank foreground tab so `page` becomes genuinely document.hidden, then audit media/animations."""
-    blank = await ctx.new_page()
+    """Simulate a hidden tab (headless Chrome keeps visibilityState='visible' on bring_to_front)
+    by toggling document.hidden/visibilityState + dispatching visibilitychange, then audit media/anims."""
     try:
-        await blank.goto("about:blank")
-        await blank.bring_to_front()
-        await asyncio.sleep(0.5)
+        await page.evaluate("""() => {
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        await asyncio.sleep(0.35)
         snap = await page.evaluate(AUDIT_JS)
         playing_videos = [v for v in snap["videos"] if not v["paused"] and not v["ended"] and v["readyState"] >= 2]
         running_anims = [a for a in snap["animations"] if a["infinite"]]
@@ -382,8 +385,11 @@ async def collect_hidden_audit(ctx, page):
             "hidden_infinite_anim_list": running_anims,
         }
     finally:
-        await blank.close()
-        await page.bring_to_front()
+        await page.evaluate("""() => {
+            delete document.hidden;
+            delete document.visibilityState;
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
 
 
 async def launch_browser(pw):
