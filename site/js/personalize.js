@@ -532,8 +532,9 @@
   window.LeakScanPersonalize = { pollMedia: pollMedia };   // the scan page's / hero card's photo status
 
   if (!document.querySelector('[data-p]') && !isDemo) return; // e.g. scan/: poller only
-  document.addEventListener('leakscan:result', function (e) {   // a scan run on this page (scan-engine.js); defer below-the-fold work past hero paint
+  document.addEventListener('leakscan:result', function (e) {   // a scan run on this page (scan-engine.js)
     var d = e.detail;
+    if (!E._deferring) return apply(d);
     if (window.requestAnimationFrame) requestAnimationFrame(function () { setTimeout(function () { apply(d); }, 0); });
     else setTimeout(function () { apply(d); }, 0);
   });

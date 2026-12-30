@@ -328,9 +328,11 @@
         // an API that doesn't echo socials yet: what she typed next to the scan
         if (o.social && !(result.socials && typeof result.socials === 'object')) { result.socials = {}; result.socials[o.social.net] = o.social.handle; }
         o.onResult(result);
-        // a fresh result landed on this page: js/analytics.js fires synchronously (even in a background tab),
-        // while js/personalize.js and js/removals.js defer their below-the-fold DOM work past hero paint.
-        document.dispatchEvent(new CustomEvent('leakscan:result', { detail: result }));
+        // Dispatch synchronously so analytics.js fires even when rAF is held (background tab);
+        // _deferring lets personalize.js / removals.js defer below-the-fold DOM work past hero paint.
+        window.LeakScanEngine._deferring = true;
+        try { document.dispatchEvent(new CustomEvent('leakscan:result', { detail: result })); }
+        finally { window.LeakScanEngine._deferring = false; }
       }
       else { var n = new Error('network'); n.kind = 'network'; o.onError(n); }
     }, function (e) { o.onError(e); });

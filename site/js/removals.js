@@ -270,9 +270,10 @@
   }
 
   var scanned = false;
-  document.addEventListener('leakscan:result', function (e) {   // an in-page scan; defer below-the-fold DOM rebuild past hero paint
+  document.addEventListener('leakscan:result', function (e) {   // an in-page scan
     scanned = true;
     var d = e.detail;
+    if (!E._deferring) return render(d);
     if (window.requestAnimationFrame) requestAnimationFrame(function () { setTimeout(function () { render(d); }, 0); });
     else setTimeout(function () { render(d); }, 0);
   });
