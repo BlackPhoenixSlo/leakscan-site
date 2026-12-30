@@ -254,8 +254,8 @@ def print_report(results, wait_s):
 async def run(args):
     srv = None
     base_url = args.base
-    local = not base_url
-    if local:
+    local = not base_url or urlsplit(base_url).hostname in ("127.0.0.1", "localhost")
+    if not base_url:
         srv, base_url = start_local_server()
     try:
         t0 = time.monotonic()
