@@ -694,11 +694,8 @@ function renderGalleryPreview(res) {
   const gallery = res.gallery || [];
   if (!gallery.length) { renderImages(res.images || []); return; }
   const box = $("results-images");
-  const btn = $("reveal-btn");
   const media = $("report-media");
   if (!box) return;
-  box.classList.remove("revealed");
-  if (btn) btn.style.display = "none";      // no whole-strip button — tap a tile, or "Unblur" in the header
   if (media) media.style.display = "";
   box.style.display = "";
   box.innerHTML = gallery.map((g) => {
@@ -851,7 +848,6 @@ function renderGoogleAlso(res) {
   const sites = res.cse_sites || [];
   const top = res.top_leaks || [];
   if (!sites.length && !top.length) { box.style.display = "none"; box.innerHTML = ""; return; }
-  const handle = escapeHtml(res.handle || "");
   const total = res.google_total ? "~" + fmtNum(res.google_total) : "";
   const lead = total
     ? "Google is indexing <b>" + total + " results</b> for your name across <b>" + sites.length +
@@ -1669,11 +1665,8 @@ function wireTapReveal(box) {
 
 function renderImages(images) {
   const box = $("results-images");
-  const btn = $("reveal-btn");
   const media = $("report-media");
   if (!box) return;
-  box.classList.remove("revealed");
-  if (btn) btn.style.display = "none";
   if (!images || !images.length) {
     box.innerHTML = ""; box.style.display = "none";
     if (media) media.style.display = "none";
