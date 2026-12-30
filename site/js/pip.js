@@ -280,7 +280,11 @@
     pip.classList.toggle('yield', yields);
     if (video && !S.t) {
       if (yields && !video.paused && !video.ended) { yieldPaused = true; video.pause(); }
-      else if (!yields && yieldPaused) { yieldPaused = false; if (!offPaused && !hidPaused && !document.hidden) play(); }
+      else if (!yields && yieldPaused) {
+        yieldPaused = false;
+        if (document.hidden && video.muted) hidPaused = true;
+        else if (!offPaused && !hidPaused) play();
+      }
     }
     exp.innerHTML = big ? I.dn : I.exp;
     exp.setAttribute('aria-label', big ? 'Minimize video' : 'Expand video');
@@ -425,7 +429,7 @@
   function untuck() {
     if (closing) { clearTimeout(closing); closing = 0; pip.classList.remove('closing'); }
     S.t = ''; S.c = 0; backAt = Date.now(); place();
-    if (video && wasPlaying && !hidPaused && !yieldPaused && !document.hidden) play();
+    if (video && wasPlaying && !hidPaused && !yieldPaused && (!document.hidden || !video.muted)) play();
     sync();
   }
   function close() {   // X: hidden behind a tab at the top-right corner (never gone); the tab = back to the same spot / dock.
@@ -689,18 +693,20 @@
         if (hd && big && !video.ended && !document.hidden) { hdOff = true; hdDrop(); play(); }
       });
       if (video.readyState >= 2) show(); else video.addEventListener('loadeddata', show, { once: true });
-      if (document.hidden) { if (!S.t) hidPaused = true; }
+      if (document.hidden && video.muted) { if (!S.t) hidPaused = true; }
       else if (overPlans()) { if (!S.t) yieldPaused = true; }
       else if (!S.t && !offPaused) play();
-      if (big && !document.hidden) hdGo();
+      if (big && (!document.hidden || !video.muted)) hdGo();
       sync();
       return true;
     }
     document.addEventListener('visibilitychange', function () {
       if (!video) return;
       if (document.hidden) {
-        if (!video.paused && !video.ended) { hidPaused = true; video.pause(); }
-        if (hd) { hdStop(); if (!hd.paused) { hd.pause(); hdAt = hd.currentTime; } }
+        if (video.muted && !video.paused && !video.ended) {
+          hidPaused = true; video.pause();
+          if (hd) { hdStop(); if (!hd.paused) { hd.pause(); hdAt = hd.currentTime; } }
+        }
       } else {
         if (hidPaused) {
           hidPaused = false;
@@ -720,7 +726,11 @@
       var seen = en[0].isIntersecting;
       if (!video || S.t) return;
       if (!seen && !video.paused) { offPaused = true; video.pause(); }
-      else if (seen && offPaused) { offPaused = false; if (!hidPaused && !yieldPaused && !document.hidden) play(); }
+      else if (seen && offPaused) {
+        offPaused = false;
+        if (document.hidden && video.muted) hidPaused = true;
+        else if (!hidPaused && !yieldPaused) play();
+      }
     }, { rootMargin: '200px' }).observe(pip);
   }
   // as soon as this deferred script runs (DOM parsed, CSS in); the report page before its result waits for the URL's ?r=
