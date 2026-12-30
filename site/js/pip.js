@@ -276,16 +276,24 @@
     }
     pip.setAttribute('data-mode', mode);
     aside();
+    var yields = overPlans();
+    pip.classList.toggle('yield', yields);
     exp.innerHTML = big ? I.dn : I.exp;
     exp.setAttribute('aria-label', big ? 'Minimize video' : 'Expand video');
     exp.setAttribute('aria-expanded', big ? 'true' : 'false');
     pip.classList.toggle('tucked', !!S.t);
-    if (S.t) pip.setAttribute('inert', ''); else pip.removeAttribute('inert');
+    if (S.t || yields) pip.setAttribute('inert', ''); else pip.removeAttribute('inert');
     tab.hidden = !S.t;
     if (S.t) {   // X: at the top-right corner (the home spot's top); a fling: beside where it went
       var ty = S.c ? keep(0, homeAt().y, 0, 64)[1] : pos.y + pip.offsetHeight / 2 - 32;
       tab.setAttribute('data-side', S.t); tab.innerHTML = I[S.t]; tab.style.setProperty('--ty', Math.round(ty) + 'px');
     }
+  }
+  function overPlans() {   // the untouched, muted floating mini steps aside while it would cover a price
+    var el = mode === 'float' && !S.p && !S.w && !S.t && !closing && (!video || video.muted) && !pip.contains(document.activeElement) && document.querySelector('.plans');
+    if (!el) return false;
+    var r = el.getBoundingClientRect();
+    return pos.x < r.right && pos.x + pip.offsetWidth > r.left && pos.y < r.bottom + 8 && pos.y + pip.offsetHeight > r.top - 8;
   }
   function aside() {   // expanded: the scan card on the player's right (wide), else (phone / tablet) the page pushed down under it
     var on = big && !closing && !S.t, b = on && bigAt(), wide = on && side(), h = on && !wide ? Math.round(b.w * 9 / 16) + BAR : 0;
