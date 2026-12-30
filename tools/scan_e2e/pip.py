@@ -849,8 +849,8 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
               e["capOn"] and "real" in e["capText"] and not f["capOn"] and e["capShown"] == (not tiny), [e["capOn"], e["capText"], e["capShown"], e["sw"], f["capOn"]])
         ctx.close()
 
-    # mini: a phone's mini plays the 360p files, chosen while the page parses (no 720p request before expand); a computer's and
-    # /video/ opened directly 720p only. Requests as the route saw them (bypass, declared: page.route = no HTTP cache here)
+    # mini: the mini (phone and desktop) plays the 360p files, chosen while the page parses (no 720p request before expand),
+    # and expanding reveals the 720p layer; /video/ opened directly stays 720p only. Requests as the route saw them (bypass, declared: page.route = no HTTP cache here)
     def fr(pg):
         return pg.query_selector(".pip iframe").content_frame()
 
@@ -886,18 +886,11 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
         video_up(f)
         pg.wait_for_timeout(800)
         a, got, q = f.evaluate(HD_J), vfiles(n0), parse_qs(urlsplit(s["src"]).query)
-        if phone:
-            check(f"{tag} mini: {what}: 360p file playing (640 px), ?mini=1, no 720p request and no HD layer before expand", a["src"] in F360 and a["w"] == 640 and q.get("mini") == ["1"] and got and all(x in F360 for x in got) and not a["hd"], [a["src"], a["w"], q, got, a["hd"]])
-            if what != "report":   # the main flow below has the details
-                pg.tap(".pip-exp")
-                ok = hd_on(f)
-                check(f"{tag} hd: {what}: expand reveals the 720p layer", ok and hd_ok(f.evaluate(HD_J)), f.evaluate(HD_J))
-        else:
-            check(f"{tag} mini: {what}: computer: 720p file (1280 px), no ?mini, no jack-360 request", a["src"] in F720 and a["w"] == 1280 and "mini" not in q and got and all(x in F720 for x in got), [a["src"], a["w"], q, got])
-            pg.click(".pip-exp")
-            pg.wait_for_timeout(1200)
-            a = f.evaluate(HD_J)
-            check(f"{tag} mini: {what}: computer: expand adds no second video", a["n"] == 1 and not a["hd"] and a["src"] in F720, [a["n"], a["hd"], a["src"]])
+        check(f"{tag} mini: {what}: 360p file playing (640 px), ?mini=1, no 720p request and no HD layer before expand", a["src"] in F360 and a["w"] == 640 and q.get("mini") == ["1"] and got and all(x in F360 for x in got) and not a["hd"], [a["src"], a["w"], q, got, a["hd"]])
+        if what != "report":   # the main flow below has the details
+            (pg.tap if phone else pg.click)(".pip-exp")
+            ok = hd_on(f)
+            check(f"{tag} hd: {what}: expand reveals the 720p layer", ok and hd_ok(f.evaluate(HD_J)), f.evaluate(HD_J))
         ctx.close()
     ctx, pg, cdp = new_ctx()
     n0 = len(net["video"])
