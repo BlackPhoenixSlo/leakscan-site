@@ -427,7 +427,7 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
                 over = pg.evaluate(PIP_OVER_PLANS)
                 check(f"{vt} pricing: the muted mini never paints over a plan card, pauses while yielded, resumes past it",
                       not over["hits"] and over["back"] and (not over["yielded"] or (over["pausedWhileYield"] and over["resumedAfterYield"])), over)
-                if name == "light":
+                if scheme == "light":
                     def set_hidden(val):
                         pg.evaluate("""(h) => {
                             Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
