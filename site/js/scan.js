@@ -14,7 +14,7 @@
   };
   var show = function (id, on) { $(id).hidden = !on; };
   var plural = E.plural, linked = E.linked;
-  var num = function (n) { return Number(n || 0).toLocaleString('en-US'); };
+  var num = function (n) { return String(Number(n || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
 
   // ---------- state ----------
   var state = { handle: '', platform: 'onlyfans.com', social: null, data: null, tab: 'all', device: 'phone',
@@ -208,10 +208,10 @@
     E.remember(raw, d.slug, d.handle, state.platform);
     mediaStatus(raw.profile && typeof raw.profile === 'object' ? d.slug : null);
     show('report', true);
-    if (!empty && !d.expired) renderGoogle();
     if (!empty && !noList) { renderSites(); $('rnav-n').textContent = num(lx.groups.length); }
+    if (!empty && !d.expired) renderGoogle();
     if (fresh) $('scan-title').focus({ preventScroll: true });
-    navCurrent();
+    if (!navRaf) navRaf = requestAnimationFrame(navCurrent);
     painted();
   }
 
@@ -377,7 +377,7 @@
     var strip = stage.querySelector('.g-strip');
     if (strip) {   // desktop arrows: none at the start / end
       strip.addEventListener('scroll', function () { stripEdges(strip); }, { passive: true });
-      stripEdges(strip);
+      requestAnimationFrame(function () { if (strip.isConnected) stripEdges(strip); });
     }
     if (state.unsub) state.unsub();
     state.unsub = state.pics.onCount(fitImages);
@@ -404,7 +404,8 @@
     }, { threshold: 0.5 });
     riseIo.observe(b);
   }
-  var htmlTile = function (fn) { return function (it) { var w = document.createElement('div'); w.innerHTML = fn(it); putThumbs(w); return w.firstElementChild; }; };
+  var _tileWrap = document.createElement('div');
+  var htmlTile = function (fn) { return function (it) { _tileWrap.innerHTML = fn(it); putThumbs(_tileWrap); return _tileWrap.firstElementChild; }; };
   function stripEdges(strip) {
     var w = strip.parentNode, s0 = strip.scrollLeft < 4, s1 = strip.scrollLeft + strip.clientWidth > strip.scrollWidth - 4;
     w.classList.toggle('at-start', s0);
@@ -420,11 +421,12 @@
     if (l && !l.hasAttribute('aria-label')) l.setAttribute('aria-label', (im && im.alt) || 'Image result');
     if (im) { im.parentNode.classList.add('g-img-none'); im.remove(); }
   }
+  var edgesRaf = 0;
   function fitImages(c) {
     var stage = $('g-stage'), grid = stage.querySelector('.g-grid'), strip = stage.querySelector('.g-strip');
     var moreB = grid && stage.querySelector('[data-more="images"]');
     if (moreB && c.alive <= +grid.getAttribute('data-view')) moreB.remove();
-    if (strip) stripEdges(strip);   // a tile moved away
+    if (strip && !edgesRaf) edgesRaf = requestAnimationFrame(function () { edgesRaf = 0; if (strip.isConnected) stripEdges(strip); });
   }
 
   // ---------- the phone frame stays put while its screen scrolls ----------
@@ -440,11 +442,18 @@
     pinTab = pin ? state.tab : null;
     if (!pin) return;
     pin.scr.addEventListener('scroll', onScreenScroll, { passive: true });
-    measurePin();
+    var cs = getComputedStyle(pin.frame);
+    pin.on = cs.position === 'sticky';
+    pin.top = parseFloat(cs.top) || 0;
+    fitPhone(focusTab);
+    measurePin(true);
     var off = pin.track.getBoundingClientRect().top - pin.top;   // < 0: scrolled into / past the phone
     if (reset && pin.on && off < 0) window.scrollTo({ top: window.pageYOffset + off, behavior: 'instant' });
-    if (window.ResizeObserver) { pinRo = new ResizeObserver(measurePin); pinRo.observe(pin.scr.firstElementChild); pinRo.observe(pin.frame); }
-    fitPhone(focusTab);
+    if (window.ResizeObserver) requestAnimationFrame(function () {
+      if (!pin || !pin.track.isConnected) return;
+      pinRo = new ResizeObserver(function () { measurePin(); });
+      pinRo.observe(pin.scr.firstElementChild); pinRo.observe(pin.frame);
+    });
   }
   // The phone's first look at a tab is at most ~1.5 screens of scrolling (pinned) or ~1.5 screens tall (short screens,
   // not pinned): fewer results to start with, "More …" adds the rest. Once per tab and device; a click on More is the user's.
@@ -461,7 +470,16 @@
     var n = 0;
     while (n < items.length && bottom(items[n]) <= room) n++;
     n = Math.max(1, n);
-    if (n < items.length) { state.more[t] = state.first[t] = n; renderGoogle(focusTab); }
+    if (n < items.length) {
+      state.more[t] = state.first[t] = n;
+      for (var j = n; j < items.length; j++) items[j].remove();
+      var panel = $('panel-google');
+      if (panel && !panel.querySelector('[data-more="all"]')) {
+        var mb = document.createElement('button');
+        mb.type = 'button'; mb.className = 'g-more'; mb.setAttribute('data-more', 'all'); mb.textContent = 'More results';
+        panel.appendChild(mb);
+      }
+    }
   }
   // a new viewport (rotation, resize; not the mobile URL bar) refits the tabs More has not grown
   var vpW = innerWidth, vpH = innerHeight, refitT = 0;
@@ -475,11 +493,13 @@
       if (!state.expanded[state.tab]) renderGoogle($('g-stage').contains(document.activeElement));
     }, 200);
   });
-  function measurePin() {
+  function measurePin(haveStyle) {
     if (!pin || !pin.track.isConnected) return;
-    var cs = getComputedStyle(pin.frame);
-    pin.on = cs.position === 'sticky';
-    pin.top = parseFloat(cs.top) || 0;
+    if (!haveStyle) {
+      var cs = getComputedStyle(pin.frame);
+      pin.on = cs.position === 'sticky';
+      pin.top = parseFloat(cs.top) || 0;
+    }
     pin.max = Math.max(0, pin.scr.scrollHeight - pin.scr.clientHeight);
     pin.track.style.height = pin.on ? pin.frame.offsetHeight + pin.max + 'px' : '';
     syncPin();
