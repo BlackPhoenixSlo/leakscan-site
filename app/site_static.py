@@ -12,6 +12,7 @@ stdlib only. `serve(handler, path)` answers GET/HEAD (public_app routes only tho
 Returns False only when SITE_DIR is missing (caller falls back to its own routes).
 """
 import email.utils
+import gzip
 import os
 import re
 import sys
@@ -38,6 +39,9 @@ TYPES = {
     ".mp4": "video/mp4",
     ".webm": "video/webm",
 }
+COMPRESSIBLE = {".html", ".css", ".js", ".svg", ".xml", ".txt", ".json", ".webmanifest"}
+_GZIP_RE = re.compile(r"(?:^|,)\s*gzip\b(?!\s*;\s*q=0(?:\.0+)?\b)", re.I)
+_GZ_CACHE = {}
 
 _warned = False
 
@@ -82,24 +86,51 @@ def _range(h, size):
     return (start, end) if start <= end and start < size else False
 
 
+def _gz_bytes(full, mtime, size):
+    key = (full, mtime, size)
+    data = _GZ_CACHE.get(key)
+    if data is None:
+        with open(full, "rb") as fh:
+            data = gzip.compress(fh.read(), compresslevel=6)
+        if len(_GZ_CACHE) > 256:
+            _GZ_CACHE.clear()
+        _GZ_CACHE[key] = data
+    return data
+
+
 def _send(h, code, full, cache, extra=None):
-    ctype = TYPES.get(os.path.splitext(full)[1].lower(), "application/octet-stream")
+    ext = os.path.splitext(full)[1].lower()
+    ctype = TYPES.get(ext, "application/octet-stream")
     size, mtime = os.path.getsize(full), int(os.path.getmtime(full))
     try:
         since = email.utils.parsedate_to_datetime(h.headers.get("If-Modified-Since")).timestamp()
     except (TypeError, ValueError, IndexError):
         since = None
     if code == 200 and since is not None and mtime <= since:
-        return _plain(h, 304, "", {"Cache-Control": cache, "Last-Modified": email.utils.formatdate(mtime, usegmt=True)})
+        hdrs = {"Cache-Control": cache, "Last-Modified": email.utils.formatdate(mtime, usegmt=True)}
+        if ext in COMPRESSIBLE:
+            hdrs["Vary"] = "Accept-Encoding"
+        return _plain(h, 304, "", hdrs)
     rng = _range(h, size) if code == 200 else None
     if rng is False:
         return _plain(h, 416, "Range not satisfiable", {"Content-Range": f"bytes */{size}"})
+    gz = None
+    if rng is None and ext in COMPRESSIBLE and size >= 256 and _GZIP_RE.search(h.headers.get("Accept-Encoding") or ""):
+        cand = _gz_bytes(full, mtime, size)
+        if len(cand) < size:
+            gz = cand
     start, end = rng or (0, size - 1)
     try:
         h.send_response(206 if rng else code)
         h.send_header("Content-Type", ctype)
-        h.send_header("Content-Length", str(end - start + 1))
-        if code == 200:
+        if gz is not None:
+            h.send_header("Content-Encoding", "gzip")
+            h.send_header("Content-Length", str(len(gz)))
+        else:
+            h.send_header("Content-Length", str(end - start + 1))
+        if ext in COMPRESSIBLE:
+            h.send_header("Vary", "Accept-Encoding")
+        if code == 200 and gz is None:
             h.send_header("Accept-Ranges", "bytes")
         if rng:
             h.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -110,15 +141,18 @@ def _send(h, code, full, cache, extra=None):
             h.send_header(k, v)
         h.end_headers()
         if h.command != "HEAD":
-            with open(full, "rb") as fh:
-                fh.seek(start)
-                left = end - start + 1
-                while left > 0:
-                    buf = fh.read(min(65536, left))
-                    if not buf:
-                        break
-                    h.wfile.write(buf)
-                    left -= len(buf)
+            if gz is not None:
+                h.wfile.write(gz)
+            else:
+                with open(full, "rb") as fh:
+                    fh.seek(start)
+                    left = end - start + 1
+                    while left > 0:
+                        buf = fh.read(min(65536, left))
+                        if not buf:
+                            break
+                        h.wfile.write(buf)
+                        left -= len(buf)
     except (BrokenPipeError, ConnectionResetError):
         pass
 
