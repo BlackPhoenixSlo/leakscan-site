@@ -556,7 +556,7 @@ class Handler(RangeHandler):
         for i in range(8):
             time.sleep(OPTS.delay)
             ev("progress", f"call {i + 1}/8 [{queries[i % 3]}]: +{max(0, 10 - i)} results, +{max(0, 4 - i // 2)} domains")
-            if i == 0 and r["hits"]:
+            if i == 2 and r["hits"]:
                 ev("partial", json.dumps({"hits": r["hits"][:5], "hit_count": len(r["hits"])}))
             if handle == "stub-fail" and i == 3:
                 ev("failed", "Google search quota reached, try again later")

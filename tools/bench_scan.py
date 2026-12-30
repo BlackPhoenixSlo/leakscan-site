@@ -678,7 +678,7 @@ def run_benchmark(runs, out_dir=None, json_path=None, save_golden=None, check_go
                                     finish(new Error('bench scan failed: ' + card.querySelector('.live-error').textContent.trim()));
                                     return true;
                                 }
-                                const rows = card.querySelectorAll('.live-rows li');
+                                const rows = card.querySelectorAll('.live-rows li, .live-partial-hit');
                                 if (firstAt === null && rows.length > 0) {
                                     const r = rows[0].getBoundingClientRect();
                                     if (r.height > 0 && r.width > 0) {

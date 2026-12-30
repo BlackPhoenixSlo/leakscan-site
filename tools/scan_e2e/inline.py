@@ -157,6 +157,15 @@ def before_submit(run):
           net["bodies"] == [{"platform": "onlyfans.com", "handle": "demo.creator", "level": "low", "instagram": "demo.ig"}], net["bodies"])
     fv = page.evaluate("[document.querySelector('#scan [name=h]').value, document.querySelector('#scan [name=ig]').value]")
     check(f"{tag} form: a pasted URL / @name shows as the bare handle in the fields", fv == ["demo.creator", "demo.ig"], fv)
+    page.wait_for_selector(".report-card .live-partial-hit", timeout=5000)
+    pm = page.evaluate("""() => {
+      const li = document.querySelector('.report-card .live-partial-hit'), d = li && li.querySelector('.live-dom');
+      const hd = document.querySelector('.report-card .live .report-head');
+      return li && d && hd ? { w: d.getBoundingClientRect().width, hidden: !!li.closest('[aria-hidden="true"]'),
+        dy: li.getBoundingClientRect().top - hd.getBoundingClientRect().bottom } : null;
+    }""")
+    check(f"{tag} partial: domain visible (width > 0) and not inside aria-hidden", bool(pm and pm["w"] > 0 and not pm["hidden"]), pm)
+    run.partial_dy = pm["dy"] if pm else None
     run.ctx = ctx
     run.page = page
     run.band_h0 = band_h0
@@ -179,6 +188,12 @@ def hero_card(run):
           and all(200 <= a[1] <= 500 for a in an), [an, hf])
     cls = page.evaluate("() => window.__ls.reduce((s, e) => s + (e[2] ? 0 : e[1]), 0)")
     check(f"{tag} hero: CLS <= 0.01 across scan, partial stream and settle", cls <= 0.01, round(cls, 4))
+    fdy = page.evaluate("""() => {
+      const li = document.querySelector('.report-card .live-rows li'), hd = document.querySelector('.report-card .live .report-head');
+      return li && hd ? li.getBoundingClientRect().top - hd.getBoundingClientRect().bottom : null;
+    }""")
+    check(f"{tag} partial: rows stay within 4 px of head when final list replaces them",
+          run.partial_dy is not None and fdy is not None and abs(fdy - run.partial_dy) <= 4, (run.partial_dy, fdy))
     slug = parse_qs(urlsplit(page.url).query).get("r", [""])[0]
     d = served(slug)   # the oracle: what the API sent for this report
     rows = links(d)

@@ -75,14 +75,15 @@
           make('p', 'live-aliases', [], { hidden: '' }), make('div', 'live-aged')]),
         make('div', 'live-head-end', [make('span', 'chip chip-live live-count', [], { hidden: '' }),
           make('a', 'live-open-top', ['Open full report ', make('span', '', ['→'], { 'aria-hidden': 'true' })], { hidden: '' })])]),
-      make('p', 'live-status', [], { role: 'status' }),
-      make('div', 'live-bar', [make('i')], { 'aria-hidden': 'true' }),
-      // placeholder tabs, rows, image strip and actions while scanning, about the result's height (CSS hides them once
+      make('div', 'live-prog', [
+        make('p', 'live-status', [], { role: 'status' }),
+        make('div', 'live-bar', [make('i')], { 'aria-hidden': 'true' })]),
+      // placeholder rows, image strip and actions while scanning, about the result's height (CSS hides them once
       // the card is no longer aria-busy): the card grows at the click, not when the result lands
-      make('div', 'live-skel', [make('span', 'live-skel-tabs', [make('b'), make('b'), make('b')]),
-        make('ul', 'report-rows live-partial-rows', [0, 1, 2, 3, 4].map(function () { return make('li', 'live-skel-row', [make('i'), make('b')]); })),
-        make('span', 'live-skel-strip', [make('b'), make('span', '', [make('i'), make('i'), make('i'), make('i')])]),
-        make('span', 'live-skel-act', [make('b'), make('b')])], { 'aria-hidden': 'true' }),
+      make('div', 'live-skel', [
+        make('ul', 'report-rows live-partial-rows', [0, 1, 2, 3, 4].map(function () { return make('li', 'live-skel-row', [make('i'), make('b')], { 'aria-hidden': 'true' }); })),
+        make('span', 'live-skel-strip', [make('b'), make('span', '', [make('i'), make('i'), make('i'), make('i')])], { 'aria-hidden': 'true' }),
+        make('span', 'live-skel-act', [make('b'), make('b')], { 'aria-hidden': 'true' })]),
       make('div', 'live-body')
     ], { 'data-reveal-scope': '' });
     card.appendChild(live);
@@ -151,6 +152,7 @@
       var badge = r.live === true ? 'Live' : 'Found', ico = E.fav(r.domain, 'live-ico', null);
       ico.style.background = ''; ico.classList.add('fav-none');
       li.className = 'live-partial-hit';
+      li.removeAttribute('aria-hidden');
       li.textContent = '';
       li.appendChild(make('a', 'live-link', [ico, make('span', 'live-txt', [make('span', 'live-dom', [r.domain]),
         make('span', 'live-ttl', [title])]), make('span', 'chip live-badge ' + (badge === 'Live' ? 'chip-live' : 'chip-soft'), [badge]),
