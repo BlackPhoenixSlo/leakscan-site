@@ -144,7 +144,6 @@
     var list = q('.live-partial-rows');
     if (!list) return;
     card.classList.add('has-partial');
-    list.classList.add('live-rows');
     rows.forEach(function (r, idx) {
       var li = list.children[idx];
       if (!li) return;
@@ -163,8 +162,6 @@
     if (card.getAnimations) card.getAnimations().forEach(function (a) { a.cancel(); });
     if (!live || live.getAttribute('data-handle') !== m.handle) heroOpen(m.handle, m.platform);
     card.classList.remove('has-partial');
-    var pl = q('.live-partial-rows');
-    if (pl) pl.classList.remove('live-rows');
     var n = m.rows.length, body = q('.live-body');
     live.setAttribute('data-slug', m.slug);
     card.removeAttribute('aria-busy');
@@ -330,8 +327,6 @@
     var e = ERR[kind] || ERR.failed, body = q('.live-body'), send = msgLinks(), h0 = card.offsetHeight;
     if (card.getAnimations) card.getAnimations().forEach(function (a) { a.cancel(); });
     card.classList.remove('has-partial');
-    var pl = q('.live-partial-rows');
-    if (pl) pl.classList.remove('live-rows');
     var count = q('.live-count');
     if (count) count.hidden = true;
     card.removeAttribute('aria-busy');
