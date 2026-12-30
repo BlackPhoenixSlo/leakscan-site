@@ -53,13 +53,22 @@
   // Demo frame: data-src until the page has loaded and the frame is near the screen. Chrome's own lazy-frame distance
   // (~3000 px) started it during load on desktop: with a stored scan its photos held the load event and the video player
   // behind it (first frame 6 s vs 1.8 s on Fast 4G, measured). personalize.js writes her ?r= to data-src until then.
+  // Unloaded again when scrolled >1600 px off-screen (unless popped full-screen) so the embedded document and its
+  // decoded photos don't stay pinned in renderer/GPU memory; reloads from cache when scrolling back.
   var lazyDemo = document.querySelector('iframe[data-p="demo"][data-src]');
   if (lazyDemo) {
     var demoGo = function () { if (!lazyDemo.getAttribute('src')) lazyDemo.setAttribute('src', lazyDemo.getAttribute('data-src')); };
+    var demoDrop = function () {
+      var cur = lazyDemo.getAttribute('src');
+      if (!cur || cur === 'about:blank' || (lazyDemo.closest('.browser-demo') && lazyDemo.closest('.browser-demo').classList.contains('is-pop'))) return;
+      lazyDemo.setAttribute('data-src', cur);
+      lazyDemo.setAttribute('src', 'about:blank');
+      lazyDemo.removeAttribute('src');
+    };
     var demoWatch = function () {
       if (!('IntersectionObserver' in window)) return demoGo();
-      var io = new IntersectionObserver(function (es) { if (es.some(function (e) { return e.isIntersecting; })) { io.disconnect(); demoGo(); } }, { rootMargin: '800px 0px' });
-      io.observe(lazyDemo);
+      new IntersectionObserver(function (es) { if (es.some(function (e) { return e.isIntersecting; })) demoGo(); }, { rootMargin: '800px 0px' }).observe(lazyDemo);
+      new IntersectionObserver(function (es) { if (es.every(function (e) { return !e.isIntersecting; })) demoDrop(); }, { rootMargin: '1600px 0px' }).observe(lazyDemo);
     };
     if (document.readyState === 'complete') demoWatch(); else addEventListener('load', demoWatch, { once: true });
   }
@@ -75,6 +84,7 @@
     var setPop = function (on) {
       if (on === popOpen()) return;
       if (on) {
+        if (!frame.getAttribute('src') && frame.getAttribute('data-src')) frame.setAttribute('src', frame.getAttribute('data-src'));
         var h = demoFig.getBoundingClientRect().height, cs = getComputedStyle(demoFig);   // not offsetHeight: it rounds, content below would jump
         var hold = document.createElement('div');
         hold.className = 'demo-hold';
