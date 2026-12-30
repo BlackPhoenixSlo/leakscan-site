@@ -1380,11 +1380,16 @@ import tracker_db
 
 _API_PREFIXES = ("/api/", "/static/", "/s/")
 _API_PATHS = ("/healthz", "/favicon.ico")
+_SHORT_LINKS = {
+    "/dmca400": "https://checkout.revolut.com/subscription/e3957b7f-192a-49d1-a87d-583e40e177de",
+}
 
 
 def _one_project_get(h, path):
     """GET/HEAD router for non-API paths. True = handled; False = fall through to legacy routes."""
     query = urllib.parse.urlsplit(h.path).query
+    if path.rstrip("/") in _SHORT_LINKS:
+        return _redirect(h, 302, _SHORT_LINKS[path.rstrip("/")])
     if path == "/app":
         return _redirect(h, 301, "/app/" + ("?" + query if query else ""))
     if path in ("/app/", "/app/index.html"):
