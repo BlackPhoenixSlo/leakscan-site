@@ -34,6 +34,7 @@ check trav-dotdot    "$B/../.env"                         "404|400" '' --path-as
 check trav-encoded   "$B/..%2f.env"                       "404|400"
 check trav-app       "$B/app/../public_app.py"            "404|400" '' --path-as-is
 check trav-static    "$B/static/..%2f..%2fapp/db.py"      "404|400"
+check dmca400        "$B/dmca400"                         302
 check dotfile        "$B/.env"                            "404|400"
 for h in "$@"; do
   [ -n "$h" ] || continue
