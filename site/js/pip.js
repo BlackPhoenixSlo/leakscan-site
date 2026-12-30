@@ -141,7 +141,8 @@
       dock.className = 'rev-dock'; dock.setAttribute('role', 'region'); dock.setAttribute('aria-label', 'Client video reviews');
       ITEMS.forEach(function (it, idx) {
         var b = document.createElement('button'); b.type = 'button'; b.className = 'rev-btn'; b.setAttribute('aria-label', 'Watch ' + it.label);
-        b.innerHTML = '<img src="' + new URL(it.poster, REV).href + '" alt="" width="240" height="240" loading="lazy" decoding="async"><span class="rev-play">' + Ic.play + '</span>';
+        var p64 = new URL(it.poster.replace('.webp', '-64.webp'), REV).href, p128 = new URL(it.poster.replace('.webp', '-128.webp'), REV).href;
+        b.innerHTML = '<img src="' + p128 + '" srcset="' + p64 + ' 64w, ' + p128 + ' 128w" sizes="(max-width: 719px) 34px, 54px" alt="" width="128" height="240" loading="lazy" decoding="async"><span class="rev-play">' + Ic.play + '</span>';
         b.addEventListener('click', function () { ensureModal(); opener = b; modal.classList.add('on'); modal.removeAttribute('inert'); loadPlay(idx); rcard.querySelector('.rev-x').focus(); });
         dock.appendChild(b);
       });

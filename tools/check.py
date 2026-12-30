@@ -356,6 +356,14 @@ def main():
         if f"`{d}/`" not in credits:
             bad(f"{d}/ ships photos or video but CREDITS.md does not name `{d}/` (say where they come from)")
 
+    for rel in ("index.html", "scan/index.html"):
+        txt = (SITE / rel).read_text(encoding="utf-8")
+        for m in re.finditer(r'<img\b[^>]*src="(?:\.\./)?(?:assets/jaka\.webp|img/removals/(?:portrait|behind-the-scenes|editorial-0[12]|outdoors|studio-portrait)\.webp)"[^>]*>', txt):
+            if "xp-media" in txt[max(0, m.start() - 220):m.start()] or "rd-media" in txt[max(0, m.start() - 80):m.start()]:
+                continue
+            if "srcset=" not in m.group(0):
+                bad(f"{rel}: oversized static image missing srcset: {m.group(0)[:90]}")
+
     import subprocess
     if subprocess.run([sys.executable, str(ROOT / "tools" / "build_pro.py"), "--check"]).returncode:
         bad("site/pro/index.html is stale (tools/build_pro.py)")

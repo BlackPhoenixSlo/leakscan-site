@@ -36,6 +36,9 @@ def build():
              "<script>document.documentElement.classList.add('js');try{sessionStorage.setItem('abolita.noface','1')}catch(e){}</script>", s)
     # page moves one level down: relative URLs get ../ (fragments, ./, absolute and scheme URLs stay)
     s = re.sub(r'\b(href|src|data-src|poster)="(?![#./]|[a-z]+:)([^"]+)"', r'\1="../\2"', s)
+    s = re.sub(r'\bsrcset="([^"]+)"', lambda m: 'srcset="' + ", ".join(
+        re.sub(r'^(?![#./]|[a-z]+:)', '../', part.strip()) for part in m.group(1).split(",")
+    ) + '"', s)
     if "jaka.webp" in s or "og-jack" in s or "pip.js" in s:
         sys.exit("build_pro: a face / video reference survived")
     return s
