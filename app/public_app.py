@@ -1573,11 +1573,11 @@ def quick_google(handle, aliases, prog=None, errors=None, on_call=None):
 
 
 def _profile_prefetch_hook(platform, handle, socials):
-    """Returns (on_call_hook, get_join): starts IG/OG + avatar prefetch right after CSE call 1 succeeds."""
+    """Returns (on_call_hook, get_join): starts IG/OG + avatar prefetch on the first CSE call that returns items."""
     box = [None]
 
-    def on_call(call_idx, _items):
-        if call_idx == 0 and PROFILE_ENABLED and box[0] is None:
+    def on_call(_call_idx, items):
+        if items and PROFILE_ENABLED and box[0] is None:
             box[0] = profile_extract.start_prefetch(platform, handle, socials=socials)
 
     return on_call, lambda: box[0]
