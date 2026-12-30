@@ -356,6 +356,9 @@ def main():
         if f"`{d}/`" not in credits:
             bad(f"{d}/ ships photos or video but CREDITS.md does not name `{d}/` (say where they come from)")
 
+    if "will-change:" in (SITE / "showcase" / "css" / "base.css").read_text(encoding="utf-8"):
+        bad("showcase/css/base.css pins permanent will-change layers on [data-fade]")
+
     import subprocess
     if subprocess.run([sys.executable, str(ROOT / "tools" / "build_pro.py"), "--check"]).returncode:
         bad("site/pro/index.html is stale (tools/build_pro.py)")

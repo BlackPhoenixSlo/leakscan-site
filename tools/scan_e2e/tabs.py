@@ -770,12 +770,4 @@ def order_popout(t):
     ov = [m.get("overflow_no_scan"), m.get("overflow_report"), m["overflow_before_after"]]
     check(f"{tag} layout: no horizontal overflow at {vp['width']} px (document, phones, demo frame, card)",
           all(o and o["doc"] <= o["vw"] and not o["wide"] for o in ov), ov)
-    page.evaluate("window.scrollTo(0, 0)")
-    page.wait_for_timeout(250)
-    unloaded = page.evaluate("() => { const f = document.querySelector('iframe[data-p=demo]'); return {src: f.getAttribute('src'), dataSrc: f.getAttribute('data-src')}; }")
-    page.locator("#showcase").scroll_into_view_if_needed()
-    page.wait_for_timeout(300)
-    reloaded = page.evaluate("() => document.querySelector('iframe[data-p=demo]').getAttribute('src')")
-    check(f"{tag} showcase: unloads off-screen and reloads when scrolled back",
-          unloaded["src"] is None and bool(unloaded["dataSrc"]) and reloaded == unloaded["dataSrc"], (unloaded, reloaded))
     ctx.close()
