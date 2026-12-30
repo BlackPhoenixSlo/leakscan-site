@@ -172,7 +172,7 @@ def cse_search_deep(query, max_calls=15, api_key=None, cx=None, timeout=20,
 
 def cse_search_wide(queries, max_calls=15, api_key=None, cx=None, timeout=20,
                     q_budget=1900, on_progress=None, tags=None, deadline=None,  # one-project: deadline (monotonic) stops before a call that could not finish in time
-                    errors=None):  # one-project: errors (a list: each failed call is appended, the scan is then partial)
+                    errors=None, on_call=None):  # one-project: errors (a list: each failed call is appended, the scan is then partial)
     """Multi-seed exclude-reset widening. Same idea as cse_search_deep but CYCLES
     through several seed queries (e.g. the base query + `<h> nude` + `<h> porn`) so
     different phrasings surface different leak sites — while sharing ONE exclusion
@@ -222,6 +222,8 @@ def cse_search_wide(queries, max_calls=15, api_key=None, cx=None, timeout=20,
             if rd and rd not in excl:
                 excl.append(rd)
                 new_doms += 1
+        if on_call:  # one-project: on_call
+            on_call(call, items)  # one-project: on_call
         if on_progress:
             on_progress(f"call {call+1}/{max_calls} [{base[:28]}]: +{added} results, "
                         f"+{new_doms} domains ({len(excl)} excluded next)")

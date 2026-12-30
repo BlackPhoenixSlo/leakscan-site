@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading  # one-project: wal sync
 import time  # one-project: retention
 from datetime import datetime, timedelta, timezone
 
@@ -49,18 +50,14 @@ CREATE INDEX IF NOT EXISTS idx_scans_handle  ON scans(handle);
 
 @contextlib.contextmanager
 def _db(path=None, timeout=30):  # one-project: short timeout
-    conn = sqlite3.connect(path or DB_PATH, timeout=timeout)  # one-project: retention (a writer outwaits VACUUM)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
+    with _pooled_db(path or DB_PATH, timeout) as conn:  # one-project: wal sync
+        yield conn  # one-project: wal sync
 
 
 def init_db(path=None):
     """Create the schema + indexes and enable WAL. Idempotent."""
     p = path or DB_PATH
+    _pool_close(p)  # one-project: wal sync
     conn = sqlite3.connect(p)
     try:
         conn.execute("PRAGMA journal_mode=WAL")  # persistent file property
@@ -93,6 +90,87 @@ def new_verify_code():
 # >>> one-project patch (leakscan-site) >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 # What this repo adds to upstream db.py (bruquiextension) lives in this block; every other line that differs from
 # upstream ends in "# one-project" (app/tests/test_one_project.py lists the sites). Re-sync: README.
+_POOL_LOCK = threading.Lock()
+_POOL = {}  # path -> list of (ino, conn)
+_POOL_MAX = 32
+
+
+def _file_ino(p):
+    try:
+        return os.stat(p).st_ino
+    except OSError:
+        return None
+
+
+def _pool_close(p=None):
+    with _POOL_LOCK:
+        keys = list(_POOL) if p is None else [p]
+        conns = [c for k in keys for _, c in _POOL.pop(k, ())]
+    for c in conns:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _pooled_db(p, timeout=30):
+    ino = _file_ino(p)
+    conn = None
+    if ino is not None:
+        with _POOL_LOCK:
+            bucket = _POOL.get(p)
+            while bucket:
+                c_ino, c = bucket.pop()
+                if c_ino == ino:
+                    conn = c
+                    break
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    if conn is None:
+        conn = sqlite3.connect(p, timeout=timeout, check_same_thread=False)
+        if ino is None:
+            ino = _file_ino(p)
+        conn.row_factory = sqlite3.Row
+    bad = True
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        yield conn
+        conn.commit()
+        bad = False
+    except BaseException:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cur_ino = None if bad else _file_ino(p)
+        returned = False
+        if not bad and not conn.in_transaction and ino is not None and cur_ino == ino:
+            with _POOL_LOCK:
+                if len(_POOL) >= _POOL_MAX and p not in _POOL:
+                    oldest = next(iter(_POOL))
+                    for _, oc in _POOL.pop(oldest, ()):
+                        try:
+                            oc.close()
+                        except Exception:
+                            pass
+                bucket = _POOL.setdefault(p, [])
+                if len(bucket) < _POOL_MAX:
+                    bucket.append((ino, conn))
+                    returned = True
+        if not returned:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def domain_count(hits):
     """Distinct hit domains: the one definition of a scan's `domain_count`."""
     return len({h.get("domain") for h in hits or [] if h.get("domain")})
@@ -246,6 +324,7 @@ def retain_scans(big_days, small_days, path=None, repair=None):
 
 def vacuum(path=None):
     """Give retention's freed pages back to the disk, and the WAL VACUUM wrote. Writers wait (timeout), readers don't."""
+    _pool_close(path or DB_PATH)
     conn = sqlite3.connect(path or DB_PATH, timeout=30, isolation_level=None)
     try:
         conn.execute("VACUUM")
@@ -406,7 +485,7 @@ def get_scan(slug, path=None):
     # whatever the worker stored so a share/reload renders the full report.
     for key in ("img_meta", "gallery", "cse_sites", "top_leaks", "n_leaks",
                 "n_media", "n_hosting", "n_sites", "quote", "links_by_domain",
-                "excluded", "mega", "results", "top_domains", "n_accepted", "n_removed"):  # one-project: get_scan
+                "excluded", "mega", "results", "top_domains", "n_accepted", "n_removed", "as_of", "profile", "socials", "aliases"):  # one-project: get_scan
         if key in extra:
             d[key] = extra[key]
     return d

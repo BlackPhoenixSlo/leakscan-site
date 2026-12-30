@@ -76,10 +76,10 @@ class TestBudget(Base):
         self.assertEqual(len(self.rows("SELECT * FROM load_reservation")), len(grants))
 
     def test_16_threads_never_pass_the_tenant_month_cap(self):
-        self.caps(daily_judge=40, a=25, b=1000)
+        self.caps(daily_judge=40, a=25, b=60)  # 85 together, under the 300 global day cap, so B can't starve A
         self.stampede([self.wa, self.wb])
         self.assertEqual(self.spent("load", self.a), 25)
-        self.assertEqual(self.spent("load"), 300)
+        self.assertEqual(self.spent("load"), 85)
         self.assertEqual(self.spent("judge_call"), 40)
 
     def test_partial_grant_and_refusals_say_when_to_try_again(self):

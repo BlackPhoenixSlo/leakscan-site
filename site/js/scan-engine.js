@@ -346,7 +346,9 @@
     sheet(slug);
     if (host) return host.fetchResult(slug);
     if (results[slug]) return results[slug];
-    return (results[slug] = fetch(API + '/api/scan-result/' + encodeURIComponent(slug), { credentials: 'omit' }).then(function (res) {
+    var pre = window.__scanPre && window.__scanPre.s === slug ? window.__scanPre.p : null;
+    if (pre) window.__scanPre = null;
+    return (results[slug] = (pre || fetch(API + '/api/scan-result/' + encodeURIComponent(slug), { credentials: 'omit' })).then(function (res) {
       if (res.ok) return res.json().then(withoutAggregators);
       return res.json().catch(function () { return {}; }).then(function (j) { throw apiError(res.status, j && j.error, 'failed'); });
     }).catch(function (e) { delete results[slug]; if (!e.kind) e.kind = 'network'; throw e; }));
