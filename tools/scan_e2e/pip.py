@@ -84,6 +84,19 @@ STILL_PX = """async (png) => { const load = u => new Promise((ok, no) => { const
   return {diff: +(d / (L.length * 3)).toFixed(1), lum: +m.toFixed(1), sd: +Math.sqrt(L.reduce((s, y) => s + (y - m) ** 2, 0) / L.length).toFixed(1)}; }"""
 
 
+PIP_OVER_PLANS = """async () => {
+  const p = document.querySelector('.pip'), g = document.querySelector('.plans'), top = g.getBoundingClientRect().top + scrollY, hits = [];
+  const wait = () => new Promise(r => setTimeout(r, 300));
+  for (let y = top - innerHeight; y <= top + g.offsetHeight; y += 200) {
+    scrollTo({ top: y, behavior: 'instant' }); await wait();
+    const a = p.getBoundingClientRect(), b = g.getBoundingClientRect();
+    if (getComputedStyle(p).visibility !== 'hidden' && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top) hits.push(Math.round(y));
+  }
+  scrollTo({ top: document.querySelector('#why').offsetTop, behavior: 'instant' }); await wait();
+  return { hits, back: getComputedStyle(p).visibility === 'visible' };
+}"""
+
+
 def gesture_check(tag, engine):
     """check(), but declared in e2e.yml: on Linux WebKit, on and off, these mouse gestures miss a runner's wall-clock timing, or the mouse stops at the header's edge
     (measured: stuck at finger y 72-80, no pointerup). They print SKIP with their result; Chromium here (real touch, mouse) runs the same pip.js, WebKit on a Mac runs them."""
@@ -396,6 +409,8 @@ def pip_flow(pw, chromium, vp_name, vp, engine="chromium"):
                 shot(pg, f"{name}-scroll-form")
                 pg.evaluate("scrollTo(0, document.querySelector('#why').offsetTop)"); pg.wait_for_timeout(900); s = st(pg)
                 check(f"{vt} scrolled down the page: floating top-right, fully on screen", on_screen(s) and top_right(s), [s["box"], s["hdr"]])
+                over = pg.evaluate(PIP_OVER_PLANS)
+                check(f"{vt} pricing: the muted mini never paints over a plan card, back once past it", not over["hits"] and over["back"], over)
                 shot(pg, f"{name}-scrolled")
             ctx.close()
 
