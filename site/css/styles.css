@@ -727,15 +727,23 @@ html.pop-lock { overflow: hidden; scrollbar-gutter: stable; }
 .report-card.is-growing { overflow: hidden; }
 .report-card.is-live > :not(.live), .phone-free.is-live .m-illus { display: none; }
 .live-title:focus { outline: 0; }
-.live-socials, .live-aliases { margin: 2px 0 0; color: var(--muted); font-size: .88rem; }
+.live-socials { margin: 2px 0 0; color: var(--muted); font-size: .88rem; }
+.live-aliases { margin: 8px 0 0; color: var(--muted); font-size: .88rem; }
 .aged { margin: 2px 0 0; color: var(--muted); font-size: .88rem; line-height: 1.4; }
 .aged-again { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
-.live-status { margin: 12px 0 0; color: var(--muted); font-size: .92rem; }
+.live-prog { display: flex; flex-direction: column; justify-content: center; gap: 6px; height: 45px; margin: 10px 0 7px; border-bottom: 1px solid var(--line); box-sizing: border-box; }
+.report-card:not([aria-busy]) .live-prog { display: none; }
+.live-status { margin: 0; color: var(--muted); font-size: .88rem; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .live-status:empty { display: none; }
-.live-bar { height: 6px; margin: 10px 0 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
-.live-skel { display: grid; gap: 4px; margin-top: 14px; }
+.live-bar { height: 5px; margin: 0; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+.live-skel { display: grid; gap: 4px; margin-top: 0; }
 .report-card:not([aria-busy]) .live-skel { display: none; }
-.live-skel-row { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 12px; align-items: center; min-height: 52px; padding: 6px 8px; }
+.live-partial-rows { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.report-card .live-partial-rows > .live-partial-hit { display: block; padding: 0; }
+.live-partial-rows > li { height: 52px; overflow: hidden; box-sizing: border-box; }
+.live-partial-rows .live-link { height: 100%; min-height: 0; margin: 0 -8px; padding: 6px 8px; box-sizing: border-box; }
+.live-partial-rows .live-ttl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live-skel-row { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 12px; align-items: center; height: 52px; padding: 6px 8px; box-sizing: border-box; }
 .live-skel-row i { width: 36px; height: 36px; border-radius: 10px; }
 .live-skel-row b { height: 30px; border-radius: 6px; -webkit-mask: linear-gradient(#000 0 12px, transparent 12px 18px, #000 18px 30px) 0 0 / 100% 100%;
   mask: linear-gradient(#000 0 12px, transparent 12px 18px, #000 18px 30px); width: 82%; }
@@ -747,7 +755,7 @@ html.pop-lock { overflow: hidden; scrollbar-gutter: stable; }
 .live-skel-strip > span { display: flex; gap: 8px; overflow: hidden; }
 .live-skel-strip i { flex: none; width: 72px; height: 96px; border-radius: 10px; }
 @media (max-width: 559px) { .live-skel-strip i { width: 82px; } }
-.live-skel-act { display: grid; gap: 14px; margin-top: 12px; padding: 16px 14px; min-height: 160px; align-content: start; background: color-mix(in srgb, var(--surface-2) 55%, transparent); border-radius: 14px; }
+.live-skel-act { display: grid; gap: 14px; margin-top: 12px; padding: 16px 14px; min-height: 290px; align-content: start; background: color-mix(in srgb, var(--surface-2) 55%, transparent); border-radius: 14px; }
 .live-skel-act b { width: 150px; height: 44px; border-radius: 22px; }
 .live-skel-act b + b { width: 70%; height: 44px; }
 .live-skel i, .live-skel b { background: linear-gradient(90deg, var(--surface-2) 30%, color-mix(in srgb, var(--surface-2) 55%, var(--surface)) 50%, var(--surface-2) 70%) 0 0 / 300% 100%;
@@ -784,7 +792,7 @@ html.pop-lock { overflow: hidden; scrollbar-gutter: stable; }
 a.live-more-a { display: inline-flex; align-items: center; min-height: 32px; color: var(--accent); }
 
 /* tabs: Links / Images / Sites. The panels share one grid cell: the card is as tall as the tallest, switching moves nothing. */
-.live-tabs { display: flex; gap: 2px; margin: 10px 0 2px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.live-tabs { display: flex; gap: 2px; margin: 10px 0 2px; border-bottom: 1px solid var(--line); overflow: auto hidden; scrollbar-width: none; }
 .live-tabs::-webkit-scrollbar { display: none; }
 .live-tab { flex: none; display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 12px; margin-bottom: -1px; border: 0;
   border-bottom: 2px solid transparent; border-radius: 10px 10px 0 0; background: none; color: var(--muted); font: 600 .93rem/1 var(--sans);
@@ -846,6 +854,7 @@ a.gi-card:focus-visible .gi-go { opacity: 1; transform: none; }
   .live-strip-h { flex-basis: 100%; font-size: .84rem; }
   .live .report-head { flex-direction: column; align-items: flex-start; gap: 8px; }
   .live-head-end { display: flex; align-items: center; gap: 16px; }
+  .report-card[aria-busy] .live-head-end { min-height: 25px; }
   .live-open-top:not([hidden]) { display: inline-flex; }
 }
 .live-strip-wrap { position: relative; }
@@ -935,11 +944,12 @@ a.gi-card:focus-visible .gi-go { opacity: 1; transform: none; }
   .live-actions .live-media { margin: 0; line-height: 1.4; }
 }
 @media (min-width: 960px) {   /* the skeleton mirrors that compact report: the card barely moves when the result lands */
-  .live-skel-row { min-height: 44px; padding-block: 2px; }
+  .live-prog { height: 39px; margin: 6px 0 7px; }
+  .live-skel-row, .live-partial-rows > li { height: 44px; min-height: 44px; padding-block: 2px; }
   .live-skel-strip { margin-top: 26px; padding-top: 8px; gap: 6px; }
   .live-skel-strip > b { margin: 4px 0 10px; }
   .live-skel-strip i { height: 72px; }
-  .live-skel-act { margin-top: 8px; min-height: 112px; padding: 10px 12px; gap: 10px; }
+  .live-skel-act { margin-top: 8px; min-height: 170px; padding: 10px 12px; gap: 10px; }
 }
 
 
@@ -950,6 +960,7 @@ a.gi-card:focus-visible .gi-go { opacity: 1; transform: none; }
   .report-card.is-live { padding: 16px 18px; }
   .live-strip-h { line-height: 1.2; }
   .live-socials, .live-aliases { line-height: 1.3; }
+  .live-aliases { margin-top: 6px; }
   .live-tab { min-height: 38px; }
   .live-strip-box { padding-top: 6px; }
   .live-strip-head { margin-bottom: 4px; }

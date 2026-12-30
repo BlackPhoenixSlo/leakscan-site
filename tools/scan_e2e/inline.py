@@ -157,6 +157,14 @@ def before_submit(run):
           net["bodies"] == [{"platform": "onlyfans.com", "handle": "demo.creator", "level": "low", "instagram": "demo.ig"}], net["bodies"])
     fv = page.evaluate("[document.querySelector('#scan [name=h]').value, document.querySelector('#scan [name=ig]').value]")
     check(f"{tag} form: a pasted URL / @name shows as the bare handle in the fields", fv == ["demo.creator", "demo.ig"], fv)
+    page.wait_for_selector(".report-card .live-partial-hit", timeout=5000)
+    pm = page.evaluate("""() => {
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-partial-hit'), d = li && li.querySelector('.live-dom');
+      return li && d ? { w: d.getBoundingClientRect().width, hidden: !!li.closest('[aria-hidden="true"]'),
+        dy: li.getBoundingClientRect().top - c.getBoundingClientRect().top } : null;
+    }""")
+    check(f"{tag} partial: domain visible (width > 0) and not inside aria-hidden", bool(pm and pm["w"] > 0 and not pm["hidden"]), pm)
+    run.partial_dy = pm["dy"] if pm else None
     run.ctx = ctx
     run.page = page
     run.band_h0 = band_h0
@@ -177,6 +185,14 @@ def hero_card(run):
     check(f"{tag} hero: the card eases twice, no snap: at Scan up to the skeleton (about the report's height), then to the result's exact height (~320 ms each)",
           len(an) == 2 and an[0][0][1] > an[0][0][0] + 200 and abs(an[1][0][1] - hf) <= 1 and abs(hf - an[0][0][1]) <= 0.15 * hf
           and all(200 <= a[1] <= 500 for a in an), [an, hf])
+    cls = page.evaluate("() => window.__ls.reduce((s, e) => s + (e[2] ? 0 : e[1]), 0)")
+    check(f"{tag} hero: CLS <= 0.01 across scan, partial stream and settle", cls <= 0.01, round(cls, 4))
+    fdy = page.evaluate("""() => {
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-rows li');
+      return li ? li.getBoundingClientRect().top - c.getBoundingClientRect().top : null;
+    }""")
+    check(f"{tag} partial: rows stay within 4 px of card top when final list replaces them (with aliases)",
+          run.partial_dy is not None and fdy is not None and abs(fdy - run.partial_dy) <= 4, (run.partial_dy, fdy))
     slug = parse_qs(urlsplit(page.url).query).get("r", [""])[0]
     d = served(slug)   # the oracle: what the API sent for this report
     rows = links(d)
@@ -404,8 +420,9 @@ def hero_look(run):
           hue: [...document.querySelectorAll('.report-card .live-ico')].filter(e => e.style.background).length}; }""")
     check(f"{tag} hero: a failed row thumb falls back to a neutral theme-coloured letter; no letter hue anywhere in the card (neutral while thumbs load)", fb["n"] >= 1 and fb["ok"] and fb["hue"] == 0, fb)
     # hover looks only where there is hover (a tap leaves nothing tinted)
-    hit = page.evaluate("""() => { for (const e of document.querySelectorAll('.report-card .live-link')) { if (!e.getClientRects().length) continue;   // the first row the pointer can reach: #90's 640 px player may cover the top rows (by design)
-        e.scrollIntoView({block: 'center', behavior: 'instant'}); const r = e.getBoundingClientRect(), t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    hit = page.evaluate("""async () => { for (const e of document.querySelectorAll('.report-card .live-link')) { if (!e.getClientRects().length) continue;   // the first row the pointer can reach: #90's 640 px player may cover the top rows (by design)
+        e.scrollIntoView({block: 'center', behavior: 'instant'}); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r = e.getBoundingClientRect(), t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
         if (t && e.contains(t)) { e.setAttribute('data-hv', ''); return e.textContent.trim().slice(0, 30); } } return null; }""")
     hover(page, ".report-card .live-link[data-hv]")
     page.wait_for_timeout(250)
@@ -505,7 +522,18 @@ def reload_rescan(run):
     mid = card(page)
     check(f"{tag} second scan resets hero card + illustration", not mid["rows"] and mid["title"] == "@stub-mixed" and mid["count"] is None
           and not ill(page)["live"] and mid["socials"] is None, mid)
+    page.wait_for_selector(".report-card .live-partial-hit", timeout=5000)
+    pdy_no_alias = page.evaluate("""() => {
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-partial-hit');
+      return li ? li.getBoundingClientRect().top - c.getBoundingClientRect().top : null;
+    }""")
     settled(page)
+    fdy_no_alias = page.evaluate("""() => {
+      const c = document.querySelector('.report-card'), li = c && c.querySelector('.live-rows li');
+      return li ? li.getBoundingClientRect().top - c.getBoundingClientRect().top : null;
+    }""")
+    check(f"{tag} partial: rows stay within 4 px of card top when final list replaces them (no aliases)",
+          pdy_no_alias is not None and fdy_no_alias is not None and abs(fdy_no_alias - pdy_no_alias) <= 4, (pdy_no_alias, fdy_no_alias))
     mixed = links(served(parse_qs(urlsplit(page.url).query).get("r", [""])[0]))
     c = card(page)
     check(f"{tag} hero: badges only what the data says (Live / Found / Indexed)", [r["badge"] for r in c["rows"]] == ["Live", "Found", "Found", "Indexed", "Indexed"]
