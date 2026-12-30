@@ -342,8 +342,15 @@ def main():
     handle = _handle_from_query(query)
     total = cse.get("google_total")
     site_hosts = [s.get("domain", "") for s in cse.get("sites", []) if s.get("domain")]
-    imgtiles = (tiles_from_gallery(a.gallery_file, site_hosts, limit=80)
-                or tiles_from_images_dir(a.images_dir, site_hosts, limit=80))
+    gallery_tiles = tiles_from_gallery(a.gallery_file, site_hosts, limit=80)
+    if gallery_tiles:
+        imgtiles, src = gallery_tiles, "curated gallery"
+    else:
+        dir_tiles = tiles_from_images_dir(a.images_dir, site_hosts, limit=80)
+        if dir_tiles:
+            imgtiles, src = dir_tiles, "collect_images photos"
+        else:
+            imgtiles, src = [], "cse thumbnails"
     tiles = imgtiles or cse.get("img_meta") or [{"data": d, "title": "", "host": ""} for d in cse.get("images", [])]
     raw = json.load(open(a.raw, encoding="utf-8")) if a.raw and os.path.exists(a.raw) else {"results": []}
     # skip search-shape links — a /search/<handle> result is a useless echo entry point, not a hit
@@ -396,8 +403,6 @@ def main():
                 shots.append({"local_path": fn, "domain": d, "page_url": drows[0]["link"],
                               "title": f"Google · site:{d}"})
         b.close()
-    src = ("curated gallery" if tiles_from_gallery(a.gallery_file, site_hosts) else
-           "collect_images photos" if tiles_from_images_dir(a.images_dir, site_hosts) else "cse thumbnails")
     n_img = sum(1 for s in shots if s["domain"] == "google.com")
     # MERGE with a real Incogniton capture when one exists: keep its shots/NNN_*.jpg records,
     # replace only earlier synthetic entries. The pipeline now runs this step even after a real
