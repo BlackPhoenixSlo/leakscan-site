@@ -25,7 +25,7 @@
 // spot; released past 30% or flung down = mini, else snaps back), the chevron button or Esc = back to the mini player.
 // Expanded, wide (>= 1024 px): a scan card (OnlyFans + Instagram / X, Scan now) on the player's right (scanCard()); narrower: the page
 // pushed down by the player's height (.pip-push spacer under the header: the title never covered). X while expanded: 1 s (0.5 s down to the floating spot, 0.5 s off the right).
-// 360p mini, 720p expanded (phones, < 720 px wide; a computer's mini is 476-640 px, 720p all along): src() adds ?mini=1, video/index.html then
+// 360p mini, 720p expanded (phone and desktop mini; /video/ opened directly stays 720p): src() adds ?mini=1, video/index.html then
 // plays jack-360.*. That <video> stays the master for the clock, the sound (iPhone: unmute only inside the tap) and the overlays; expanding adds
 // a muted 720p <video> (.pip-hd) over it, under the overlays (no request before that), seeked ahead, revealed once it plays within 0.15 s of the
 // master and kept there (hdTick); hidden the moment it stalls or falls behind, so the still-playing mini shows through: never a freeze, maybe no HD.
@@ -170,7 +170,7 @@
     var u = new URL(VIDEO), r = slug(), n = q.get('name');
     if (r) u.searchParams.set('r', r);
     if (n) u.searchParams.set('name', n);
-    if (innerWidth < 720) u.searchParams.set('mini', '1');   // a phone's mini plays the 360p files
+    u.searchParams.set('mini', '1');   // mini player streams 360p; expanding upgrades to 720p (.pip-hd)
     return u.href;
   }
   function vis(el) { var r = el.getBoundingClientRect(); return r.width && r.height && getComputedStyle(el).visibility !== 'hidden' ? r : null; }
