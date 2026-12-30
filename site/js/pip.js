@@ -162,7 +162,7 @@
     pp: SVG('<path d="M7 4v16l13-8z" fill="currentColor"/>', 'pip-i-play') + SVG('<path d="M8 5v14M16 5v14"/>', 'pip-i-pause'),
     dn: SVG('<path d="m6 9 6 6 6-6"/>'), fl: SVG('<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor"/>'), rs: SVG('<path d="M5 15V5h10"/>'), l: SVG('<path d="m9 6 6 6-6 6"/>'), r: SVG('<path d="m15 6-6 6 6 6"/>') };
   var S = { p: null, w: 0, t: '', u: 0, c: 0 };   // this page view only: spot, size, tucked side, closed by X, moved
-  var pip, pic, tab, frame, snd, pp, exp, xb, grip, video = null, wasPlaying = true, offPaused = false, mounted = false, pos = { x: 0, y: 0 };
+  var pip, pic, tab, frame, snd, pp, exp, xb, grip, video = null, wasPlaying = true, offPaused = false, hidPaused = false, yieldPaused = false, mounted = false, pos = { x: 0, y: 0 };
   var card = null, mode = '', big = false, home = null, closing = 0, sc = null, push = null, pushH = 0, backAt = 0;   // closing: X's drop timer; sc: the scan card; push: the phone spacer
 
   function slug() { var r = new URLSearchParams(location.search).get('r'); return r && /^[A-Za-z0-9_-]{1,64}$/.test(r) ? r : ''; }
@@ -278,6 +278,10 @@
     aside();
     var yields = overPlans();
     pip.classList.toggle('yield', yields);
+    if (video && !S.t) {
+      if (yields && !video.paused && !video.ended) { yieldPaused = true; video.pause(); }
+      else if (!yields && yieldPaused) { yieldPaused = false; if (!offPaused && !hidPaused && !document.hidden) play(); }
+    }
     exp.innerHTML = big ? I.dn : I.exp;
     exp.setAttribute('aria-label', big ? 'Minimize video' : 'Expand video');
     exp.setAttribute('aria-expanded', big ? 'true' : 'false');
@@ -421,7 +425,7 @@
   function untuck() {
     if (closing) { clearTimeout(closing); closing = 0; pip.classList.remove('closing'); }
     S.t = ''; S.c = 0; backAt = Date.now(); place();
-    if (video && wasPlaying) play();
+    if (video && wasPlaying && !hidPaused && !yieldPaused && !document.hidden) play();
     sync();
   }
   function close() {   // X: hidden behind a tab at the top-right corner (never gone); the tab = back to the same spot / dock.
@@ -685,11 +689,26 @@
         if (hd && big && !video.ended && !document.hidden) { hdOff = true; hdDrop(); play(); }
       });
       if (video.readyState >= 2) show(); else video.addEventListener('loadeddata', show, { once: true });
-      if (!S.t && !offPaused) play();
-      if (big) hdGo();
+      if (document.hidden) { if (!S.t) hidPaused = true; }
+      else if (overPlans()) { if (!S.t) yieldPaused = true; }
+      else if (!S.t && !offPaused) play();
+      if (big && !document.hidden) hdGo();
       sync();
       return true;
     }
+    document.addEventListener('visibilitychange', function () {
+      if (!video) return;
+      if (document.hidden) {
+        if (!video.paused && !video.ended) { hidPaused = true; video.pause(); }
+        if (hd) { hdStop(); if (!hd.paused) { hd.pause(); hdAt = hd.currentTime; } }
+      } else {
+        if (hidPaused) {
+          hidPaused = false;
+          if (!S.t && !offPaused && !yieldPaused) play();
+        }
+        if (big) hdGo();
+      }
+    });
     var poll = setInterval(function () { if (hook()) clearInterval(poll); }, 50);
     var go = function () {   // at the page's load event (an iframe started before it holds it: its images too)
       frame.addEventListener('load', function () { clearInterval(poll); if (!hook()) show(); });   // not the initial about:blank's
@@ -701,7 +720,7 @@
       var seen = en[0].isIntersecting;
       if (!video || S.t) return;
       if (!seen && !video.paused) { offPaused = true; video.pause(); }
-      else if (seen && offPaused) { offPaused = false; play(); }
+      else if (seen && offPaused) { offPaused = false; if (!hidPaused && !yieldPaused && !document.hidden) play(); }
     }, { rootMargin: '200px' }).observe(pip);
   }
   // as soon as this deferred script runs (DOM parsed, CSS in); the report page before its result waits for the URL's ?r=
