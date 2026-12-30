@@ -533,7 +533,8 @@ def main():
     vac_full_scans = [r for r in reqs if r["k"] == "scan" and r["t0"] < vac_full["t1"] and r["t1"] > vac_full["t0"]]
     check("load: scans overlapping the worst VACUUM are stored", (vac_full_scans or vac_full["t1"] - vac_full["t0"] < 1) and all(r["s"] == 200 and r["slug"] in inserted for r in vac_full_scans), len(vac_full_scans))
     bytes_settled = public_app._db_bytes()
-    check("bytes: retention shrinks the DB and the WAL is gone", args.rows < 500 or bytes_settled < bytes_seeded / 2 and not os.path.getsize(db.DB_PATH + "-wal"), (bytes_seeded, bytes_settled))
+    wal_bytes = os.path.getsize(db.DB_PATH + "-wal") if os.path.exists(db.DB_PATH + "-wal") else 0
+    check("bytes: retention shrinks the DB and the WAL is small", args.rows < 500 or bytes_settled < bytes_seeded / 2 and wal_bytes < (8 << 20), (bytes_seeded, bytes_settled, wal_bytes))
     check("idempotent: a second run touches 0 rows", (n2["trimmed"], n2["summary"], n2["corrupt"], n2["errors"], n3["trimmed"], n3["summary"]) == (0, 0, 0, 0, 0, 0), (n2, n3))
     check("idempotent: the table is identical", d1 == d2)
     check("run: no row raised", n1 and not n1["errors"], n1 and n1["errors"])

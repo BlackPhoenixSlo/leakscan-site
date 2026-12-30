@@ -2175,7 +2175,7 @@ class Handler(BaseHTTPRequestHandler):
         pub["mega"] = row.get("mega") or []  # one-project: mega[]
         pub.update({k: row[k] for k in ("retention", "top_domains") if k in row})  # one-project: retention
         if row["level"] == "low":
-            ex = _scan_extra_all(slug) or {}
+            ex = row  # one-project: scan result single query
             pub["as_of"] = ex.get("as_of") or row["created_at"]  # one-project: scan reuse
             pub["results"] = row.get("results") or []  # one-project: aggregator rule (scan_row filtered them)
             pub["profile"] = ex.get("profile")
