@@ -266,7 +266,7 @@ https://scan.srv1395798.hstgr.cloud is the same container):
   git merge-file app/F /tmp/base /tmp/new`, resolve conflicts, run the tests, bump the base sha here.
   The rest is the prod tree snapshot.
 - `app/site_static.py`: stdlib static server for `site/` (`SITE_DIR`, default `<repo>/site`; realpath-confined, no
-  dotfiles, dir → `index.html`, missing → `404.html`, html / js / css `no-cache` + Last-Modified → 304 (a deploy reaches returning visitors at once), other assets `max-age=86400`, GET/HEAD, single
+  dotfiles, dir → `index.html`, missing → `404.html`, html / js / css `no-cache` + Last-Modified → 304 (a deploy reaches returning visitors at once), other assets `max-age=86400`, gzip + `Vary: Accept-Encoding` on text assets >= 256 B (in-memory cache by mtime/size), GET/HEAD, single
   `Range` → 206 for `<video>`). If
   `SITE_DIR` is missing it logs once and `/` falls back to the legacy UI.
 - Local run: `SITE_DIR=site PUBLIC_PORT=18084 python3 app/public_app.py` → http://127.0.0.1:18084/ (no API keys =

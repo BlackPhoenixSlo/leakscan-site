@@ -1,4 +1,5 @@
 """One-origin routing: landing site (site_static) + legacy UI at /app/ + API untouched."""
+import gzip
 import http.client
 import json
 import os
@@ -24,7 +25,8 @@ class TestSiteRoutes(unittest.TestCase):
         os.makedirs(os.path.join(site, "css"))
         os.makedirs(os.path.join(site, "video"))
         for rel, body in {"index.html": "<h1>landing LeakScan</h1>", "scan/index.html": "scan page",
-                          "404.html": "custom 404", "css/a.css": "b{}", "video/p.png": "png", ".env": "SECRET=1",
+                          "404.html": "custom 404", "css/a.css": "b{}", "css/big.css": "body{color:#111;margin:0}\n" * 80,
+                          "video/p.png": "png" * 200, ".env": "SECRET=1",
                           "scan/v.mp4": "0123456789", "video/jack.webm": "abcdefghij"}.items():
             with open(os.path.join(site, rel), "w") as f:
                 f.write(body)
@@ -74,6 +76,29 @@ class TestSiteRoutes(unittest.TestCase):
         r, b = self.req("/css/a.css", headers={"If-Modified-Since": "Thu, 01 Jan 1970 00:00:00 GMT"})
         self.assertEqual((r.status, b), (200, b"b{}"))
         self.assertEqual(self.req("/video/p.png")[0].getheader("Cache-Control"), "public, max-age=86400")
+
+    def test_gzip_static_text(self):
+        raw = ("body{color:#111;margin:0}\n" * 80).encode()
+        r, b = self.req("/css/big.css", headers={"Accept-Encoding": "gzip, deflate, br"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.getheader("Content-Encoding"), "gzip")
+        self.assertEqual(r.getheader("Vary"), "Accept-Encoding")
+        self.assertEqual(r.getheader("Content-Length"), str(len(b)))
+        self.assertLess(len(b), len(raw) // 2)
+        self.assertEqual(gzip.decompress(b), raw)
+        rh, bh = self.req("/css/big.css", "HEAD", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual((rh.status, bh, rh.getheader("Content-Encoding"), rh.getheader("Content-Length")),
+                         (200, b"", "gzip", str(len(b))))
+        rn, bn = self.req("/css/big.css")
+        self.assertIsNone(rn.getheader("Content-Encoding"))
+        self.assertEqual(rn.getheader("Vary"), "Accept-Encoding")
+        self.assertEqual(bn, raw)
+        rq, bq = self.req("/css/big.css", headers={"Accept-Encoding": "gzip;q=0"})
+        self.assertIsNone(rq.getheader("Content-Encoding"))
+        self.assertEqual(bq, raw)
+        rp, _ = self.req("/video/p.png", headers={"Accept-Encoding": "gzip"})
+        self.assertIsNone(rp.getheader("Content-Encoding"))
+        self.assertIsNone(rp.getheader("Vary"))
 
     def test_video_ranges(self):   # site/video/: Safari plays <video> only with 206 ranges; seeking needs them
         r, b = self.req("/scan/v.mp4")
