@@ -526,7 +526,6 @@
     draw(video.currentTime);
     return true;
   }
-  var seekTo = null;   // the pending ?t=
   function take(at, go) { video.currentTime = at; if (go) video.play().catch(noop); draw(at); }
   function mode(m) { document.documentElement.setAttribute('data-vo-mode', m); }
   var nb = root.querySelector('.vo-nb');
@@ -665,7 +664,6 @@
   api.seek = function (t) { video.currentTime = t; draw(t); };
   var t = parseFloat(q.get('t'));
   if (isFinite(t) && t >= 0 && t <= 3600) {
-    seekTo = t;
     draw(t);
     var go = function () { video.currentTime = t; };
     if (video.readyState >= 1) go(); else video.addEventListener('loadedmetadata', go, { once: true });

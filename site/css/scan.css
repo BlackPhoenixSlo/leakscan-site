@@ -186,8 +186,6 @@
 
 /* Images tab */
 .g-safe { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; color: var(--g-muted); font-size: 13px; }   /* plain caption, no fake controls */
-.chip-g { padding: 6px 14px; border-radius: 999px; background: rgb(32 33 36); color: var(--g-muted); }
-.chip-g.on { background: rgb(26 115 232); color: #fff; }
 .g-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); column-gap: 8px; }
 .g-tile { min-width: 0; margin: 0 0 12px; }
 .g-tile .g-img { aspect-ratio: 3 / 4; min-height: 0; }   /* same-size tiles: no jump as thumbs load (js: fitPhone counts rows) */
@@ -235,7 +233,6 @@
 .frame-phone .g-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 6px; }
 .frame-phone .g-tile figcaption { font-size: 11px; }
 .frame-phone .g-safe { gap: 6px; font-size: 12px; flex-wrap: wrap; }
-.frame-phone .chip-g { padding: 5px 11px; }
 .frame-phone .g-v { flex-direction: column; gap: 8px; padding-bottom: 18px; border-bottom: 1px solid var(--g-line); }
 .frame-phone .g-vthumb { width: 100%; }
 .ph-home { position: absolute; left: 50%; bottom: 8px; width: 134px; height: 5px; border-radius: 3px; background: #e8eaed; transform: translateX(-50%); opacity: .9; }
