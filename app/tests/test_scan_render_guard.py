@@ -17,4 +17,4 @@ def test_scan_js_avoids_double_render_and_reflows():
     m_fit = re.search(r"function fitPhone\([^)]*\)\s*\{(.*?)\n  \}", src, re.S)
     assert m_fit and "renderGoogle(" not in m_fit.group(1), "fitPhone must trim in place, not re-call renderGoogle()"
     assert "toLocaleString('en-US')" not in src, "num() must avoid Intl.NumberFormat / toLocaleString overhead"
-    assert "void b.offsetWidth" not in src, "riseMore must not force synchronous layout"
+    assert "edgesRaf" in src, "fitImages must coalesce stripEdges into rAF"

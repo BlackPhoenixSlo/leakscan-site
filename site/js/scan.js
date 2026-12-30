@@ -367,15 +367,9 @@
     var stage = $('g-stage');
     stage.innerHTML = h;
     putThumbs(stage);
-    stage.querySelectorAll('[data-view]').forEach(function (box) {   // data-view: how many tiles ("all": first 6 now, rest after paint)
-      var n = box.getAttribute('data-view'), mk = htmlTile(box.classList.contains('g-grid') ? gridTile : packTile);
-      if (n === 'all') {
-        state.pics.view(box, 6, mk, emptySlot);
-        var picsRef = state.pics;
-        requestAnimationFrame(function () { setTimeout(function () { if (box.isConnected && state.pics === picsRef) picsRef.view(box, Infinity); }, 0); });
-      } else {
-        state.pics.view(box, +n, mk, emptySlot);
-      }
+    stage.querySelectorAll('[data-view]').forEach(function (box) {   // data-view: how many tiles ("all": every image)
+      var n = box.getAttribute('data-view');
+      state.pics.view(box, n === 'all' ? Infinity : +n, htmlTile(box.classList.contains('g-grid') ? gridTile : packTile), emptySlot);
     });
     stage.querySelectorAll('.g-v img').forEach(function (im) {   // a video still that dies or is no person photo leaves its grey box (the row stays)
       E.watchThumb(im, function () { im.parentNode.classList.add('g-img-none'); im.remove(); }, null, true);
@@ -399,7 +393,10 @@
     if (riseIo) { riseIo.disconnect(); riseIo = null; }
     var b = stage.querySelector('#panel-google [data-more=images], #panel-google [data-more=videos]');
     if (!b || !window.IntersectionObserver || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    b.style.transition = 'none';   // starts hidden, no fade-out first
     b.classList.add('g-rise');
+    void b.offsetWidth;
+    b.style.transition = '';
     riseIo = new IntersectionObserver(function (es) {
       if (!es.some(function (e) { return e.isIntersecting; })) return;
       b.classList.add('g-in');
