@@ -10,7 +10,7 @@ def test_inline_scan_defers_offscreen_and_avoids_grid_reflow():
     assert "getPropertyValue('--live-grid-cols')" not in src, "avoid getComputedStyle for --live-grid-cols"
     m_fit = re.search(r"function fitSites\([^)]*\)\s*\{(.*?)\n  \}", src, re.S)
     assert m_fit and "\n    fit();\n" not in m_fit.group(1), "fitSites must not force synchronous layout on hidden tab"
-    assert "fillGrid" in src and "fillSites" in src, "hidden Images/Sites panels must defer population"
+    assert "fillSites" in src, "hidden Sites panel must defer population"
 
 
 def test_scan_engine_reuses_photo_canvas_and_defers_result_event():

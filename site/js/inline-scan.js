@@ -187,12 +187,10 @@
       if (pics.count().alive) {
         strip = heroStrip(m, pics, links, deferred);
         links.appendChild(strip.box);
-        // Images: a grid of the first ones (populated on tab select or right after first paint)
+        // Images: a grid of the first ones (rendered now so .live-panels has its exact settled height for grow())
         var GRID = GRID_ROWS * (window.innerWidth <= 559 ? 3 : 4);
         var imgsN = make('p'), imgsMore = make('a', 'live-more live-more-a', [], { href: E.reportUrl(m.slug) }), gridBox = make('div', 'live-grid');
-        var grid = make('div', 'live-panel', [make('div', 'live-imgs-head', [imgsN, E.revealButton(live)]), gridBox, imgsMore]);
-        var fillGrid = function () { if (gridBox.isConnected && !gridBox.children.length) pics.view(gridBox, GRID, pics.tile()); };
-        deferred.push(fillGrid);
+        var grid = make('div', 'live-panel', [make('div', 'live-imgs-head', [imgsN, E.revealButton(live)]), pics.view(gridBox, GRID, pics.tile()), imgsMore]);
         tabs.push(['images', 'Images', pics.count().text, grid]);
       }
       // Sites: per site, its first link (populated on tab select or right after first paint)
