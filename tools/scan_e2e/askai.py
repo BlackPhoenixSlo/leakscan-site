@@ -149,7 +149,7 @@ def askai(browser, vp_name, vp):
     page.wait_for_selector("[data-source=cached]", timeout=2000)
     ms = (time.time() - t0) * 1000
     c1 = page.locator("[data-source=cached]").last
-    check(f"{v} chip → instant cached answer, 0 requests", len(reqs) == n and "€250" in c1.inner_text() and "€500" in c1.inner_text(),
+    check(f"{v} chip → instant cached answer, 0 requests", len(reqs) == n and "€900" in c1.inner_text() and "€2,470" in c1.inner_text(),
           f"{ms:.0f} ms, {len(reqs) - n} requests")
     check(f"{v} cached answer: section link + more-detail option",
           c1.locator("a.askai-anchor[href='#pricing']").inner_text() == "Pricing"
@@ -166,7 +166,7 @@ def askai(browser, vp_name, vp):
         page.wait_for_timeout(150)
         check(f"{v} fuzzy '{q}' → cached, 0 requests", page.locator("[data-source=cached]").count() == k + 1 and len(reqs) == n
               and page.locator(".askai-user").last.inner_text() == q)
-    check(f"{v} 'how much' → pricing answer", "€250" in page.locator("[data-source=cached]").nth(3).inner_text())
+    check(f"{v} 'how much' → pricing answer", "€900" in page.locator("[data-source=cached]").nth(3).inner_text())
     inp.fill("line one")
     inp.press("Shift+Enter")
     inp.type("line two")
