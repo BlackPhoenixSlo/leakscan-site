@@ -90,7 +90,7 @@ def sse_fail(h, msg):
 
 # --------------------------------------------------------- subprocess runner
 def run_subprocess(argv, timeout, cwd=None, on_line=None, env=None):
-    """Headless variant of stream_subprocess for background jobs: run `argv` and
+    """Run `argv` for a background job and
     invoke on_line(str) for each stderr line. No HTTP handler and no client-
     disconnect kill — the job outlives any single connection (this is what lets a
     scan survive a page reload). A watchdog Timer still kills it after `timeout`s.
