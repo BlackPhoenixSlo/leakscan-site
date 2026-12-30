@@ -177,6 +177,8 @@ def hero_card(run):
     check(f"{tag} hero: the card eases twice, no snap: at Scan up to the skeleton (about the report's height), then to the result's exact height (~320 ms each)",
           len(an) == 2 and an[0][0][1] > an[0][0][0] + 200 and abs(an[1][0][1] - hf) <= 1 and abs(hf - an[0][0][1]) <= 0.15 * hf
           and all(200 <= a[1] <= 500 for a in an), [an, hf])
+    cls = page.evaluate("() => window.__ls.reduce((s, e) => s + (e[2] ? 0 : e[1]), 0)")
+    check(f"{tag} hero: CLS <= 0.01 across scan, partial stream and settle", cls <= 0.01, round(cls, 4))
     slug = parse_qs(urlsplit(page.url).query).get("r", [""])[0]
     d = served(slug)   # the oracle: what the API sent for this report
     rows = links(d)

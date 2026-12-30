@@ -77,13 +77,13 @@
           make('a', 'live-open-top', ['Open full report ', make('span', '', ['→'], { 'aria-hidden': 'true' })], { hidden: '' })])]),
       make('p', 'live-status', [], { role: 'status' }),
       make('div', 'live-bar', [make('i')], { 'aria-hidden': 'true' }),
-      make('div', 'live-body'),
       // placeholder tabs, rows, image strip and actions while scanning, about the result's height (CSS hides them once
       // the card is no longer aria-busy): the card grows at the click, not when the result lands
-      make('div', 'live-skel', [make('span', 'live-skel-tabs', [make('b'), make('b'), make('b')])]
-        .concat([0, 1, 2, 3, 4].map(function () { return make('span', 'live-skel-row', [make('i'), make('b')]); }))
-        .concat([make('span', 'live-skel-strip', [make('b'), make('span', '', [make('i'), make('i'), make('i'), make('i')])]),
-          make('span', 'live-skel-act', [make('b'), make('b')])]), { 'aria-hidden': 'true' })
+      make('div', 'live-skel', [make('span', 'live-skel-tabs', [make('b'), make('b'), make('b')]),
+        make('ul', 'report-rows live-partial-rows', [0, 1, 2, 3, 4].map(function () { return make('li', 'live-skel-row', [make('i'), make('b')]); })),
+        make('span', 'live-skel-strip', [make('b'), make('span', '', [make('i'), make('i'), make('i'), make('i')])]),
+        make('span', 'live-skel-act', [make('b'), make('b')])], { 'aria-hidden': 'true' }),
+      make('div', 'live-body')
     ], { 'data-reveal-scope': '' });
     card.appendChild(live);
     return live;
@@ -141,30 +141,30 @@
     if (!live || !card.hasAttribute('aria-busy')) return;
     var rows = E.linked(Array.isArray(raw && raw.hits) ? raw.hits : [], 'url').slice(0, ROWS);
     if (!rows.length) return;
-    var body = q('.live-body');
-    if (!body) return;
+    var list = q('.live-partial-rows');
+    if (!list) return;
     card.classList.add('has-partial');
-    var count = q('.live-count'), n = Math.max(rows.length, +(raw && raw.hit_count) || 0);
-    if (count) {
-      count.textContent = n + '+ ' + E.plural(n, 'link found', 'links found');
-      count.className = 'chip live-count chip-live';
-      count.hidden = false;
-    }
-    body.textContent = '';
-    body.appendChild(make('div', 'live-panel', [make('ul', 'report-rows live-rows', rows.map(function (r) {
+    list.classList.add('live-rows');
+    rows.forEach(function (r, idx) {
+      var li = list.children[idx];
+      if (!li) return;
       var path = r.url.replace(/^https?:\/\/(www\.)?/, ''), title = E.clean.str(r.title, 200) || path;
       var badge = r.live === true ? 'Live' : 'Found', ico = E.fav(r.domain, 'live-ico', null);
       ico.style.background = ''; ico.classList.add('fav-none');
-      return make('li', '', [make('a', 'live-link', [ico, make('span', 'live-txt', [make('span', 'live-dom', [r.domain]),
+      li.className = 'live-partial-hit';
+      li.textContent = '';
+      li.appendChild(make('a', 'live-link', [ico, make('span', 'live-txt', [make('span', 'live-dom', [r.domain]),
         make('span', 'live-ttl', [title])]), make('span', 'chip live-badge ' + (badge === 'Live' ? 'chip-live' : 'chip-soft'), [badge]),
-        make('span', 'live-go', [icon('i-external-link')])], ext({ href: r.url, 'aria-label': r.domain + ': ' + title + ' (' + badge + ', opens in a new tab)' }))]);
-    }))]));
+        make('span', 'live-go', [icon('i-external-link')])], ext({ href: r.url, 'aria-label': r.domain + ': ' + title + ' (' + badge + ', opens in a new tab)' })));
+    });
   }
   function heroResult(m, ease) {
     var h0 = card.offsetHeight;   // the visible height, mid-ease if the scan was quick: stop that ease, lay out for real
     if (card.getAnimations) card.getAnimations().forEach(function (a) { a.cancel(); });
     if (!live || live.getAttribute('data-handle') !== m.handle) heroOpen(m.handle, m.platform);
     card.classList.remove('has-partial');
+    var pl = q('.live-partial-rows');
+    if (pl) pl.classList.remove('live-rows');
     var n = m.rows.length, body = q('.live-body');
     live.setAttribute('data-slug', m.slug);
     card.removeAttribute('aria-busy');
@@ -329,6 +329,11 @@
   function heroError(kind, handle, platform) {
     var e = ERR[kind] || ERR.failed, body = q('.live-body'), send = msgLinks(), h0 = card.offsetHeight;
     if (card.getAnimations) card.getAnimations().forEach(function (a) { a.cancel(); });
+    card.classList.remove('has-partial');
+    var pl = q('.live-partial-rows');
+    if (pl) pl.classList.remove('live-rows');
+    var count = q('.live-count');
+    if (count) count.hidden = true;
     card.removeAttribute('aria-busy');
     q('.live-status').textContent = '';
     q('.live-bar').hidden = true;

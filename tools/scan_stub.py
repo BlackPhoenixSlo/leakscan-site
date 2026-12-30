@@ -547,18 +547,21 @@ class Handler(RangeHandler):
             self.wfile.write(f"event: {name}\ndata: {data}\n\n".encode())
             self.wfile.flush()
 
-        queries = [handle, f"leaks {handle}", f"porn {handle}"]
-        for i in range(8):
-            time.sleep(OPTS.delay)
-            ev("progress", f"call {i + 1}/8 [{queries[i % 3]}]: +{max(0, 10 - i)} results, +{max(0, 4 - i // 2)} domains")
-            if handle == "stub-fail" and i == 3:
-                ev("failed", "Google search quota reached, try again later")
-                return ev("done", "end")
         r = make_result(handle, platform, empty=handle == "stub-empty")
         if socials:
             r["socials"] = socials
             r["aliases"]["declared"] += list(socials.values())
-        STORE[r["slug"]] = r = off_row(r)
+        r = off_row(r)
+        queries = [handle, f"leaks {handle}", f"porn {handle}"]
+        for i in range(8):
+            time.sleep(OPTS.delay)
+            ev("progress", f"call {i + 1}/8 [{queries[i % 3]}]: +{max(0, 10 - i)} results, +{max(0, 4 - i // 2)} domains")
+            if i == 0 and r["hits"]:
+                ev("partial", json.dumps({"hits": r["hits"][:5], "hit_count": len(r["hits"])}))
+            if handle == "stub-fail" and i == 3:
+                ev("failed", "Google search quota reached, try again later")
+                return ev("done", "end")
+        STORE[r["slug"]] = r
         ev("result", json.dumps(r))
         ev("done", "end")
 
