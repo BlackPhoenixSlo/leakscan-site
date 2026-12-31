@@ -6079,7 +6079,7 @@ function seedWallFromCSE(){
    the leaks flooding in ("brrr") AND fills every generated panel exactly like a live run. */
 let _replayMedia=null,_replayKey='',_replayFetching=false,_replayed='',_wallSeeded='';
 function ensureReplayMedia(){
-  if(PHASE!=='done'||D.body.classList.contains('scandone'))return;
+  if(PHASE!=='done'||_wasScan||D.body.classList.contains('scandone'))return;
   const k=JOB||PREFIX||'x',g=_sGen;if(_replayKey===k||_replayFetching||!(_lastRep&&_lastRep.total>0))return;
   _replayFetching=1;
   fetch(api('/api/replay-media')).then(r=>{if(!r.ok)throw 0;return r.json();})
@@ -6103,7 +6103,7 @@ function replayPool(){
   return out.concat(gal);
 }
 function maybeReplay(){
-  if(PHASE!=='done'||D.body.classList.contains('scandone')||!_assetsReady)return;
+  if(PHASE!=='done'||_wasScan||D.body.classList.contains('scandone')||!_assetsReady)return;
   const k=JOB||PREFIX||'x';if(_replayed===k)return;
   const w=$('livewall'),sub=$('wallsub');
   if(_wallSeeded!==k){
@@ -6507,7 +6507,7 @@ function onSnapshot(e){
   applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();
   if(PHASE==='idle'&&U&&U.sessions)_idleForm();
   if(s.assets){_pAst=s.assets;_schedCommit();}
-  if(PHASE==='done'&&!D.body.classList.contains('scandone'))
+  if(PHASE==='done'&&!_wasScan&&!D.body.classList.contains('scandone'))
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
   if(s.report&&s.report.phase==='scanning'){
     const seed=(s.recent||[]).slice(-40);
