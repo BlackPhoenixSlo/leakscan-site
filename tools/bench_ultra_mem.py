@@ -664,6 +664,18 @@ def _close_card_popup_if_open(page):
         pass
 
 
+def _set_tab_hidden(page, hidden: bool) -> None:
+    """Toggle document.hidden/visibilityState + visibilitychange (headless Chrome ignores bring_to_front)."""
+    page.evaluate(
+        """(h) => {
+          Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => h });
+          Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => h ? 'hidden' : 'visible' });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""",
+        bool(hidden),
+    )
+
+
 def _measure_whale_one(pw, ultra_dir: pathlib.Path, shim_dir: pathlib.Path, stub_port: int,
                        vp_name: str, vp_size: dict, dpr: int, throttle: bool,
                        shot_dir: pathlib.Path | None = None, tag: str = "") -> dict:
@@ -755,14 +767,16 @@ def _measure_whale_one(pw, ultra_dir: pathlib.Path, shim_dir: pathlib.Path, stub
         page.wait_for_timeout(700)
         dom_back_shots = page.evaluate(DOM_AUDIT_JS, dpr)
 
-        # 5. Hide tab natively by opening & focusing a second tab
+        # 5. Hide tab (switch tab + enforce visibilitychange in headless Chrome)
         page.evaluate("() => window.scrollTo(0, 0)")
         page.wait_for_timeout(200)
         tab2 = ctx.new_page()
         tab2.set_content("<p>other tab</p>")
         tab2.bring_to_front()
+        _set_tab_hidden(page, True)
         page.wait_for_timeout(400)
         dom_hidden = page.evaluate(DOM_AUDIT_JS, dpr)
+        _set_tab_hidden(page, False)
         tab2.close()
 
         req_stats = _media_req_stats(proxy.snapshot_records())
@@ -906,6 +920,7 @@ def _measure_scan500_one(pw, ultra_src: pathlib.Path, asset_cache: pathlib.Path,
                 tab2 = ctx.new_page()
                 tab2.set_content("<p>other tab</p>")
                 tab2.bring_to_front()
+                _set_tab_hidden(page, True)
                 page.wait_for_timeout(350)
                 h_dom = page.evaluate(DOM_AUDIT_JS, dpr)
                 hidden_sample = {
@@ -913,6 +928,7 @@ def _measure_scan500_one(pw, ultra_src: pathlib.Path, asset_cache: pathlib.Path,
                     "anim_running_total": h_dom["anim_running_total"],
                     "anim_samples": h_dom["anim_samples"],
                 }
+                _set_tab_hidden(page, False)
                 tab2.close()
                 page.bring_to_front()
             if m_ok >= 500 or (phase == "done" and m_ok >= 400 and time.monotonic() - t0 > 22.0):
