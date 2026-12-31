@@ -149,6 +149,28 @@ def _load_cse_raw(prefix: str):
     return None
 
 
+def _reencode_data_uri_webp(data_uri: str) -> str:
+    if not _HAVE_WEBP or not data_uri.startswith(("data:image/jpeg;base64,", "data:image/png;base64,")):
+        return data_uri
+    try:
+        import base64
+        from io import BytesIO
+        raw = base64.b64decode(data_uri.split(",", 1)[1], validate=False)
+        if len(raw) < 256:
+            return data_uri
+        with _PILImage.open(BytesIO(raw)) as im:
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            buf = BytesIO()
+            im.save(buf, "WEBP", quality=68, method=2)
+            out = buf.getvalue()
+        if out and len(out) < len(raw):
+            return "data:image/webp;base64," + base64.b64encode(out).decode("ascii")
+    except Exception:
+        pass
+    return data_uri
+
+
 def _load_cse_thumbs(prefix: str, limit: int = 40) -> list:
     """CSE Google-Images thumbnails as base64 data: URIs from {prefix}.cse.json — REAL, Google-indexed
     leak images (encrypted-tbn0.gstatic.com), relevance-matched and self-contained (they load instantly
@@ -161,7 +183,8 @@ def _load_cse_thumbs(prefix: str, limit: int = 40) -> list:
     for m in (d.get("img_meta") or []):
         data = m.get("data")
         if data and isinstance(data, str) and data.startswith("data:"):
-            out.append({"src": data, "host": m.get("host", ""), "title": (m.get("title") or "")[:90]})
+            out.append({"src": _reencode_data_uri_webp(data), "host": m.get("host", ""),
+                        "title": (m.get("title") or "")[:90]})
         if len(out) >= limit:
             break
     return out
@@ -825,25 +848,28 @@ CTYPE = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
          ".webp": "image/webp", ".gif": "image/gif", ".avif": "image/avif"}
 
 try:
-    from PIL import Image as _PILImage
+    from PIL import Image as _PILImage, features as _PILFeatures
     _HAVE_PIL = True
+    _HAVE_WEBP = bool(_PILFeatures.check("webp"))
 except Exception:
     _HAVE_PIL = False
+    _HAVE_WEBP = False
 
 _thumb_cache: "collections.OrderedDict" = collections.OrderedDict()
 _thumb_lock = threading.Lock()
 _THUMB_CACHE_CAP = 512
 
 
-def asset_bytes(full: str, ext: str, width: int):
+def asset_bytes(full: str, ext: str, width: int, accept_webp: bool = False):
     """Return (content_type, bytes). With width>0 and Pillow present, downscale to `width`px
-    and cache — the CSE grid PNGs are ~2.5 MB each, so serving a ~40 KB JPEG thumbnail instead
+    and cache — the CSE grid PNGs are ~2.5 MB each, so serving a ~40 KB JPEG/WebP thumbnail instead
     is the single biggest speed win for the wall (57 MB of assets → a few MB)."""
     if not width or not _HAVE_PIL:
         with open(full, "rb") as fh:
             return CTYPE.get(ext, "application/octet-stream"), fh.read()
+    use_webp = bool(accept_webp and _HAVE_WEBP)
     sig = _file_sig(full)
-    key = (full, width, sig)
+    key = (full, width, sig, "webp" if use_webp else "jpeg")
     with _thumb_lock:
         hit = _thumb_cache.get(key)
         if hit is not None:
@@ -861,8 +887,12 @@ def asset_bytes(full: str, ext: str, width: int):
             if w > width:
                 im = im.resize((width, max(1, round(h * width / w))), _PILImage.BILINEAR)
             buf = BytesIO()
-            im.save(buf, "JPEG", quality=72)
-            res = ("image/jpeg", buf.getvalue())
+            if use_webp:
+                im.save(buf, "WEBP", quality=68, method=2)
+                res = ("image/webp", buf.getvalue())
+            else:
+                im.save(buf, "JPEG", quality=72, optimize=True)
+                res = ("image/jpeg", buf.getvalue())
     except Exception:
         with open(full, "rb") as fh:
             return CTYPE.get(ext, "application/octet-stream"), fh.read()
@@ -881,16 +911,17 @@ def asset_bytes(full: str, ext: str, width: int):
 # re-requests instant. Never raises — a dead URL just returns 404 and the client drops the tile.
 _MEDIA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
-_media_cache: dict = {}
+_media_cache: "collections.OrderedDict" = collections.OrderedDict()
 _media_lock = threading.Lock()
 _MEDIA_CACHE_CAP = 500
 _MEDIA_MAX_BYTES = 10_000_000
 
 
-def _thumb_from_bytes(data: bytes, ctype: str, width: int):
-    """Downscale raw image bytes to `width`px JPEG (or pass through if Pillow/width absent)."""
+def _thumb_from_bytes(data: bytes, ctype: str, width: int, accept_webp: bool = False):
+    """Downscale raw image bytes to `width`px WebP/JPEG (or pass through if Pillow/width absent)."""
     if not width or not _HAVE_PIL:
         return ctype or "application/octet-stream", data
+    use_webp = bool(accept_webp and _HAVE_WEBP)
     try:
         from io import BytesIO
         with _PILImage.open(BytesIO(data)) as im:
@@ -905,7 +936,10 @@ def _thumb_from_bytes(data: bytes, ctype: str, width: int):
             if w > width:
                 im = im.resize((width, max(1, round(h * width / w))), _PILImage.BILINEAR)
             buf = BytesIO()
-            im.save(buf, "JPEG", quality=72)
+            if use_webp:
+                im.save(buf, "WEBP", quality=68, method=2)
+                return "image/webp", buf.getvalue()
+            im.save(buf, "JPEG", quality=72, optimize=True)
             return "image/jpeg", buf.getvalue()
     except Exception:
         return ctype or "application/octet-stream", data
@@ -933,17 +967,20 @@ def _blocked_media_host(host: str) -> bool:
     return False
 
 
-def fetch_remote_thumb(url: str, width: int):
+def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
     """Fetch a remote image → (content_type, bytes), or (None, None) on any failure. Cached."""
     if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
         return None, None
     from urllib.parse import urlparse
     if _blocked_media_host(urlparse(url).hostname or ""):
         return None, None
-    key = (url, width)
+    use_webp = bool(accept_webp and _HAVE_WEBP)
+    key = (url, width, "webp" if use_webp else "jpeg")
     with _media_lock:
-        if key in _media_cache:
-            return _media_cache[key]
+        hit = _media_cache.get(key)
+        if hit is not None:
+            _media_cache.move_to_end(key)
+            return hit
     import urllib.request
     res = (None, None)
     try:
@@ -954,13 +991,14 @@ def fetch_remote_thumb(url: str, width: int):
             ctype = (r.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
             data = r.read(_MEDIA_MAX_BYTES + 1)
         if len(data) <= _MEDIA_MAX_BYTES and (not ctype or ctype.startswith("image/")):
-            res = _thumb_from_bytes(data, ctype or "image/jpeg", width)
+            res = _thumb_from_bytes(data, ctype or "image/jpeg", width, accept_webp=use_webp)
     except Exception:
         res = (None, None)
     with _media_lock:
-        if len(_media_cache) > _MEDIA_CACHE_CAP:
-            _media_cache.clear()
         _media_cache[key] = res
+        _media_cache.move_to_end(key)
+        while len(_media_cache) > _MEDIA_CACHE_CAP:
+            _media_cache.popitem(last=False)
     return res
 
 
@@ -3018,21 +3056,25 @@ def make_handler(page_html: bytes):
                     or ext not in CTYPE):
                 self._send(404, "text/plain", b"not found")
                 return
+            accept_webp = bool(width and _HAVE_WEBP and "image/webp" in (self.headers.get("Accept") or "").lower())
+            fmt_tag = "w" if accept_webp else "j"
             sig = _file_sig(full)
-            etag = f'"{sig[0]:x}-{sig[1]:x}-{width}"' if sig else None
+            etag = f'"{sig[0]:x}-{sig[1]:x}-{width}-{fmt_tag}"' if sig else None
+            base_hdrs = {"Cache-Control": "public, max-age=3600"}
+            if width:
+                base_hdrs["Vary"] = "Accept"
+            if etag:
+                base_hdrs["ETag"] = etag
             if etag and self.headers.get("If-None-Match") == etag:
-                self._send(304, CTYPE.get(ext, "application/octet-stream"), b"",
-                           extra={"Cache-Control": "public, max-age=3600", "ETag": etag})
+                self._send(304, "image/webp" if accept_webp else CTYPE.get(ext, "application/octet-stream"), b"",
+                           extra=base_hdrs)
                 return
             try:
-                ctype, body = asset_bytes(full, ext, width)
+                ctype, body = asset_bytes(full, ext, width, accept_webp=accept_webp)
             except OSError:
                 self._send(404, "text/plain", b"not found")
                 return
-            hdrs = {"Cache-Control": "public, max-age=3600"}
-            if etag:
-                hdrs["ETag"] = etag
-            self._send(200, ctype, body, extra=hdrs)
+            self._send(200, ctype, body, extra=base_hdrs)
 
         def _qr(self):
             """PNG QR code of a report link, for the downloadable card (scan instead of typing the
@@ -3072,11 +3114,17 @@ def make_handler(page_html: bytes):
                 width = max(0, min(1200, int((q.get("w") or ["0"])[0])))
             except ValueError:
                 width = 0
-            ctype, body = fetch_remote_thumb(url, width or 360)
+            accept_webp = bool(_HAVE_WEBP and "image/webp" in (self.headers.get("Accept") or "").lower())
+            ctype, body = fetch_remote_thumb(url, width or 360, accept_webp=accept_webp)
             if not body:
                 self._send(404, "text/plain", b"not found")
                 return
-            self._send(200, ctype, body, extra={"Cache-Control": "public, max-age=3600"})
+            etag = f'"{hashlib.sha1(body).hexdigest()[:16]}"'
+            hdrs = {"Cache-Control": "public, max-age=3600", "ETag": etag, "Vary": "Accept"}
+            if self.headers.get("If-None-Match") == etag:
+                self._send(304, ctype, b"", extra=hdrs)
+                return
+            self._send(200, ctype, body, extra=hdrs)
 
         def _sse(self):
             sess = self._session()
@@ -4740,11 +4788,17 @@ function addWallImg(ev,im){                             // build + place a wall 
 // Self-rescheduling pump (setTimeout, not setInterval): a single stalled tick can never kill the
 // stream permanently — any pushWall/seedWallFromCSE re-kicks it. CSE tiles drip FAST (140ms, they
 // always render); crawl media at the calm 500ms beat.
+const REPLAY_MEDIA_CAP=216;
+let _replayLoaded=0;
 function pumpWall(){
   if(_wallPump||(PHASE!=='scanning'&&!REPLAY)||!_wallQ.length)return;
+  if(typeof document!=='undefined'&&document.hidden)return;
+  if(PHASE!=='scanning'&&REPLAY&&_replayLoaded>=REPLAY_MEDIA_CAP){_wallQ.length=0;return;}
   _wallPump=setTimeout(function step(){
     _wallPump=null;
     if((PHASE!=='scanning'&&!REPLAY)||!_wallQ.length)return;
+    if(typeof document!=='undefined'&&document.hidden)return;
+    if(PHASE!=='scanning'&&REPLAY&&_replayLoaded>=REPLAY_MEDIA_CAP){_wallQ.length=0;return;}
     const ev=_wallQ.shift();
     let delay=WALL_DRIP;
     if(ev.imgsrc){
@@ -4756,9 +4810,9 @@ function pumpWall(){
       // crawl media: PRELOAD via /media and add ONLY once it truly loads, so hotlink-blocked hosts
       // (thothd) never leave a black tile.
       const im=new Image();im.decoding='async';
-      im.onload=()=>{if(PHASE==='scanning'||REPLAY)addWallImg(ev,im);};
+      im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning'&&REPLAY)_replayLoaded++;addWallImg(ev,im);}};
       im.onerror=()=>{wallSeen.delete(wallKey(ev.url));};
-      im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;
+      im.src=`/media?u=${encodeURIComponent(ev.url)}&w=280`;
     }
     // Adaptive drain: when a burst has piled up (a wave just dumped its media), surface it FAST so the
     // wall catches up in seconds instead of trickling for minutes; fall back to the calm beat once drained.
@@ -4766,6 +4820,7 @@ function pumpWall(){
     _wallPump=setTimeout(step,delay);
   },0);
 }
+if(typeof document!=='undefined'&&document.addEventListener)document.addEventListener('visibilitychange',()=>{if(!document.hidden)pumpWall();});
 /* Seed the live wall from the CSE Google-Images thumbnails — REAL, Google-indexed leak images as
    base64 data: URIs that load instantly and can't be hotlink-blocked. This is the RELIABLE wall
    source: raw crawl media is flaky (the real leaks like thothd are hotlink-blocked, only junk-host
@@ -5144,7 +5199,7 @@ $('scancancel').onclick=()=>{$('scancancel').textContent='stopping…';fetch(api
 function resetReportTiles(){                            // clear a previous campaign's live-rendered content before a new scan
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearInterval(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
   renderedShots.clear();_evSeen.clear();_evQueue=[];if(_evObs){_evObs.disconnect();_evObs=null;}
-  _assetSig='';_grpSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
+  _assetSig='';_grpSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayLoaded=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
   $('shotgrid').innerHTML='';$('gmason').innerHTML='';$('grids').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();_cseSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
