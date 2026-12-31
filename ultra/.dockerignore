@@ -1,0 +1,8 @@
+.env*
+*.bak*
+__pycache__
+webscans
+.live_sessions
+exports
+campaigns
+slugs_cache.json

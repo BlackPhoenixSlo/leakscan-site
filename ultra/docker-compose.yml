@@ -1,0 +1,48 @@
+# Live-stream SCAN site (live_stream_site.py, full pipeline) as its OWN stack on the VPS.
+# Additive & isolated: distinct compose project `leakstream` + container `leakstream-app`,
+# exposed directly on a host port. Never touches leakscan / leakreport / fastt / chatterly.
+#
+#   LEAKSTREAM_PORT=6767 LIVE_TOKEN=xyz docker compose -p leakstream up -d --build
+#
+# Unlike leakreport (SCAN_ENABLED=0, report viewer), this ships the WHOLE pipeline and turns
+# the Start button ON — visitors run real deep scans on the VPS. Browser-only steps (Incogniton
+# screenshots, playwright gshots) are absent from the slim image and degrade to the CSE / Pillow
+# masonry path; the crawl + CSE + export + live wall + downloadable card all work stdlib-only.
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.report      # same image as leakreport: python-slim + Pillow, runs live_stream_site.py
+    image: leakstream-app
+    container_name: leakstream-app
+    restart: unless-stopped
+    # GOOGLE_* (CSE), DEEPSEEK_* (chat), DM_* (contact buttons) written by deploy_stream.sh (chmod 600).
+    env_file:
+      - .env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8090"
+      SCAN_ENABLED: "1"                   # Start button ON — real deep scans run on the VPS
+      INCOGNITON_DISABLE: "1"             # no desktop browser on the VPS → CSE/synthetic screenshot path
+      BIO_VERIFY_ENABLED: "0"
+      TRUST_XFF: "1"
+      # cap concurrent scans so a slim VPS isn't swamped (each scan is a full crawl subprocess)
+      MAX_LIVE_SCANS: "${MAX_LIVE_SCANS:-20}"
+      # if set, the whole site is gated behind ?t=<token> (recommended on a public IP so the
+      # heavy scan endpoint isn't wide-open to abuse). Empty = fully public.
+      LIVE_TOKEN: "${LIVE_TOKEN:-}"
+    ports:
+      - "${LEAKSTREAM_PORT:-6767}:8090"
+    volumes:
+      - leakstream-data:/app/webscans          # persist scan scratch across redeploys (folder-scoped webscans/)
+      - leakstream-sessions:/app/.live_sessions # persist session sidecars → the "Live scans" history survives a rebuild
+      - leakstream-exports:/app/exports         # DMCA exports (metadata.jsonl, direct-media, paste-ready takedown forms)
+      - leakstream-campaigns:/app/campaigns     # per-scan gallery / triage / report assets
+    labels:                                     # ↑ both used to live in the writable layer and were WIPED on every
+      autoheal: "true"                          #   `up --build`; on a volume they now survive redeploys.
+
+volumes:
+  leakstream-data:
+  leakstream-sessions:
+  leakstream-exports:
+  leakstream-campaigns:

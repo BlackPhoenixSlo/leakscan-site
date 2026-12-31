@@ -2340,7 +2340,7 @@ def make_handler(page_html: bytes):
             from urllib.parse import urlparse, parse_qs, unquote
             q = parse_qs(urlparse(self.path).query)
             u = unquote((q.get("u") or [""])[0]).strip()
-            if not re.match(r"^https?://[A-Za-z0-9.\-:]+/s/[A-Za-z0-9_-]{6,24}$", u):
+            if not re.match(r"^https?://[A-Za-z0-9.\-:]+(?:/leakscan)?/s/[A-Za-z0-9_-]{6,24}$", u):
                 self._send(400, "text/plain", b"bad qr target")
                 return
             try:
@@ -3089,6 +3089,16 @@ function asset(src,w){return '/asset?p='+encodeURIComponent(src)+(w?'&w='+w:'')}
    carries ?job=<slug> so many people run their own scans at once; a fresh landing (/) has no job
    until a scan is started (POST /api/scan mints the slug + shareable link). ── */
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
+// the bare-IP host shares through jackbase.me (its _redirects sends /leakscan/* back here)
+function shareLink(){return (location.host==='72.62.92.114:6767'?'https://jackbase.me/leakscan':location.origin)+'/s/'+JOB;}
+// navigator.clipboard only exists on https/localhost; execCommand still copies on plain http
+async function copyText(t){
+  try{await navigator.clipboard.writeText(t);return true;}catch(e){}
+  const a=document.createElement('textarea');a.value=t;a.readOnly=true;
+  a.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';document.body.appendChild(a);
+  a.focus();a.select();a.setSelectionRange(0,t.length);
+  let ok=false;try{ok=document.execCommand('copy');}catch(e){}
+  a.remove();return ok;}
 function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);
   const qs=p.toString();return path+(qs?('?'+qs):'');}
 
@@ -3678,7 +3688,7 @@ async function buildCard(opts){
     const doms=Object.entries(domCount).sort((a,b)=>b[1]-a[1]).slice(0,8);
     const tops=topLinks(_byDom,_doms).slice(0,5).map(r=>r.url);
     const thumbs=(await Promise.all(cardThumbs(10).map(loadImg))).filter(Boolean);
-    const shareUrl=(typeof JOB!=='undefined'&&JOB)?(location.origin+'/s/'+JOB):'';
+    const shareUrl=(typeof JOB!=='undefined'&&JOB)?shareLink():'';
     const qrImg=shareUrl?await loadImg('/qr?u='+encodeURIComponent(shareUrl)+'&sz=8'):null;   // scannable report link (server-rendered)
     // H is HEADROOM, not the poster height: a full report (8 domains + 5 top links + URL box + QR)
     // runs to ~2220px and used to draw the QR clean off a 1920 canvas. finalH crops back to content.
@@ -4069,9 +4079,8 @@ $('mailbtn').onclick=async()=>{
 };
 /* ── Copy report link (share) + collected-links export + full-run command box ── */
 function showShare(){if(JOB)$('sharebtn').hidden=false;}
-$('sharebtn').onclick=async()=>{if(!JOB)return;const url=location.origin+'/s/'+JOB;
-  try{await navigator.clipboard.writeText(url);toast('Report link copied — anyone can open it to watch live');}
-  catch(e){prompt('Copy this report link:',url);}};
+$('sharebtn').onclick=async()=>{if(!JOB)return;const url=shareLink();
+  toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);};
 let _exportWired=false;
 function wireExport(){                                  // (re)point the download hrefs at the current job
   $('exportdl').href=api('/api/links',{fmt:'download'});
