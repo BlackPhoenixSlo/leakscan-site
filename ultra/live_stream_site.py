@@ -875,8 +875,7 @@ def _bytes_cache_put(cache: "collections.OrderedDict", key, val, cap: int, max_b
 
 def _resize_thumb_im(im, width: int):
     w0, h0 = im.size
-    max_h = max(width * 2, 1)
-    scale = min(1.0, width / max(1, w0), max_h / max(1, h0))
+    scale = min(1.0, width / max(1, w0))
     tw = max(1, round(w0 * scale))
     th = max(1, round(h0 * scale))
     if im.format == "JPEG" and scale < 1.0:
@@ -895,15 +894,16 @@ def _disk_thumb_dir() -> str:
 
 def _disk_thumb_path(full: str, sig, width: int, fmt: str) -> str:
     h = hashlib.sha256(f"{full}|{sig[0]}|{sig[1]}|{sig[2]}|{width}|{fmt}".encode("utf-8")).hexdigest()[:24]
-    return os.path.join(_disk_thumb_dir(), f"{h}.{fmt}")
+    scan = re.search(r"webscan_[0-9a-z]+", full)          # lets _wipe_webscan_scratch find a deleted scan's thumbs
+    return os.path.join(_disk_thumb_dir(), f"{scan[0] if scan else 'other'}-{h}.{fmt}")
 
 
 def _valid_thumb_magic(data: bytes, fmt: str) -> bool:
     if len(data) < 12:
         return False
     if fmt == "webp":
-        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
-    return data[:2] == b"\xff\xd8"
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP" and int.from_bytes(data[4:8], "little") + 8 <= len(data)
+    return data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
 
 
 def _disk_thumb_get(full: str, sig, width: int, fmt: str):
@@ -1075,6 +1075,20 @@ _MEDIA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 _media_cache: "collections.OrderedDict" = collections.OrderedDict()
 _media_lock = threading.Lock()
 _media_inflight: dict = {}
+# url -> (retry_at, (ctype, raw body or None)): a dead image must not reach the leak site on every view
+_media_failed: "collections.OrderedDict" = collections.OrderedDict()
+_MEDIA_FAILED_CAP = 4000
+_MEDIA_RETRY_SOON = 300          # 429 / 5xx / timeout / reset
+_MEDIA_RETRY_LATE = 6 * 3600     # 403 / 404 / 410 / not an image / undecodable
+
+
+def _media_fail_put(url: str, res, wait: float) -> None:
+    with _media_lock:
+        _media_failed[url] = (time.monotonic() + wait, res)
+        _media_failed.move_to_end(url)
+        total = sum(len(v[1][1] or b"") for v in _media_failed.values())
+        while len(_media_failed) > _MEDIA_FAILED_CAP or total > _MEDIA_CACHE_MAX_BYTES:
+            total -= len(_media_failed.popitem(last=False)[1][1][1] or b"")
 _MEDIA_CACHE_CAP = 500
 _MEDIA_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _MEDIA_MAX_BYTES = 10_000_000
@@ -1159,6 +1173,9 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         if hit is not None:
             _media_cache.move_to_end(key)
             return hit
+        dead = _media_failed.get(url)
+        if dead is not None and time.monotonic() < dead[0]:
+            return dead[1]
         box = _media_inflight.get(key)
         if box is None:
             box = [threading.Event(), (None, None)]
@@ -1167,12 +1184,13 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         else:
             owner = False
     if not owner:
-        box[0].wait(timeout=15)
+        box[0].wait()          # no timeout: the owner always sets it, and a slow image must not turn into a 404
         return box[1]
 
     import urllib.request
     res = (None, None)
     cacheable = False
+    wait = _MEDIA_RETRY_LATE
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": _MEDIA_UA, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
@@ -1183,13 +1201,18 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         if len(data) <= _MEDIA_MAX_BYTES and (not ctype or ctype.startswith("image/")):
             ct, body, cacheable = _encode_thumb_bytes(data, ctype or "image/jpeg", width, accept_webp=use_webp)
             res = (ct, body)
-    except Exception:
+    except Exception as e:
         res = (None, None)
+        if getattr(e, "code", 0) not in (401, 403, 404, 410, 451):
+            wait = _MEDIA_RETRY_SOON
     finally:
         box[1] = res
+        if not (cacheable and res[1]):
+            _media_fail_put(url, res, wait)
         with _media_lock:
             if cacheable and res[1]:
                 _bytes_cache_put(_media_cache, key, res, _MEDIA_CACHE_CAP, _MEDIA_CACHE_MAX_BYTES)
+                _media_failed.pop(url, None)
             if _media_inflight.get(key) is box:
                 _media_inflight.pop(key, None)
         box[0].set()
@@ -2454,6 +2477,7 @@ def _wipe_webscan_scratch(prefix: str):
         targets += _glob.glob(os.path.join(scan_root, pat))
     targets += [os.path.join(HERE, "campaigns", base),           # campaign dir is basename-keyed
                 os.path.join(HERE, "exports", f"{prefix}_latest")]  # export_dmca keys the dir on the FULL --slug (=prefix)
+    targets += _glob.glob(os.path.join(_disk_thumb_dir(), f"{base}-*"))
     for p in targets:
         try:
             if os.path.islink(p) or os.path.isfile(p):
@@ -4056,6 +4080,7 @@ def make_handler(page_html: bytes):
             ext = os.path.splitext(full)[1].lower()
             # images only: the app dir also holds .env (Docker `COPY .`) and the source
             if (not (full == HERE or full.startswith(HERE + os.sep)) or not os.path.isfile(full)
+                    or full.startswith(os.path.join(HERE, ".live_sessions") + os.sep)
                     or ext not in CTYPE):
                 self._send(404, "text/plain", b"not found")
                 return

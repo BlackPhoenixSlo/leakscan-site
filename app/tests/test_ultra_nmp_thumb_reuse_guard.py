@@ -1,4 +1,4 @@
-"""Guard tests (NMP): single-flight thumbnail generation, atomic bounded disk reuse across restarts, and tall-image cap."""
+"""Guard tests (NMP): single-flight thumbnail generation, and atomic bounded disk reuse across restarts."""
 import concurrent.futures
 import io
 import os
@@ -103,7 +103,7 @@ def test_fetch_remote_thumb_singleflight_coalesces_concurrent_requests(monkeypat
         return FakeResp()
 
     monkeypatch.setattr(L, "_blocked_media_host", lambda host: False)
-    monkeypatch.setattr(urllib.request, "urlopen", slow_urlopen)
+    monkeypatch.setattr(L, "_open_media", slow_urlopen)
     with L._media_lock:
         L._media_cache.clear()
 
@@ -121,8 +121,8 @@ def test_fetch_remote_thumb_singleflight_coalesces_concurrent_requests(monkeypat
     assert fetches["n"] == 1, f"expected 1 upstream fetch for 8 concurrent callers, got {fetches['n']}"
 
 
-def test_disk_thumb_cache_is_bounded_and_caps_extreme_tall_aspect(tmp_path, monkeypatch):
-    """Fails on base: no disk cache bound and tall 400x2400 strips stay 360x2160 (>2x height)."""
+def test_disk_thumb_cache_is_bounded_and_tall_images_keep_their_width(tmp_path, monkeypatch):
+    """Fails on base: no disk cache. Tiles are object-fit:cover, so a tall strip needs its full width to stay sharp."""
     L = _load_ultra()
     root = tmp_path / "ultra"
     (root / "webscans").mkdir(parents=True)
@@ -143,9 +143,77 @@ def test_disk_thumb_cache_is_bounded_and_caps_extreme_tall_aspect(tmp_path, monk
     files = [f for f in cache_dir.iterdir() if f.is_file() and ".tmp." not in f.name]
     assert 1 <= len(files) <= 4, f"disk thumb cache exceeded cap of 4: {len(files)}"
 
-    # Extreme tall strip (400x2400) must be bounded in height too (<= width * 2)
     tall = _make_jpg((400, 2400), color=(100, 150, 200))
     ct, out = L._thumb_from_bytes(tall, "image/jpeg", 360, accept_webp=False)
     assert ct == "image/jpeg"
     with Image.open(io.BytesIO(out)) as im:
-        assert im.size[0] <= 360 and im.size[1] <= 720, f"tall strip not height-capped: {im.size}"
+        assert im.size == (360, 2160)
+
+
+def test_deleted_scan_leaves_no_thumbs_and_a_cut_cache_file_is_not_served(tmp_path, monkeypatch):
+    L = _load_ultra()
+    root = tmp_path / "ultra"
+    monkeypatch.setattr(L, "HERE", str(root))
+    cache_dir = root / ".live_sessions" / ".thumb_cache"
+    for scan in ("webscan_aa11", "webscan_bb22"):
+        d = root / "webscans" / f"{scan}_images"
+        d.mkdir(parents=True)
+        (d / "a.jpg").write_bytes(_make_jpg())
+        for webp in (False, pil_features.check("webp")):
+            L.asset_bytes(str(d / "a.jpg"), ".jpg", 320, accept_webp=webp)
+    src = root / "webscans" / "webscan_bb22_images" / "a.jpg"
+    good = L.asset_bytes(str(src), ".jpg", 320)
+    for f in cache_dir.iterdir():
+        f.write_bytes(f.read_bytes()[:-200])
+    with L._thumb_lock:
+        L._thumb_cache.clear()
+    assert L.asset_bytes(str(src), ".jpg", 320) == good
+
+    L._wipe_webscan_scratch("webscans/webscan_aa11")
+    left = [f.name for f in cache_dir.iterdir()]
+    assert left and all(n.startswith("webscan_bb22-") for n in left), left
+
+
+def test_asset_route_does_not_serve_the_thumb_cache(tmp_path, monkeypatch):
+    import http.client
+    from http.server import ThreadingHTTPServer
+    L = _load_ultra()
+    root = tmp_path / "ultra"
+    monkeypatch.setattr(L, "HERE", str(root))
+    (root / "webscans").mkdir(parents=True)
+    src = root / "webscans" / "a.jpg"
+    src.write_bytes(_make_jpg())
+    L.asset_bytes(str(src), ".jpg", 320, accept_webp=True)
+    name = next((root / ".live_sessions" / ".thumb_cache").iterdir()).name
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), L.make_handler(L.PAGE.encode()))
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        def code(p):
+            c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+            c.request("GET", "/asset?p=" + p)
+            return c.getresponse().status
+        assert code("webscans/a.jpg") == 200
+        assert code(".live_sessions/.thumb_cache/" + name) == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_waiters_outlast_a_slow_image(monkeypatch):
+    """Fails if waiters give up before the owner: they answered 404 for an image that then arrived."""
+    L = _load_ultra()
+    monkeypatch.setattr(L, "_blocked_media_host", lambda host: False)
+    seen = []
+
+    class Ev(threading.Event):
+        def wait(self, timeout=None):
+            seen.append(timeout)
+            self.set()
+            return True
+
+    url = "https://site01.example/media/nmp-slow.jpg"
+    box = [Ev(), ("image/jpeg", b"x")]
+    monkeypatch.setitem(L._media_inflight, (url, 360, "jpeg"), box)
+    assert L.fetch_remote_thumb(url, 360) == ("image/jpeg", b"x")
+    assert seen == [None]
