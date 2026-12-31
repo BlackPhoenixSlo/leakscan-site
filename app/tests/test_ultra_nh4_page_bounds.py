@@ -268,3 +268,35 @@ if (img0.onload !== null || img0.onerror !== null) {
   process.exit(1);
 }
 """)
+
+
+def test_bounded_buffers_keep_google_images_preferred_sites_and_panel_order():
+    """Fails when the bounds forget Google image keys, drop a preferred site once the pool is full, or cap the counts the panels are ordered by."""
+    _run_node(_HARNESS + r"""
+ctx.setPhase('scanning');
+const fail = (...a) => { console.error(...a); process.exit(1); };
+ctx.pushWall({ domain: 'g.example', url: 'https://g.example', imgsrc: 'data:image/gif;base64,AA', kind: 'image' });
+for (let i = 0; i < 5000; i++) ctx.pushWall({ domain: 'a.example', url: `https://a.example/${i}.jpg`, kind: 'image' });
+if (!vm.runInContext("wallSeen.has('cse:data:image/gif;base64,AA')", ctx)) fail('Google image forgotten: it would be shown again');
+if (vm.runInContext('wallSeen.size', ctx) > 4001) fail('wallSeen unbounded');
+
+const feed = (h, n) => { for (let i = 0; i < n; i++) ctx.feedSiteShot({ src: `/media?u=${h}-${i}`, host: h, page: '' }); };
+for (let i = 0; i < 70; i++) feed(`s${i}.example`, 12);
+feed('nudostar.tv', 20);
+if (vm.runInContext("_ssPool.filter(t => t.host === 'nudostar.tv').length", ctx) !== 12) fail('preferred site lost once the pool was full');
+if (vm.runInContext('_ssPool.length', ctx) > 720 + 12 * 9) fail('pool unbounded');
+feed('s5.example', 0); for (let i = 100; i < 200; i++) ctx.feedSiteShot({ src: `/media?u=s5-${i}`, host: 's5.example', page: '' });
+if (vm.runInContext("_ssHC['s5.example']", ctx) !== 112) fail('panel order counts are capped');
+
+// A reader who scrolled back keeps the text in place: nothing is trimmed under them until they return to the newest line
+let top = 0;
+Object.defineProperty(byId.scanlog, 'scrollTop', { get: () => top, set() {} });
+ctx.streamScan();
+const se = FakeES.instances.find(x => String(x.url).includes('/api/scan/stream'));
+const push = n => { se.fire('lines', { lines: Array.from({ length: n }, (_, i) => `l${i}`) }); while (rafQ.length) rafQ.shift()(1016); };
+const kept = () => byId.scanlog.textContent.split('\n').filter(Boolean).length;
+push(700); top = -300; push(400);
+if (kept() !== 1100) fail('lines trimmed under a reader who scrolled back:', kept());
+top = 0; push(1); top = -300; push(900);
+if (kept() !== 800) fail('log not trimmed after the reader returned, or a silent gap after a burst:', kept());
+""")

@@ -5648,7 +5648,10 @@ function applyAssets(a){
 }
 
 const _ssPool=[],_ssSeen=new Set(),_ssHC={},SS_PER=12,SS_MIN=5,SS_MAXPANELS=18;
-function feedSiteShot(t){if(!t||!t.src||_ssSeen.has(t.src))return;const h=nw(t.host)||'?';if((_ssHC[h]||0)>=SS_PER||_ssPool.length>=720)return;_ssHC[h]=(_ssHC[h]||0)+1;_ssSeen.add(t.src);_ssPool.push(t);}
+const PREF=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','nudogram.com','leakgallery.com','thefappening.plus','fapeza.com','fapexy.com'];
+const prefIx=h=>{const p=nw(h).split('.');return PREF.indexOf(p.length>=2?p.slice(-2).join('.'):h);};
+// _ssHC counts every image: the panels are ordered by it, not by the capped pool
+function feedSiteShot(t){if(!t||!t.src||_ssSeen.has(t.src))return;const h=nw(t.host)||'?';if((_ssHC[h]=(_ssHC[h]||0)+1)>SS_PER||_ssPool.length>=720&&prefIx(h)<0)return;_ssSeen.add(t.src);_ssPool.push(t);}
 let _ssTimer=null,_ssChunkTimer=null;
 function scheduleSiteShot(){if(!_ssTimer)_ssTimer=setTimeout(()=>{_ssTimer=null;_wSS=true;_schedCommit();},1200);}
 function fillPanel(lead,pool){
@@ -5702,10 +5705,8 @@ function renderSiteShotGrids(){
   const handle=(_lastRep&&_lastRep.handle)||'';
   if(_ssPool.length<SS_PER){if(strip.querySelector('.gspanel')&&strip.hidden)strip.hidden=false;return;}
   const bh={};_ssPool.forEach(t=>{const h=nw(t.host);if(h)(bh[h]=bh[h]||[]).push(t);});
-  const PREF=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','nudogram.com','leakgallery.com','thefappening.plus','fapeza.com','fapexy.com'];
-  const ix=h=>{const p=nw(h).split('.');return PREF.indexOf(p.length>=2?p.slice(-2).join('.'):h);};
   const ok=h=>bh[h].length>=SS_MIN&&!strip.querySelector('.gspanel[data-host="'+CSS.escape(h)+'"]');
-  const ks=Object.keys(bh),pref=ks.filter(h=>ix(h)>=0&&ok(h)).sort((a,b)=>ix(a)-ix(b)),rest=ks.filter(h=>ix(h)<0&&ok(h)).sort((a,b)=>bh[b].length-bh[a].length);
+  const ks=Object.keys(bh),pref=ks.filter(h=>prefIx(h)>=0&&ok(h)).sort((a,b)=>prefIx(a)-prefIx(b)),rest=ks.filter(h=>prefIx(h)<0&&ok(h)).sort((a,b)=>_ssHC[b]-_ssHC[a]);
   const room=Math.max(0,SS_MAXPANELS-strip.querySelectorAll('.gspanel:not(.cseshot)').length);
   const order=rest.slice(0,Math.max(0,room-pref.length)).concat(pref);
   if(order.length){
@@ -5994,11 +5995,12 @@ function _flushWall(list){
     if(it.img){feedSiteShot({src:it.u||it.im.dataset.full||it.im.getAttribute('src')||'',host:it.ev.domain||'',page:it.ev.url||''});scheduleSiteShot();}
   }
 }
+// Google image keys stay: every assets update offers those images again
+function _wallMark(k){wallSeen.add(k);if(wallSeen.size>4000)for(const x of wallSeen)if(!x.startsWith('cse:')){wallSeen.delete(x);break;}}
 function pushWall(ev){
   if((PHASE!=='scanning'&&!REPLAY)||!ev)return;
   if(!ev.imgsrc&&(!ev.url||ev.kind==='page'||ev.kind==='video'))return;
-  const k=ev.imgsrc?'cse:'+ev.imgsrc:wallKey(ev.url);if(wallSeen.has(k))return;wallSeen.add(k);
-  if(wallSeen.size>4000)wallSeen.delete(wallSeen.values().next().value);
+  const k=ev.imgsrc?'cse:'+ev.imgsrc:wallKey(ev.url);if(wallSeen.has(k))return;_wallMark(k);
   if(ev.imgsrc)_wallQ.unshift(ev);else _wallQ.push(ev);
   if(_wallQ.length>2000)_wallQ.length=2000;
   pumpWall();
@@ -6025,7 +6027,7 @@ function _topReplay(arm){
     const nx=_replayRest.shift();
     if(nx&&replayWants(nx)){
       const k=nx.imgsrc?'cse:'+nx.imgsrc:wallKey(nx.url);
-      if(!wallSeen.has(k)){wallSeen.add(k);if(wallSeen.size>4000)wallSeen.delete(wallSeen.values().next().value);_wallQ.push(nx);if(arm)pumpWall();return;}
+      if(!wallSeen.has(k)){_wallMark(k);_wallQ.push(nx);if(arm)pumpWall();return;}
     }
   }
 }
@@ -6391,8 +6393,9 @@ $('cmdcopy').onclick=()=>{const t=$('scancmdpre').textContent;if(!t)return;
   navigator.clipboard.writeText(t).then(()=>toast('Command copied — paste it to reproduce the run'))
     .catch(()=>toast('Select the command to copy'));};
 const LOG_CAP=800;let _logN=0;
-function _trimLog(log){
-  if(_logN<=LOG_CAP)return;
+// a reader who scrolled back keeps the text in place: trim once they are at the newest line again, or when lines were skipped (all)
+function _trimLog(log,all){
+  if(_logN<=LOG_CAP||!all&&log.scrollTop<-4&&_logN<8000)return;
   const fc=log.firstChild,useFc=fc&&fc.nodeType===3,s=useFc?fc.data:(log.textContent||'');
   let drop=_logN-LOG_CAP,i=0;
   while(drop>0&&i>=0){i=s.indexOf('\n',i);if(i<0)break;i++;drop--;}
@@ -6421,7 +6424,7 @@ function _flushLog(){
     if(fc&&fc.nodeType===3){if(typeof fc.appendData==='function')fc.appendData(chunk);else fc.data+=chunk;}
     else if(typeof D.createTextNode==='function')log.appendChild(D.createTextNode(chunk));
     else log.textContent+=chunk;
-    _logN+=add;_trimLog(log);
+    _logN+=add;_trimLog(log,add>=LOG_CAP);
   }
 }
 function _wireCancel(){const cx=$('scancancel');if(cx){cx.textContent='■ Cancel';cx.disabled=false;cx.onclick=()=>{cx.textContent='stopping…';fetch(api('/api/scan/cancel'),{method:'POST'});};}}
