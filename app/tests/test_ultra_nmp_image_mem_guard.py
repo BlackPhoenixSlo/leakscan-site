@@ -155,6 +155,7 @@ const doc = {
   addEventListener: () => {},
   querySelectorAll: sel => {
     if (sel.startsWith('#livewall')) return byId.livewall ? byId.livewall.querySelectorAll(sel) : [];
+    if (sel === '.gspanel') return byId.siteshotgrids.children;
     if (sel.startsWith('#siteshotgrids')) return byId.siteshotgrids ? byId.siteshotgrids.querySelectorAll(sel) : [];
     return [];
   },
@@ -197,7 +198,7 @@ vm.runInContext(m[1], ctx);
 function fail(msg) { console.error(msg); process.exit(1); }
 
 (async () => {
-const flushMicro = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+const flushMicro = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
 
 // 1. Hero faces: 220x260 CSE avatar must be downscaled to 96x96 on 2x retina (<= 2x) via createImageBitmap + close()
 vm.runInContext(`_lastAssets = { gimages: [{ src: 'data:image/jpeg;base64,HERO01', host: 'a.example' }], gallery: [] };`, ctx);
@@ -242,8 +243,7 @@ if (pImgs.some(im => im.src)) fail('Off-screen gspanel hydrated imgs before inte
 
 panIO.fire(panel, true);
 await flushMicro();
-const hydratedCount = pImgs.filter(im => im.src).length;
-if (hydratedCount !== 6) fail('Expected only 6 unclipped tiles hydrated inside 940px panel, got ' + hydratedCount);
+if (pImgs.some(im => !im.src)) fail('Panel on screen left images without a source');
 
 // Toggling Reveal restores full-res src on hydrated panel images from cached blob (0 extra fetches)
 const fetchesBeforePanelReveal = fetchCalls.length;
@@ -275,13 +275,59 @@ if (im404.src) fail('HTTP 404 in _setBlur must not set img.src (would double-fet
 const imBadBmp = makeEl('img');
 ctx._setBlur(imBadBmp, '/media?u=BADBMP&w=360');
 await flushMicro();
-if (imBadBmp.src !== '/media?u=BADBMP&w=360') fail('createImageBitmap rejection in _setBlur must fall back to img.src: ' + imBadBmp.src);
+if (!/^blob:.*BADBMP/.test(imBadBmp.src)) fail('createImageBitmap rejection must show the bytes already downloaded: ' + imBadBmp.src);
 
 vm.runInContext(`_lastAssets = { gimages: [{ src: 'data:image/jpeg;base64,HERO_BADBMP', host: 'b.example' }], gallery: [] };`, ctx);
 ctx.renderHeroFaces();
 await flushMicro();
 const heroImgs = byId.herofaces.querySelectorAll('img');
 if (!heroImgs.some(im => im.src === 'data:image/jpeg;base64,HERO_BADBMP')) fail('createImageBitmap rejection in renderHeroFaces must fall back to req src');
+
+// 6. A failing createImageBitmap must not cost the wall its picture, nor pull another one from a leak site
+timers.forEach(t => { t.done = true; });
+const media = () => fetchCalls.filter(c => c.url.includes('/media?u=')).length, before = media();
+ctx.pushWall({ domain: 'site02.example', url: 'https://site02.example/m/BADBMP.jpg', kind: 'image' });
+for (const t of timers) { if (!t.done) { t.done = true; t.fn(); } }
+await flushMicro();
+if (media() !== before + 1) fail('one wall image must cost one request, got ' + (media() - before));
+for (const t of timers) { if (!t.done) { t.done = true; t.fn(); } }
+ctx._flushParts(0);
+if (!byId.livewall.querySelectorAll('.wtile img').concat(byId.livewall.querySelectorAll('img')).some(im => /BADBMP/.test(im.src))) fail('wall lost the image when createImageBitmap failed');
+
+// 7. 3x phones get 3x avatars
+ctx.devicePixelRatio = 3;
+byId.herofaces.children = [];
+vm.runInContext(`_heroSeen.clear(); _lastAssets = { gimages: [{ src: 'data:image/jpeg;base64,HERO3X', host: 'c.example' }], gallery: [] };`, ctx);
+ctx.renderHeroFaces();
+await flushMicro();
+if (!byId.herofaces.querySelectorAll('img').some(im => im.src.includes('FIT_144x144'))) fail('avatar is not 144 px on a 3x screen');
+
+// 8. A panel fills together with its neighbour, keeps each photo's own shape, and stays sharp once revealed
+const strip = byId.siteshotgrids; strip.children = [];
+for (const k of ['p1', 'p2', 'p3']) ctx._addPanel(strip, ctx.gMasonryPanel(k, tiles12.map(t => ({ ...t, src: t.src.replace('s.example', k + '.example') })), 'janedoee'), 'data-host', k);
+const [a, b, c] = strip.children;
+[[a, null, b], [b, a, c], [c, b, null]].forEach(([el, p, n]) => { el.previousElementSibling = p; el.nextElementSibling = n; });
+const io = ioList.find(o => o.targets.has(a)), filled = p => p.querySelectorAll('img').every(im => im.src);
+io.fire(a, true);
+await flushMicro();
+if (!filled(a) || !filled(b) || filled(c)) fail('expected the panel on screen and its neighbour to be filled: ' + [a, b, c].map(filled));
+const shot = a.querySelector('img'), box = { style: {} };
+Object.assign(shot, { parentNode: box, naturalWidth: 80, naturalHeight: 50 });
+a.dispatch('load', { target: shot });
+if (box.style.aspectRatio !== '80/50') fail('a landscape photo lost its shape: ' + box.style.aspectRatio);
+a.querySelectorAll('img').forEach(im => { im.closest = q => q.includes('.revealed') ? a : null; });
+io.fire(a, false); io.fire(b, false);
+if (filled(a)) fail('panel far off screen keeps its images');
+io.fire(a, true);
+await flushMicro();
+if (a.querySelectorAll('img').some(im => im.src.includes('FIT_'))) fail('a revealed panel came back with the 80 px preview');
+
+// 9. Paper gets every panel, and they are let go again afterwards
+ctx.window.onbeforeprint();
+await flushMicro();
+if (![a, b, c].every(filled)) fail('printing leaves site panels blank');
+ctx.window.onafterprint();
+if (!filled(a) || !filled(b) || filled(c)) fail('panels far off screen stay filled after printing');
 })().catch(e => { console.error(e); process.exit(1); });
 """
     r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],

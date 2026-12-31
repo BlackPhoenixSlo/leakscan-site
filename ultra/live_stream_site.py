@@ -4765,7 +4765,9 @@ function _initVis(){
     _visIO=new IntersectionObserver(es=>{for(const e of es){const el=e.target,on=Boolean(e.isIntersecting);if(el.id)_inV[el.id]=on;el.classList.toggle('in-view',on);}});
     ['live','sessionssec','progwrap','stats','livewall','bars','shotgrid','feed'].forEach(id=>{const el=$(id);if(el)_visIO.observe(el);});
     _tileIO=new IntersectionObserver(es=>{for(const e of es){const el=e.target,on=Boolean(e.isIntersecting);el._vis=on;if(!on)el.classList.remove('an');}});
-    _panIO=new IntersectionObserver(es=>{for(const e of es){const p=e.target,on=Boolean(e.isIntersecting);p._inV=on;if(typeof _hydPanel==='function')_hydPanel(p,on);}},{rootMargin:'250px 320px'});
+    const near=p=>[p,p.previousElementSibling,p.nextElementSibling].some(x=>x&&x._inV),all=on=>()=>D.querySelectorAll('.gspanel').forEach(p=>_hydPanel(p,on||near(p)));
+    _panIO=new IntersectionObserver(es=>{es.forEach(e=>{e.target._inV=e.isIntersecting;});all()();},{rootMargin:'250px 320px'});
+    window.onbeforeprint=all(1);window.onafterprint=all();   // paper shows the whole strip
   }
   [['livewall','an'],['shotgrid','an'],['feed','flash'],['stats','pulse'],['mile','show']].forEach(([id,c])=>{
     const el=$(id);if(el&&el.addEventListener)el.addEventListener('animationend',e=>{const t=e.target;if(t&&t.classList)t.classList.remove(c);});
@@ -4966,45 +4968,40 @@ async function copyShareLink(){if(!JOB)return;const url=shareLink();
   toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);}
 if(featInit&&Object.values(DM).some(Boolean))_need('actions',()=>renderDM(DM),1);
 [['copyall','actions',()=>copyLinks('')],['mailbtn','actions',()=>sendMailLinks()],['sharebtn','',()=>copyShareLink()],['cardbtn','card',()=>buildCard()]].forEach(([id,k,f])=>{$(id).onclick=()=>_need(k,f);});
-const _revU=u=>{if(u)try{URL.revokeObjectURL(u);}catch(e){}};
+const _revU=u=>u&&URL.revokeObjectURL(u);
 const _hidePop=()=>{$('cardpop').classList.remove('show');const im=$('cardimg');if(im)im.removeAttribute('src');_revU(_cardUrl);_cardUrl='';};
 $('cardclose').onclick=_hidePop;$('cardpop').onclick=e=>{if(e.target===$('cardpop'))_hidePop()};
 D.addEventListener('keydown',e=>{if(e.key==='Escape')_hidePop()});
 $('newscanbtn').onclick=()=>{if(!U)return openScan();_form().then(()=>openScan(),st=>{if(!st)toast(_RETRY);});};
 const _isRev=()=>D.body.classList.contains('revealed'),_hasCv=()=>typeof createImageBitmap==='function'&&typeof ce('canvas').getContext==='function';
 function _fitThumb(im,w,h,q){
-  try{
-    if(!_fitCv)_fitCv=ce('canvas');
-    const c=_fitCv.getContext&&_fitCv.getContext('2d'),nw0=im.width,nh0=im.height;
-    if(!c||!nw0||!nh0)return '';
-    _fitCv.width=w;_fitCv.height=h;
-    const s=Math.max(w/nw0,h/nh0);
-    c.drawImage(im,(w-nw0*s)/2,0,nw0*s,nh0*s);
-    const d=_fitCv.toDataURL('image/webp',q);
-    return d.startsWith('data:image/png')?_fitCv.toDataURL('image/jpeg',q):d;
-  }catch(e){return '';}
+  const v=_fitCv||(_fitCv=ce('canvas')),s=Math.max(w/im.width,h/im.height);v.width=w;v.height=h;
+  v.getContext('2d').drawImage(im,(w-im.width*s)/2,0,im.width*s,im.height*s);
+  const d=v.toDataURL('image/webp',q);return d.startsWith('data:image/png')?v.toDataURL('image/jpeg',q):d;
 }
 function _fullSrc(u){
   const v=_imgC.get(u);
   if(v&&v.bl){if(!v.o&&URL.createObjectURL)v.o=URL.createObjectURL(v.bl);if(v.o)return v.o;}
   return u;
 }
-function _bmpBlur(u,sz,q){
-  const hit=!sz&&_imgC.get(u);if(hit&&hit.b)return Promise.resolve(hit.b);
-  return fetch(u,{headers:{Accept:'image/webp,*/*'}}).then(r=>{if(!r.ok)throw 1;return r.blob();})
-    .then(bl=>createImageBitmap(bl,sz?undefined:{resizeWidth:80,resizeQuality:'low'})
-      .then(bm=>{try{
-        if(sz)return (bm.width>sz*1.5||bm.height>sz*1.5)?(_fitThumb(bm,sz,sz,q)||u):u;
-        const out=_fitThumb(bm,80,Math.max(48,Math.min(120,Math.round(80*bm.height/(bm.width||1)))),.72)||u;
-        if(out!==u){if(_imgC.size>=240){const k=_imgC.keys().next().value;_revU(_imgC.get(k).o);_imgC.delete(k);}_imgC.set(u,{b:out,bl:u[0]==='d'?0:bl,o:''});}
-        return out;
-      }finally{bm&&bm.close&&bm.close();}}));
+async function _bmpBlur(u,sz,q){
+  let v=!sz&&_imgC.get(u);if(v&&v.b)return v.b;
+  const r=await fetch(u,{headers:{Accept:'image/webp,*/*'}});if(!r.ok)throw 1;
+  const bl=await r.blob();let o;v={bl:u[0]==='d'?0:bl};
+  if(!sz){if(_imgC.size>=240){const k=_imgC.keys().next().value;_revU(_imgC.get(k).o);_imgC.delete(k);}_imgC.set(u,v);}
+  try{
+    const bm=await createImageBitmap(bl,sz?undefined:{resizeWidth:80,resizeQuality:'low'}),w=bm.width,h=bm.height;
+    o=sz&&w<=sz*1.5&&h<=sz*1.5?u:_fitThumb(bm,sz||80,sz||Math.round(80*h/w),q||.72);bm.close();
+  }catch(e){   // no bitmap or canvas: show the bytes we already have
+    const im=new Image();o=sz?u:_fullSrc(u);await new Promise((ok,no)=>{im.onload=ok;im.onerror=no;im.src=o;});
+  }
+  return v.b=o;
 }
 function _setBlur(el,u,chk){
   el.dataset.full=u;
-  const c=_imgC.get(u),v=_isRev()?_fullSrc(u):(c&&c.b);
+  const c=_imgC.get(u),rv=()=>_isRev()||el.closest&&el.closest('.revealed,.show'),v=rv()?_fullSrc(u):(c&&c.b);
   if(v){if(el.getAttribute('src')!==v)el.src=v;return;}
-  if(_hasCv())_bmpBlur(u).then(b=>{if(!chk||chk())el.src=_isRev()?_fullSrc(u):b;},e=>{if(e!==1&&(!chk||chk()))el.src=u;});
+  if(_hasCv())_bmpBlur(u).then(b=>{if(!chk||chk())el.src=rv()?_fullSrc(u):b;},()=>0);
   else el.src=u;
 }
 function _revealEl(im){const u=im&&im.dataset&&(im.dataset.full||im.dataset.src);if(!u)return;const s=_fullSrc(u);if(im.getAttribute('src')!==s)im.src=s;}
@@ -5166,14 +5163,14 @@ const HERO_FACES=8,_heroSeen=new Set();
 function renderHeroFaces(){
   const el=$('herofaces');if(!el)return;
   let shown=el.querySelectorAll('.hf').length;const more=el.querySelector('.hfmore');
-  const sz=Math.round(48*Math.min(2,(typeof devicePixelRatio==='number'&&devicePixelRatio)||1)),bmp=_hasCv();
+  const sz=Math.round(48*Math.min(3,(typeof devicePixelRatio==='number'&&devicePixelRatio)||1)),bmp=_hasCv();
   for(const t of evidenceTiles(HERO_FACES+1)){
     if(shown>=HERO_FACES)break;if(!t.src||_heroSeen.has(t.src))continue;_heroSeen.add(t.src);
     const d=ce('div'),im=ce('img');d.className='hf';im.loading='lazy';im.decoding='async';
     im.onerror=()=>{d.remove();_heroSeen.delete(t.src);};d.appendChild(im);
     if(more)el.insertBefore(d,more);else el.appendChild(d);shown++;
     const req=t.src.startsWith('/asset?')?t.src.replace(/&w=\d+/,'&w='+Math.max(120,sz)):t.src;
-    if(bmp)_bmpBlur(req,sz,.85).then(s=>{im.src=s;}).catch(e=>{if(e===1){d.remove();_heroSeen.delete(t.src);}else im.src=req;});
+    if(bmp)_bmpBlur(req,sz,.85).then(s=>{im.src=s;},im.onerror);
     else im.src=req;
   }
   const ex=Math.max(0,((_lastRep&&(_lastRep.direct_media||_lastRep.total))||0)-shown);
@@ -5209,21 +5206,16 @@ function cseTiles(){
   return out;
 }
 function _hydPanel(p,on){
-  const imgs=p.querySelectorAll('img[data-src]');
-  if(!on){imgs.forEach(im=>{if(im.getAttribute('src'))im.removeAttribute('src');});return;}
-  const pr=p.getBoundingClientRect&&p.getBoundingClientRect();
-  imgs.forEach(im=>{
-    const u=im.dataset.src;if(!u)return;
-    if(pr&&pr.bottom>pr.top){const ir=im.getBoundingClientRect&&im.getBoundingClientRect();if(ir&&ir.top>=pr.bottom+20)return;}
-    _setBlur(im,u,()=>p._inV);
-  });
+  if(p._on===on)return;p._on=on;
+  p.querySelectorAll('img[data-src]').forEach(im=>{if(on)_setBlur(im,im.dataset.src,()=>p._on);else im.removeAttribute('src');});
 }
 function _addPanel(strip,html,attr,val,cls){
   const d=ce('div');d.innerHTML=html;const p=d.firstElementChild;if(!p)return;
   if(cls)p.classList.add(cls);p.setAttribute(attr,val);
   if(D.body.classList.contains('revealed'))p.classList.add('revealed');
   strip.insertBefore(p,strip.firstChild);strip.hidden=false;
-  if(_panIO)_panIO.observe(p);
+  p.addEventListener('load',e=>{const i=e.target,t=i.parentNode.style;if(!t.aspectRatio)t.aspectRatio=i.naturalWidth+'/'+i.naturalHeight;},true);
+  if(_panIO)_panIO.observe(p);else _hydPanel(p,true);
 }
 function renderCseShots(strip){
   if(!strip)return;const tiles=cseTiles();if(!tiles.length)return;
@@ -5285,11 +5277,9 @@ function favFor(dom){const d=nw(dom||'x'),pal=['#8ab4f8','#f28b82','#fdd663','#8
   return {c:pal[[...d].reduce((a,ch)=>a+ch.charCodeAt(0),0)%8],l:(d[0]||'x').toUpperCase()};}
 function gMasonryPanel(q,tiles,handle){
   const nm=cap1(handle),caps=['Leaks','Nudes','Panty Strip Tease','Showing Full Body','OnlyFans Sextape','Nude Pics','Leaked','tiktok Porn Video'];
-  const lazy=typeof IntersectionObserver==='function';
   const cells=tiles.map((t,i)=>{
     const src=nw(t.host),lk=t.page||t.src||'',st=_ssStamps[i%12];
-    const ia=lazy?`decoding=async data-src="${t.src}"`:`loading=lazy decoding=async src="${t.src}"`;
-    return (lk?`<a class=gscell href="${esc(lk)}" ${_BL}>`:`<div class=gscell>`)+`<div class=gsthumb><img ${ia}><span class=lock>🔒</span>`+
+    return (lk?`<a class=gscell href="${esc(lk)}" ${_BL}>`:`<div class=gscell>`)+`<div class=gsthumb><img decoding=async data-src="${t.src}"><span class=lock>🔒</span>`+
       (st?`<span class=gm>${st}</span>`:'')+`</div><div class=gx>${esc(nm+' '+caps[i%8])}</div>`+
       (src?`<div class=gu>${esc(cap1(src))}</div>`:`<div class="gu mut">${esc(nm)}</div>`)+(lk?'</a>':'</div>');
   }).join('');
@@ -5713,7 +5703,7 @@ function applyReport(rep,byDomain){
   const fe=$('feed');if(fe&&fe.hidden!==!sc)fe.hidden=!sc;
   renderBars(rep.domains);
   if(byDomain){renderGroups(_byDom,rep.domains);renderTop(_byDom,rep.domains);}
-  if(rep.mega&&rep.mega.length)_need('actions',()=>renderMega(rep.mega),1);
+  if(rep.mega&&rep.mega.length)_need('actions',()=>renderMega((_lastRep||{}).mega),1);
   else{const s=$('megasec');if(s&&!s.hidden)s.hidden=true;}
   if(typeof renderLiveSiteTiles==='function')renderLiveSiteTiles();
   _wGD=true;_schedCommit();
