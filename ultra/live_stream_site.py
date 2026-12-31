@@ -1360,6 +1360,12 @@ class Hub:
         self._asset_ver = 0
         self._rep_sig = None
         self._rep_id = next(_REP_IDS)
+        self.closed = False
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            self.cv.notify_all()
 
     def emit(self, domain: str, url: str, kind: str, count: bool = True):
         self.emit_many(((domain, url, kind),), count=count)
@@ -1500,7 +1506,7 @@ class Hub:
         """Block until seq advances past `seq` or `timeout`. Return events after seq."""
         deadline = time.monotonic() + max(0.0, timeout)
         with self.cv:
-            while self.seq <= seq and not self.done:
+            while self.seq <= seq and not self.done and not self.closed:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
@@ -1511,7 +1517,7 @@ class Hub:
     def wait_after_state(self, seq: int, ver: int, timeout: float):
         deadline = time.monotonic() + max(0.0, timeout)
         with self.cv:
-            while self.seq <= seq and self._ver <= ver and not self.done:
+            while self.seq <= seq and self._ver <= ver and not self.done and not self.closed:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
@@ -1601,8 +1607,12 @@ class ScanJob:
         self._prog = None
         self._procs = []            # live subprocesses (phase 1 runs two concurrently)
         self._cancelled = False
+        self._cancel_ev = threading.Event()
+        self._done_ev = threading.Event()
+        self._done_ev.set()
         self._gshots_lk = threading.Lock()  # single-flight guard for mid-scan Google-Images renders
         self._gshots_busy = False
+        self._gshots_thread = None
         # operator switches from the scan form (both default OFF = everything runs)
         self._no_cse = False            # skip the Google CSE pass (+ the gshots strip it feeds)
         self._no_variations = False     # skip the title-harvest that discovers extra re-upload handles
@@ -1680,46 +1690,88 @@ class ScanJob:
             self._prog = None
             self.cmd = ""
             self._cancelled = False
+            self._cancel_ev.clear()
+            self._done_ev.clear()
         threading.Thread(target=self._run, args=(handle, aliases, prefix, on_done, on_release),
                          daemon=True).start()
         return True
 
+    def wait_stopped(self, timeout: float = 4.0) -> bool:
+        return self._done_ev.wait(timeout)
+
+    @staticmethod
+    def _kill_proc_group(proc, sig):
+        import signal
+        try:
+            # start_new_session=True guarantees pgid == proc.pid even if the leader already exited
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except Exception:
+            pass
+
     def cancel(self):
         import signal
+        self._cancel_ev.set()
         self._set(_cancelled=True)
+        with _BIG_SCAN_CV:
+            _BIG_SCAN_CV.notify_all()
         with self.cv:
-            procs = [p for p in self._procs if p and p.poll() is None]
+            procs = list(self._procs)
         if not procs:
+            self._log("■ scan cancelled")
             return
         # the pipeline spawns children (leak_scanner/crawler); kill each whole process group.
         # Phase 1 runs two subprocesses at once, so cancel must reap them all.
         for p in procs:
-            try:
-                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-            except Exception:
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
+            self._kill_proc_group(p, signal.SIGTERM)
         for _ in range(20):                 # give them ~2s to die, then SIGKILL the groups
             if all(p.poll() is not None for p in procs):
                 break
             time.sleep(0.1)
         for p in procs:
-            if p.poll() is None:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except Exception:
-                    pass
+            self._kill_proc_group(p, signal.SIGKILL)
         self._log("■ scan cancelled")
 
     def _run_pipeline(self, argv, line_cb=None) -> int:
+        import signal
         import subprocess
+        with self.cv:
+            if self._cancelled:
+                return 1
         proc = subprocess.Popen(argv, cwd=HERE, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
                                 start_new_session=True)   # own group → cancel kills children
         with self.cv:
-            self._procs.append(proc)
+            if self._cancelled:
+                cancel_now = True
+            else:
+                self._procs.append(proc)
+                cancel_now = False
+        if cancel_now:
+            self._kill_proc_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                self._kill_proc_group(proc, signal.SIGKILL)
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            return 1
         try:
             for ln in proc.stdout:
                 s = ln.rstrip()
@@ -1731,6 +1783,17 @@ class ScanJob:
                         pass
             return proc.wait()
         finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if self._cancelled:
+                self._kill_proc_group(proc, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             with self.cv:
                 if proc in self._procs:
                     self._procs.remove(proc)
@@ -1746,7 +1809,7 @@ class ScanJob:
         if self._cancelled or self._no_cse:      # no cse.json → the strip has no source; don't spawn
             return
         with self._gshots_lk:
-            if self._gshots_busy:
+            if self._gshots_busy or self._cancelled:
                 return
             self._gshots_busy = True
 
@@ -1758,97 +1821,85 @@ class ScanJob:
             finally:
                 with self._gshots_lk:
                     self._gshots_busy = False
-        threading.Thread(target=_work, daemon=True).start()
+        th = threading.Thread(target=_work, daemon=True)
+        with self._gshots_lk:
+            self._gshots_thread = th
+        th.start()
 
     def _run(self, handle, aliases, prefix, on_done, on_release):
+        global _BIG_SCAN_BUSY
         import shlex
         import shutil as _sh
         import tempfile
-        slugsan = re.sub(r"[^a-z0-9]", "", handle.lower()) or "client"
-        names = list(dict.fromkeys([handle] + [a for a in (aliases or []) if a.strip()]))
-        # Title-harvest the REAL re-upload handles the aggregators list side-by-side in their
-        # profile <title> ("aliasone / examplelee.xo / qzv1p …") — those (qzv1p, glad.qzvk)
-        # are unguessable, so username_variations can never reach them. Seed them BEFORE expansion
-        # so the scan chases every alias's leaks, not just the handle the operator typed. Best-effort:
-        # a network hiccup here must never block a scan. "No variations" turns this off — the scan
-        # then runs on exactly the names the operator typed.
-        if self._no_variations:
-            self._log("  ↳ name variations OFF — scanning only the handle + aliases you typed "
-                      "(no title-harvest of extra re-upload handles)")
-        else:
-            try:
-                from title_aliases import harvest_aliases
-                # pass the handle as name too, so a run-together handle also probes its display-name
-                # slug forms (janedoee → jane-doe); pass the operator's extra aliases as `seeds`
-                # so each of THOSE is probed too (typing 'qzv1p' surfaces aliasone / examplelee.xo).
-                # harvest_aliases auto-extends its own budget per seed, so no scaling needed here.
-                extra = [a for a in (aliases or []) if a.strip()]
-                discovered = harvest_aliases(handle=handle, name=handle, seeds=extra,
-                                             rounds=2, max_urls=48, timeout=12)
-                fresh = [a for a in discovered if a.lower() not in {n.lower() for n in names}]
-                if fresh:
-                    names += fresh
-                    self._log(f"  ↳ title-harvest: +{len(fresh)} real alias(es) from aggregator titles — "
-                              + ", ".join(fresh[:12]) + (" …" if len(fresh) > 12 else ""))
-            except Exception as e:
-                self._log(f"  ↳ title-harvest skipped ({type(e).__name__}: {e})")
-        _wipe_webscan_scratch(prefix)           # start FRESH — never reuse a prior scan's crawl/cache
-        # Publish the CLEAN real-username list (handle + user + title-harvested, BEFORE the pipeline's
-        # combinatorial expansion) so EVERY report — live, final, or rebuilt from disk — shows all the
-        # actual usernames as hero chips, not just the one handle or the examplexo1/_x junk variants.
-        self.aliases = list(names)
-        _write_real_aliases(prefix, names)
-        # beside the pipeline, not in it: a queued scan shows its Mega folders while it waits
-        threading.Thread(target=_find_mega, args=(prefix, names, self._log, lambda: not self._cancelled),
-                         daemon=True).start()
-        tmp = tempfile.mkdtemp(prefix="livescan-")
-        nf = os.path.join(tmp, "names.txt")
-        with open(nf, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(names) + "\n")
-        common = [sys.executable, PIPELINE, "--name", handle, "--brand", handle, "--slug", slugsan,
-                  "--prefix", prefix, "--aliases-file", nf, "--strong", ",".join(names[:3]),
-                  # cse mode = always render the Google-Images evidence from CSE data (no Incogniton
-                  # browser dependency), so the "Google & search evidence" grid reliably generates
-                  "--google-shots", "cse", "--no-live-chat"]
-        # Phase 1 fans out into two concurrent tracks (presence scan + link cards ‖ CSE images);
-        # phase 2 is the deep crawl. Show all three commands so the operator can reproduce the run.
-        p1_scan = common + ["--only", self.SCAN_STEPS]
-        p1_cse = common + ["--only", self.CSE_STEPS]
-        # No CSE → drop the Google-strip step too: build_google_shots reads {prefix}.cse.json, which
-        # this run never writes. (The pipeline would skip it anyway; leaving it out keeps --only honest.)
-        p2_steps = (",".join(s for s in self.PHASE2.split(",") if s != "gshots")
-                    if self._no_cse else self.PHASE2)
-        # --resume-crawl: the full deep crawl MERGES onto the partial pass's checkpoint (below) so the
-        # live count never dips. Harmless no-op if the partial never fired (scan too fast / too few hits).
-        phase2 = common + ["--only", p2_steps, "--resume-crawl"]
-        cmds = [p1_scan] + ([] if self._no_cse else [p1_cse]) + [phase2]
-        self._set(cmd="\n".join(shlex.join(c) for c in cmds))
-        off = [n for n, on in (("CSE", self._no_cse), ("variations", self._no_variations)) if on]
-        self._log(f"▶ live deep scan for @{handle}  ({len(names)} alias(es)) — prefix {prefix}"
-                  + (f"  ·  off: {', '.join(off)}" if off else ""))
-        self._log("  full command (copy to reproduce this exact run):")
-        for c in cmds:
-            self._log("    " + shlex.join(c))
+        tmp = ""
         try:
+            slugsan = re.sub(r"[^a-z0-9]", "", handle.lower()) or "client"
+            names = list(dict.fromkeys([handle] + [a for a in (aliases or []) if a.strip()]))
+            if self._no_variations:
+                self._log("  ↳ name variations OFF — scanning only the handle + aliases you typed "
+                          "(no title-harvest of extra re-upload handles)")
+            elif not self._cancelled:
+                try:
+                    from title_aliases import harvest_aliases
+                    extra = [a for a in (aliases or []) if a.strip()]
+                    discovered = harvest_aliases(handle=handle, name=handle, seeds=extra,
+                                                 rounds=2, max_urls=48, timeout=12)
+                    fresh = [a for a in discovered if a.lower() not in {n.lower() for n in names}]
+                    if fresh:
+                        names += fresh
+                        self._log(f"  ↳ title-harvest: +{len(fresh)} real alias(es) from aggregator titles — "
+                                  + ", ".join(fresh[:12]) + (" …" if len(fresh) > 12 else ""))
+                except Exception as e:
+                    self._log(f"  ↳ title-harvest skipped ({type(e).__name__}: {e})")
+            if self._cancelled:
+                with self.cv:
+                    self.rc = 1
+                    self.status = "cancelled"
+                self._log("■ scan finished rc=1")
+                return
+            _wipe_webscan_scratch(prefix)           # start FRESH — never reuse a prior scan's crawl/cache
+            self.aliases = list(names)
+            _write_real_aliases(prefix, names)
+            # beside the pipeline, not in it: a queued scan shows its Mega folders while it waits
+            threading.Thread(target=_find_mega, args=(prefix, names, self._log, lambda: not self._cancelled),
+                             daemon=True).start()
+            tmp = tempfile.mkdtemp(prefix="livescan-")
+            nf = os.path.join(tmp, "names.txt")
+            with open(nf, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(names) + "\n")
+            common = [sys.executable, PIPELINE, "--name", handle, "--brand", handle, "--slug", slugsan,
+                      "--prefix", prefix, "--aliases-file", nf, "--strong", ",".join(names[:3]),
+                      "--google-shots", "cse", "--no-live-chat"]
+            p1_scan = common + ["--only", self.SCAN_STEPS]
+            p1_cse = common + ["--only", self.CSE_STEPS]
+            p2_steps = (",".join(s for s in self.PHASE2.split(",") if s != "gshots")
+                        if self._no_cse else self.PHASE2)
+            phase2 = common + ["--only", p2_steps, "--resume-crawl"]
+            cmds = [p1_scan] + ([] if self._no_cse else [p1_cse]) + [phase2]
+            self._set(cmd="\n".join(shlex.join(c) for c in cmds))
+            off = [n for n, on in (("CSE", self._no_cse), ("variations", self._no_variations)) if on]
+            self._log(f"▶ live deep scan for @{handle}  ({len(names)} alias(es)) — prefix {prefix}"
+                      + (f"  ·  off: {', '.join(off)}" if off else ""))
+            self._log("  full command (copy to reproduce this exact run):")
+            for c in cmds:
+                self._log("    " + shlex.join(c))
             # serialize the ACTUAL pipeline subprocess across sessions — shared slugs_cache.json is
-            # not lock-safe. A second scan keeps its slot and just waits its turn ("queued").
-            if not _BIG_SCAN_LOCK.acquire(blocking=False):
-                self._set(phase="queued", status="queued — another scan is running; you'll pick up shortly…")
-                self._log("… queued — another deep scan is crawling; waiting for it to finish …")
-                _BIG_SCAN_LOCK.acquire()
+            # not lock-safe. A queued scan wakes immediately if cancelled instead of blocking its slot.
+            got_big = False
+            with _BIG_SCAN_CV:
+                if _BIG_SCAN_BUSY and not self._cancelled:
+                    self._set(phase="queued", status="queued — another scan is running; you'll pick up shortly…")
+                    self._log("… queued — another deep scan is crawling; waiting for it to finish …")
+                    while _BIG_SCAN_BUSY and not self._cancelled:
+                        _BIG_SCAN_CV.wait()
+                if not self._cancelled:
+                    _BIG_SCAN_BUSY = True
+                    got_big = True
             rc1 = rc2 = None
-            # ROLLING crawl pump: sniff `FOUND <domain>` off the presence scan and keep firing PARTIAL
-            # deep-crawl waves on the newly-found domains CONCURRENTLY with the still-running scan — so
-            # real leak media streams onto the wall THROUGHOUT the scan instead of only after the whole
-            # 375-domain scan finishes. Waves SERIALIZE (one crawl subprocess at a time, driven by the
-            # pump thread) so they never race on {prefix}.crawl.json / the slug cache; each wave after the
-            # first --resume-merges onto the prior checkpoint, so the live count only ever climbs. The
-            # scan writes neither the checkpoint nor the slug cache, so scan ‖ crawl is safe. The phase-2
-            # deep pass then --resume-merges a full-depth crawl over everything for authoritative depth.
             found, found_set = [], set()
             found_lock = threading.Lock()
-            crawled_set = set()                          # domains already dispatched to a wave
-            scan_running = {"on": True}                  # flipped off when the presence scan returns
+            crawled_set = set()
+            scan_running = {"on": True}
             pump = {"thread": None, "waves": 0, "t0": time.monotonic()}
             FOUND_RE = re.compile(r"\bFOUND\s+([a-z0-9][a-z0-9.\-]*\.[a-z]{2,})", re.I)
 
@@ -1862,16 +1913,11 @@ class ScanJob:
                             found.append(d)
 
             def _crawl_pump():
-                # Waves fire back-to-back: each call blocks on the crawl subprocess, so new FOUND domains
-                # accumulate while a wave runs and the next wave picks up whatever landed — natural
-                # batching that self-regulates (slower crawl → bigger batches → fewer subprocess spawns).
                 first = True
                 while not self._cancelled:
                     with found_lock:
                         batch = [d for d in found if d not in crawled_set]
                     if first:
-                        # first wave: same eager trigger as the old single wave (WAVE1_MIN found, or
-                        # WAVE1_WAIT elapsed with at least WAVE1_FLOOR) so first paint is just as fast.
                         ready = len(batch) >= self.WAVE1_MIN or (
                             (time.monotonic() - pump["t0"]) >= self.WAVE1_WAIT and len(batch) >= self.WAVE1_FLOOR)
                         if not ready:
@@ -1879,35 +1925,29 @@ class ScanJob:
                                 if not batch:
                                     break
                             else:
-                                time.sleep(0.5)
+                                self._cancel_ev.wait(0.5)
                                 continue
                     elif not batch:
                         if not scan_running["on"]:
-                            break                        # scan done + nothing left → hand off to phase 2
-                        time.sleep(0.5)
+                            break
+                        self._cancel_ev.wait(0.5)
                         continue
                     with found_lock:
                         batch = [d for d in found if d not in crawled_set]
                         crawled_set.update(batch)
                     if not batch:
                         continue
-                    # --partial-crawl = ultra-shallow FAST PREVIEW (first grid page only); --resume-crawl
-                    # (every wave after the first) MERGES onto the prior waves' checkpoint so nothing is
-                    # lost and the count only climbs.
                     argvp = (common + ["--only", "crawl", "--domains", ",".join(batch), "--partial-crawl"]
                              + ([] if first else ["--resume-crawl"]))
                     self._log(f"── live crawl wave {pump['waves'] + 1} · {len(batch)} new domain(s) "
                               f"({len(crawled_set)} crawled so far) → leaks stream while the scan runs ──")
-                    self._run_pipeline(argvp)            # blocks until this wave's crawl finishes
+                    self._run_pipeline(argvp)
                     pump["waves"] += 1
                     first = False
-                    # the wave just wrote a fresh {prefix}.crawl.json checkpoint — refresh the
-                    # Google-Images strip from it NOW so the grids fill mid-scan (single-flight, so
-                    # back-to-back waves don't pile up renders; each render overwrites the last).
                     self._render_gshots_live(common)
 
             try:
-                if not self._cancelled:
+                if got_big and not self._cancelled:
                     cse_rc = {}
                     t_cse = None
                     if self._no_cse:
@@ -1916,40 +1956,34 @@ class ScanJob:
                     else:
                         self._set(phase="cse", status="phase 1/2 · Google & CSE evidence (concurrent)")
                         self._log("── PHASE 1/2 · Google + CSE evidence ‖ presence scan ‖ rolling crawl (concurrent) ──")
-                        # run the CSE image evidence CONCURRENTLY with the presence scan so the Google
-                        # images render in seconds instead of after the whole 375-domain scan.
                         t_cse = threading.Thread(target=lambda: cse_rc.__setitem__("rc", self._run_pipeline(p1_cse)),
                                                  daemon=True)
                         t_cse.start()
-                    # rolling crawl pump: fires partial-crawl waves on found domains AS the scan discovers
-                    # them, so leaks stream throughout — not after 375/375.
                     pump["thread"] = threading.Thread(target=_crawl_pump, daemon=True)
                     pump["thread"].start()
-                    # streams the presence scan + link cards; _on_scan_line feeds the pump's found-domain set
                     rc_scan = self._run_pipeline(p1_scan, line_cb=_on_scan_line)
-                    scan_running["on"] = False           # let the pump drain its last waves and exit
+                    scan_running["on"] = False
                     if t_cse:
                         t_cse.join()
-                    rc1 = rc_scan if rc_scan else cse_rc.get("rc", 0)   # scan is the core step
-                    # the last wave must FINISH before the full pass starts — both write the same
-                    # {prefix}.crawl.json / slug cache, so overlapping them would race. Bounded by the
-                    # crawler's shallow partial budget; the wall stays full while we wait.
+                    rc1 = rc_scan if rc_scan else cse_rc.get("rc", 0)
                     if pump["thread"]:
                         self._log("  … finishing the last live crawl wave before the full deep pass (no data lost) …")
                         pump["thread"].join()
-                if not self._cancelled:
+                if got_big and not self._cancelled:
                     self._set(phase="crawl", status="phase 2/2 · deep crawl (live)")
                     self._log("── PHASE 2/2 · deep crawl — full depth over every domain, real media streams in live, deduped ──")
-                    # let any in-flight mid-scan Google-Images render finish before phase-2 gshots
-                    # re-renders the same {prefix}_images/*.png (avoid two build_google_shots racing)
                     for _ in range(120):
                         with self._gshots_lk:
-                            if not self._gshots_busy:
+                            if not self._gshots_busy or self._cancelled:
                                 break
-                        time.sleep(0.5)
-                    rc2 = self._run_pipeline(phase2)
+                        self._cancel_ev.wait(0.5)
+                    if not self._cancelled:
+                        rc2 = self._run_pipeline(phase2)
             finally:
-                _BIG_SCAN_LOCK.release()
+                if got_big:
+                    with _BIG_SCAN_CV:
+                        _BIG_SCAN_BUSY = False
+                        _BIG_SCAN_CV.notify_all()
             rc = 1 if self._cancelled else (rc2 if rc2 is not None else (rc1 if rc1 is not None else 1))
             with self.cv:
                 self.rc = rc
@@ -1968,12 +2002,18 @@ class ScanJob:
                 self.status = f"error: {e}"
             self._log(f"✗ scan error: {e}")
         finally:
+            with self._gshots_lk:
+                gt = self._gshots_thread
+            if gt is not None and gt.is_alive():
+                gt.join(timeout=3.0)
+            if tmp:
+                _sh.rmtree(tmp, ignore_errors=True)
+            _cleanup_scan_tmps(prefix)
             with self.cv:
                 self.running = False
                 self.phase = "done"
                 self.cv.notify_all()
-            _sh.rmtree(tmp, ignore_errors=True)
-            _cleanup_scan_tmps(prefix)
+            self._done_ev.set()
             if on_release:
                 try:
                     on_release()
@@ -1989,7 +2029,8 @@ class ScanJob:
 MAX_LIVE_SCANS = int(os.environ.get("MAX_LIVE_SCANS", "4"))     # concurrent scans admitted
 SESSION_TTL = float(os.environ.get("SESSION_TTL", "21600"))    # 6h idle → GC (relaunchable from disk)
 _SCAN_SLOTS = threading.BoundedSemaphore(MAX_LIVE_SCANS)
-_BIG_SCAN_LOCK = threading.Lock()
+_BIG_SCAN_CV = threading.Condition()
+_BIG_SCAN_BUSY = False
 SESS_DIR = os.path.join(HERE, ".live_sessions")                # tiny per-slug sidecars survive restart
 
 
@@ -2028,6 +2069,8 @@ class LiveSession:
         self._prod_lock = threading.Lock()
         self._hydrate_lock = threading.Lock()
         self._hydrated = False
+        self._deleted = False
+        self._wake = threading.Event()
 
     def snapshot(self, _ver_out=None, _assets_out=None, slim=False, for_batch=False, include_cmd=True):
         return self.hub.snapshot(scan=self.scan, prefix=self.prefix, slug=self.slug,
@@ -2172,13 +2215,17 @@ def _delete_session(slug: str):
         sess = SESSIONS.get(slug)
     if sess is not None:
         prefix = sess.prefix or ""
+        sess._deleted = True
+        sess._wake.set()
+        sess.hub.close()
+        with SESSIONS_LOCK:
+            SESSIONS.pop(slug, None)
         try:
             if sess.scan and sess.scan.running:
                 sess.scan.cancel()
+                sess.scan.wait_stopped(timeout=4.0)
         except Exception:
             pass
-        with SESSIONS_LOCK:
-            SESSIONS.pop(slug, None)
     if not prefix:
         prefix = (_load_session_sidecar(slug) or {}).get("prefix") or ""
     try:
@@ -2324,7 +2371,8 @@ def session_get(slug, create_readonly=True):
                 return None
     # a report from before the Mega search gets it on its first opening
     if fresh and sess.scan.aliases and not os.path.exists(_mega_path(prefix)):
-        threading.Thread(target=_find_mega, args=(prefix, sess.scan.aliases), daemon=True).start()
+        threading.Thread(target=_find_mega, args=(prefix, sess.scan.aliases),
+                         kwargs={"wanted": lambda: not sess._deleted}, daemon=True).start()
     sess.ensure_producer()
     return sess
 
@@ -2441,19 +2489,21 @@ import glob as _glob
 
 
 def _cleanup_scan_tmps(prefix: str):
-    """Remove leftover *.tmp.* scratch files if a step was killed mid-write."""
+    """Remove leftover *.tmp* scratch files and transient root alias copies after a scan stops."""
     if not prefix:
         return
     base = os.path.basename(prefix)
     patterns = (
         os.path.join(HERE, f"{prefix}*.tmp.*"),
-        os.path.join(HERE, f"{prefix}_gallery_imgs", "*.tmp.*"),
-        os.path.join(HERE, f"{prefix}_images", "*.tmp.*"),
-        os.path.join(HERE, f"{prefix}_images_cse", "*.tmp.*"),
-        os.path.join(HERE, "exports", f"{prefix}_latest", "*.tmp.*"),
-        os.path.join(HERE, "campaigns", base, "*.tmp.*"),
-        os.path.join(HERE, "campaigns", base, f"{base}_gallery_imgs", "*.tmp.*"),
-        os.path.join(HERE, "campaigns", base, f"{base}_images", "*.tmp.*"),
+        os.path.join(HERE, f"{prefix}*.tmp"),
+        os.path.join(HERE, f"{prefix}_gallery_imgs", "*.tmp*"),
+        os.path.join(HERE, f"{prefix}_images", "*.tmp*"),
+        os.path.join(HERE, f"{prefix}_images_cse", "*.tmp*"),
+        os.path.join(HERE, "exports", f"{prefix}_latest", "*.tmp*"),
+        os.path.join(HERE, "campaigns", base, "*.tmp*"),
+        os.path.join(HERE, "campaigns", base, "triage", "*.tmp*"),
+        os.path.join(HERE, "campaigns", base, f"{base}_gallery_imgs", "*.tmp*"),
+        os.path.join(HERE, "campaigns", base, f"{base}_images", "*.tmp*"),
     )
     for pat in patterns:
         for p in _glob.glob(pat):
@@ -2461,6 +2511,12 @@ def _cleanup_scan_tmps(prefix: str):
                 os.remove(p)
             except OSError:
                 pass
+    # pipeline_steps._ensure_alias_file materializes a root <base>-aliases.txt copy solely for slug_triage
+    if base.startswith("webscan_") and os.path.dirname(prefix):
+        try:
+            os.remove(os.path.join(HERE, f"{base}-aliases.txt"))
+        except OSError:
+            pass
 
 
 def _wipe_webscan_scratch(prefix: str):
@@ -2475,7 +2531,8 @@ def _wipe_webscan_scratch(prefix: str):
     targets = []
     for pat in (f"{base}.*", f"{base}-*", f"{base}_*"):
         targets += _glob.glob(os.path.join(scan_root, pat))
-    targets += [os.path.join(HERE, "campaigns", base),           # campaign dir is basename-keyed
+    targets += [os.path.join(HERE, f"{base}-aliases.txt"),      # root alias copy from pipeline_steps._ensure_alias_file
+                os.path.join(HERE, "campaigns", base),           # campaign dir is basename-keyed
                 os.path.join(HERE, "exports", f"{prefix}_latest")]  # export_dmca keys the dir on the FULL --slug (=prefix)
     targets += _glob.glob(os.path.join(_disk_thumb_dir(), f"{base}-*"))
     for p in targets:
@@ -2777,7 +2834,7 @@ def producer_session(sess, poll: float = 1.5):
     last_rep = hub.report if last_disk_sig is not None else None
     drained_sig = None
     idle_rounds = 0
-    while True:
+    while not sess._deleted and not hub.closed:
         scan = sess.scan
         disk_sig = _session_disk_sig(sess.assets_dir, prefix, scan)
         if disk_sig != last_disk_sig or last_rep is None:
@@ -2821,7 +2878,10 @@ def producer_session(sess, poll: float = 1.5):
             sleep_s = 0.15 if hub.total == 0 else min(poll, 0.5)
         else:
             sleep_s = min(poll * 2, 5.0)
-        time.sleep(sleep_s)
+        if sess._wake.wait(sleep_s):
+            sess._wake.clear()
+            if sess._deleted or hub.closed:
+                return
 
 
 def producer_watch(hub: Hub, paths, poll: float, replay_fallback: str, rate: float,
@@ -4039,7 +4099,19 @@ def make_handler(page_html: bytes):
                     last = snap0["seq"]
                     last_cmd = snap0["cmd"]
                 while True:
+                    if sess._deleted:
+                        self.close_connection = True
+                        if comp is not None:
+                            self.wfile.write(comp.flush(zlib.Z_FINISH))
+                            self.wfile.flush()
+                        break
                     new, cur, running = scan.wait_after(last, timeout=10)
+                    if sess._deleted:
+                        self.close_connection = True
+                        if comp is not None:
+                            self.wfile.write(comp.flush(zlib.Z_FINISH))
+                            self.wfile.flush()
+                        break
                     if new:
                         if running:
                             time.sleep(0.12)
@@ -4228,7 +4300,19 @@ def make_handler(page_html: bytes):
                     send_sse(assets_frame)
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
                 while True:
+                    if hub.closed or sess._deleted:
+                        self.close_connection = True
+                        if comp is not None:
+                            self.wfile.write(comp.flush(zlib.Z_FINISH))
+                            self.wfile.flush()
+                        break
                     new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=10)
+                    if hub.closed or sess._deleted:
+                        self.close_connection = True
+                        if comp is not None:
+                            self.wfile.write(comp.flush(zlib.Z_FINISH))
+                            self.wfile.flush()
+                        break
                     if new or cur_ver > last_ver:
                         if not done and new:
                             # coalesce a burst into ONE frame — at 80 leaks/s this cuts SSE
