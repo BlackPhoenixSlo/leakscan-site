@@ -302,6 +302,22 @@ def _descendant_pids(root_pid: int) -> list[int]:
     return out
 
 
+def _leftover_pids(root_pid: int, ultra_dir: pathlib.Path) -> set[int]:
+    """Descendants, unreaped children and orphans: a grandchild whose parent died hangs below init, not the server."""
+    out = set(_descendant_pids(root_pid))
+    here = str(ultra_dir.resolve())
+    for entry in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not entry.isdigit() or int(entry) == root_pid:
+            continue
+        try:
+            rest = pathlib.Path(f"/proc/{entry}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            if (rest[0] == "Z" and int(rest[1]) == root_pid) or os.readlink(f"/proc/{entry}/cwd") == here:
+                out.add(int(entry))
+        except (OSError, IndexError, ValueError):
+            continue
+    return out
+
+
 def _probe_server(proc, probe_path: pathlib.Path, ultra_dir: pathlib.Path, tmp_dir: pathlib.Path) -> dict:
     prev_mt = probe_path.stat().st_mtime_ns if probe_path.exists() else 0
     if hasattr(signal, "SIGUSR1"):
@@ -324,7 +340,7 @@ def _probe_server(proc, probe_path: pathlib.Path, ultra_dir: pathlib.Path, tmp_d
 
     st_os = _proc_status(proc.pid)
     fds = _proc_fds(proc.pid)
-    desc = _descendant_pids(proc.pid)
+    desc = _leftover_pids(proc.pid, ultra_dir)
 
     # Disk temp & scratch audit
     tmp_entries = [p.name for p in tmp_dir.iterdir()] if tmp_dir.exists() else []

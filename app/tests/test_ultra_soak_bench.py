@@ -7,6 +7,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 TOOLS = ROOT / "tools"
 ULTRA = ROOT / "ultra"
@@ -108,3 +110,16 @@ def test_soak_bench_sigterm_exits_cleanly_without_orphans(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs /proc")
+def test_leftover_pids_counts_an_orphaned_grandchild(tmp_path):
+    kid = ("import subprocess,sys; print(subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'],"
+           "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).pid)")
+    r = subprocess.run([sys.executable, "-c", kid], cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    B = _load_bench()
+    orphan = int(r.stdout)
+    try:
+        assert orphan in B._leftover_pids(999999999, tmp_path)
+    finally:
+        os.kill(orphan, signal.SIGKILL)
