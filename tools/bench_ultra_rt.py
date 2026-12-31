@@ -759,6 +759,7 @@ RT_CLIENT_INIT_JS = r"""
       eventDurations: [],
       eventCountsByType: {},
       rafCallbackCount: 0,
+      rafDurations: [],
       rafMsTotal: 0,
       setTimeoutFired: 0,
       setIntervalFired: 0,
@@ -871,7 +872,11 @@ RT_CLIENT_INIT_JS = r"""
       const t0 = performance.now();
       cur.rafCallbackCount++;
       try { return cb(ts); }
-      finally { cur.rafMsTotal += (performance.now() - t0); }
+      finally {
+        const dt = performance.now() - t0;
+        cur.rafDurations.push(dt);
+        cur.rafMsTotal += dt;
+      }
     };
     if (simHidden) {
       const id = -hiddenRafNextId++;
@@ -911,7 +916,9 @@ RT_CLIENT_INIT_JS = r"""
     }
     const cpf = ep.commitsPerFrame.slice().sort((a, b) => a - b);
     const durs = ep.eventDurations.slice().sort((a, b) => a - b);
+    const rafDurs = ep.rafDurations.slice().sort((a, b) => a - b);
     const med = arr => arr.length ? arr[Math.floor(arr.length / 2)] : 0;
+    const evTotal = durs.reduce((a, b) => a + b, 0);
     const ltDurs = ep.longTasks.map(x => x.dur);
     const tbt = ltDurs.reduce((a, d) => a + Math.max(0, d - 50), 0);
     return {
@@ -933,7 +940,12 @@ RT_CLIENT_INIT_JS = r"""
       event_counts_by_type: ep.eventCountsByType,
       event_ms_median: Number(med(durs).toFixed(3)),
       event_ms_max: Number((durs.length ? durs[durs.length - 1] : 0).toFixed(3)),
-      event_ms_total: Number(durs.reduce((a, b) => a + b, 0).toFixed(2)),
+      event_ms_total: Number(evTotal.toFixed(2)),
+      raf_ms_median: Number(med(rafDurs).toFixed(3)),
+      raf_ms_max: Number((rafDurs.length ? rafDurs[rafDurs.length - 1] : 0).toFixed(3)),
+      raf_ms_total: Number(ep.rafMsTotal.toFixed(2)),
+      timer_cb_ms_total: Number(ep.timersMsTotal.toFixed(2)),
+      js_work_ms_total: Number((evTotal + ep.rafMsTotal + ep.timersMsTotal).toFixed(2)),
       timers_fired: ep.setTimeoutFired + ep.setIntervalFired + ep.rafCallbackCount,
       settimeout_fired: ep.setTimeoutFired,
       setinterval_fired: ep.setIntervalFired,
@@ -1006,6 +1018,165 @@ def _start_trace(cdp) -> list:
     return traces
 
 
+_TRACE_SCRIPT = frozenset({
+    "EvaluateScript", "FunctionCall", "EventDispatch", "FireAnimationFrame",
+    "TimerFire", "FireIdleCallback", "RunMicrotasks", "XHRReadyStateChange",
+    "XHRLoad", "V8.Execute", "v8.callFunction", "v8.compile", "v8.run",
+    "CompileScript", "ParseScript", "GCEvent", "MajorGC", "MinorGC",
+})
+_TRACE_LAYOUT_STYLE = frozenset({
+    "UpdateLayoutTree", "RecalculateStyles", "Layout", "ParseHTML",
+    "ParseAuthorStyleSheet", "ScheduleStyleRecalculation", "InvalidateLayout",
+})
+_TRACE_PAINT = frozenset({
+    "PrePaint", "Paint", "PaintImage", "Decode Image", "UpdateLayerTree",
+    "Commit", "CompositeLayers", "Layerize", "HitTest",
+})
+_TRACE_TASK = frozenset({"RunTask", "ThreadControllerImpl::RunTask", "BeginMainThreadFrame"})
+_TRACE_CAT_PRIO = {"other": 0, "script": 1, "layout_style": 2, "paint": 3}
+
+
+def _trace_event_cat(name: str) -> str | None:
+    if name in _TRACE_PAINT:
+        return "paint"
+    if name in _TRACE_LAYOUT_STYLE:
+        return "layout_style"
+    if name in _TRACE_SCRIPT:
+        return "script"
+    if name in _TRACE_TASK:
+        return "other"
+    return None
+
+
+def _merge_intervals_ms(spans: list[tuple[float, float]]) -> float:
+    if not spans:
+        return 0.0
+    ordered = sorted(spans)
+    cur_s, cur_e = ordered[0]
+    tot = 0.0
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            tot += cur_e - cur_s
+            cur_s, cur_e = s, e
+    tot += cur_e - cur_s
+    return round(tot / 1000.0, 2)
+
+
+def _summarize_main_thread_trace(traces: list) -> dict:
+    """Extract forced layouts and non-overlapping whole main-thread timing from CDP trace events."""
+    forced = 0
+    total_layouts = 0
+    samples = []
+    renderer_mains: set[tuple] = set()
+    thread_score: dict[tuple, float] = {}
+
+    for ev in traces:
+        ph = ev.get("ph")
+        name = ev.get("name") or ""
+        if ph == "M" and name == "thread_name":
+            tname = (ev.get("args") or {}).get("name")
+            if tname == "CrRendererMain":
+                renderer_mains.add((ev.get("pid"), ev.get("tid")))
+            continue
+        if name == "Layout":
+            total_layouts += 1
+            st = ((ev.get("args") or {}).get("beginData") or {}).get("stackTrace")
+            if st:
+                forced += 1
+                if len(samples) < 8:
+                    top = st[0] if isinstance(st, list) and st else {}
+                    samples.append(f"{top.get('functionName') or '<anon>'}:{top.get('lineNumber')}:{top.get('columnNumber')}")
+        if _trace_event_cat(name) is not None and ph in ("X", "B"):
+            key = (ev.get("pid"), ev.get("tid"))
+            thread_score[key] = thread_score.get(key, 0.0) + max(1.0, float(ev.get("dur") or 0.0))
+
+    candidates = [k for k in renderer_mains if k in thread_score] or list(thread_score)
+    main_key = max(candidates, key=lambda k: thread_score[k]) if candidates else None
+
+    spans: list[tuple[float, float, str]] = []
+    raf_spans: list[tuple[float, float]] = []
+    if main_key is not None:
+        # Pair B/E events in timestamp order per thread and collect X complete events.
+        open_stack: list[tuple[str, float]] = []
+        main_evs = [ev for ev in traces if (ev.get("pid"), ev.get("tid")) == main_key and ev.get("ph") in ("X", "B", "E")]
+        main_evs.sort(key=lambda e: float(e.get("ts") or 0.0))
+        for ev in main_evs:
+            ph = ev.get("ph")
+            name = ev.get("name") or ""
+            ts = float(ev.get("ts") or 0.0)
+            if ph == "X":
+                dur = float(ev.get("dur") or 0.0)
+                if dur <= 0:
+                    continue
+                cat = _trace_event_cat(name)
+                if cat is not None:
+                    spans.append((ts, ts + dur, cat))
+                if name == "FireAnimationFrame":
+                    raf_spans.append((ts, ts + dur))
+            elif ph == "B":
+                open_stack.append((name, ts))
+            elif ph == "E" and open_stack:
+                for i in range(len(open_stack) - 1, -1, -1):
+                    b_name, b_ts = open_stack[i]
+                    if not name or b_name == name:
+                        open_stack.pop(i)
+                        if ts > b_ts:
+                            cat = _trace_event_cat(b_name)
+                            if cat is not None:
+                                spans.append((b_ts, ts, cat))
+                            if b_name == "FireAnimationFrame":
+                                raf_spans.append((b_ts, ts))
+                        break
+
+    # Sweep-line exclusive attribution: innermost (shortest) active span owns each slice (zero double-counting).
+    sl = []
+    for idx, (s, e, cat) in enumerate(spans):
+        if e > s:
+            dur = e - s
+            prio = _TRACE_CAT_PRIO[cat]
+            sl.append((s, 1, idx, dur, prio, cat))
+            sl.append((e, 0, idx, dur, prio, cat))
+    sl.sort(key=lambda x: (x[0], x[1]))
+    active: dict[int, tuple[float, int, str]] = {}
+    totals_us = {"script": 0.0, "layout_style": 0.0, "paint": 0.0, "other": 0.0}
+    prev_ts = None
+    i = 0
+    n = len(sl)
+    while i < n:
+        ts = sl[i][0]
+        if prev_ts is not None and ts > prev_ts and active:
+            _, _, win_cat = min(active.values())
+            totals_us[win_cat] += ts - prev_ts
+        while i < n and sl[i][0] == ts:
+            _, kind, idx, dur, prio, cat = sl[i]
+            if kind == 1:
+                active[idx] = (dur, -prio, cat)
+            else:
+                active.pop(idx, None)
+            i += 1
+        prev_ts = ts
+
+    script_ms = round(totals_us["script"] / 1000.0, 2)
+    layout_style_ms = round(totals_us["layout_style"] / 1000.0, 2)
+    paint_ms = round(totals_us["paint"] / 1000.0, 2)
+    other_ms = round(totals_us["other"] / 1000.0, 2)
+    main_thread_ms_total = round(sum(totals_us.values()) / 1000.0, 2)
+    return {
+        "forced_layouts": forced,
+        "total_layouts": total_layouts,
+        "forced_layout_samples": samples,
+        "main_thread_ms_total": main_thread_ms_total,
+        "trace_script_ms": script_ms,
+        "trace_layout_style_ms": layout_style_ms,
+        "trace_paint_ms": paint_ms,
+        "trace_other_ms": other_ms,
+        "trace_raf_ms": _merge_intervals_ms(raf_spans),
+    }
+
+
 def _stop_trace(cdp, page, traces: list) -> dict:
     done = []
     cdp.on("Tracing.tracingComplete", lambda e: done.append(1))
@@ -1017,19 +1188,7 @@ def _stop_trace(cdp, page, traces: list) -> dict:
             page.wait_for_timeout(20)
     except Exception:
         pass
-    forced = 0
-    total_layouts = 0
-    samples = []
-    for ev in traces:
-        if ev.get("name") == "Layout":
-            total_layouts += 1
-            st = ((ev.get("args") or {}).get("beginData") or {}).get("stackTrace")
-            if st:
-                forced += 1
-                if len(samples) < 8:
-                    top = st[0] if isinstance(st, list) and st else {}
-                    samples.append(f"{top.get('functionName') or '<anon>'}:{top.get('lineNumber')}:{top.get('columnNumber')}")
-    return {"forced_layouts": forced, "total_layouts": total_layouts, "forced_layout_samples": samples}
+    return _summarize_main_thread_trace(traces)
 
 
 def _attach_page_guards(ctx, page, non_loopback: list, throttle: bool):
@@ -1373,6 +1532,11 @@ def measure_stream_scenario(
         ticks = max(1, st_diff.get("build_report_live_calls", 0))
         crawl_reads = st_diff.get("crawl_file_opens", 0)
         ev_n = max(1, rt_snap["event_count"])
+        main_thread_ms_total = (
+            trace_res["main_thread_ms_total"]
+            if trace_res["main_thread_ms_total"] > 0
+            else rt_snap["js_work_ms_total"]
+        )
 
         ctx.close()
         ctx = None
@@ -1387,8 +1551,17 @@ def measure_stream_scenario(
             "commits_per_frame_median": rt_snap["commits_per_frame_median"],
             "commits_per_frame_max": rt_snap["commits_per_frame_max"],
             "event_count": rt_snap["event_count"],
-            "ms_per_event_median": rt_snap["event_ms_median"],
-            "ms_per_event_max": rt_snap["event_ms_max"],
+            "ms_per_event": round(main_thread_ms_total / ev_n, 2),
+            "main_thread_ms_total": main_thread_ms_total,
+            "script_ms_per_event": round(trace_res["trace_script_ms"] / ev_n, 2),
+            "layout_style_ms_per_event": round(trace_res["trace_layout_style_ms"] / ev_n, 2),
+            "paint_ms_per_event": round(trace_res["trace_paint_ms"] / ev_n, 2),
+            "other_ms_per_event": round(trace_res["trace_other_ms"] / ev_n, 2),
+            "js_work_ms_per_event": round(rt_snap["js_work_ms_total"] / ev_n, 2),
+            "raf_ms_total": rt_snap["raf_ms_total"],
+            "trace_raf_ms": trace_res["trace_raf_ms"],
+            "listener_ms_per_event_median": rt_snap["event_ms_median"],
+            "listener_ms_per_event_max": rt_snap["event_ms_max"],
             "dom_nodes_touched": rt_snap["dom_nodes_touched"],
             "dom_nodes_per_event": round(rt_snap["dom_nodes_touched"] / ev_n, 1),
             "rows_rebuilt": rt_snap["rows_rebuilt"],
@@ -2162,11 +2335,12 @@ def _print_scoreboard(res: dict) -> None:
                     continue
                 r = runs[0]
                 med_c = statistics.median(x["commits_per_frame_max"] for x in runs)
-                med_ev = statistics.median(x["ms_per_event_median"] for x in runs)
-                max_ev = max(x["ms_per_event_max"] for x in runs)
+                med_mt = statistics.median(x["ms_per_event"] for x in runs)
+                max_mt = max(x["ms_per_event"] for x in runs)
                 unch = (r.get("unchanged_window") or {}).get("rows_rebuilt", "?")
                 print(
-                    f"  {flow:12s} [{vp:7s}] commits/frame max={med_c:.0f} | ms/ev med={med_ev:.2f} max={max_ev:.2f} | "
+                    f"  {flow:12s} [{vp:7s}] commits/frame max={med_c:.0f} | main_ms/ev med={med_mt:.2f} max={max_mt:.2f} "
+                    f"(js={r['script_ms_per_event']:.2f} layout={r['layout_style_ms_per_event']:.2f} paint={r['paint_ms_per_event']:.2f} raf={r['raf_ms_total']:.0f}ms) | "
                     f"nodes/ev={r['dom_nodes_per_event']} | rows_rebuilt={r['rows_rebuilt']} (unchanged={unch}) | "
                     f"forced_layouts={r['forced_layouts']} | long_tasks={r['long_tasks']} (max={r['longest_block_ms']}ms) | "
                     f"timers={r['timers_fired']} | polls={r['polls']} | leak_vis_p50={r['leak_visible_p50_ms']}ms max={r['leak_visible_max_ms']}ms | "
