@@ -1130,6 +1130,7 @@ class Hub:
             self.total = rep["total"]
             self.pages = rep["pages"]
             self.domains = {d["domain"]: d["n"] for d in rep["domains"]}
+            prev_seq = self.seq
             for it in feed:
                 if it["url"] in self._seen:
                     continue
@@ -1143,10 +1144,13 @@ class Hub:
             sig = (rep.get("total"), rep.get("likely"), rep.get("possible"), rep.get("phase"),
                    len(rep.get("domains") or ()), len(rep.get("cse_sites") or ()),
                    len(rep.get("top_leaks") or ()), len(rep.get("mega") or ()))
+            changed = self.seq > prev_seq
             if sig != self._rep_sig:
                 self._rep_sig = sig
                 self._ver += 1
-            self.cv.notify_all()
+                changed = True
+            if changed:
+                self.cv.notify_all()
 
     def set_assets(self, cat: dict):
         with self.cv:
@@ -1158,8 +1162,9 @@ class Hub:
 
     def set_status(self, s: str):
         with self.cv:
-            self.status = s
-            self.cv.notify_all()
+            if s != self.status:
+                self.status = s
+                self.cv.notify_all()
 
     def finish(self):
         with self.cv:
@@ -1199,16 +1204,24 @@ class Hub:
 
     def wait_after(self, seq: int, timeout: float):
         """Block until seq advances past `seq` or `timeout`. Return events after seq."""
+        deadline = time.monotonic() + max(0.0, timeout)
         with self.cv:
-            if self.seq <= seq and not self.done:
-                self.cv.wait(timeout)
+            while self.seq <= seq and not self.done:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self.cv.wait(rem)
             new = [e for e in self.recent if e["seq"] > seq]
             return new, self.seq, self.done
 
     def wait_after_state(self, seq: int, ver: int, timeout: float):
+        deadline = time.monotonic() + max(0.0, timeout)
         with self.cv:
-            if self.seq <= seq and self._ver <= ver and not self.done:
-                self.cv.wait(timeout)
+            while self.seq <= seq and self._ver <= ver and not self.done:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self.cv.wait(rem)
             new = [e for e in self.recent if e["seq"] > seq]
             return new, self.seq, self._ver, self.done
 
@@ -1304,9 +1317,13 @@ class ScanJob:
             self.cv.notify_all()
 
     def wait_after(self, seq: int, timeout: float):
+        deadline = time.monotonic() + max(0.0, timeout)
         with self.cv:
-            if self.seq <= seq and self.running:
-                self.cv.wait(timeout)
+            while self.seq <= seq and self.running:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self.cv.wait(rem)
             return ([e for e in self.events if e["seq"] > seq], self.seq, self.running)
 
     def start(self, handle: str, aliases, prefix: str, on_done=None, on_release=None,
@@ -5048,6 +5065,7 @@ if(_initEl){
 }else{openStream();}
 let _donePolls=0;
 setInterval(()=>{
+  if(!JOB&&PHASE==='idle'&&!lastScan.running&&es&&es.readyState===1)return;
   const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
   if(settled){if(_donePolls>=2)return;_donePolls++;}else{_donePolls=0;}
   fetch(api('/api/state')).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
