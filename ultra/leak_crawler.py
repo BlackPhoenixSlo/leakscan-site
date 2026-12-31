@@ -588,6 +588,11 @@ def adapter_leakgallery(domain, info, aliases, args):
 ADAPTERS = {"leakgallery.com": adapter_leakgallery}
 
 
+# post url -> (media, source page, item links) it gave in pass 1: --expand pass 2 replays these instead of
+# downloading them again, and still re-asks everything that was refused, empty, missing or cut by the budget.
+_GOOD_POSTS = {}
+
+
 def crawl_domain(domain, info, aliases, args):
     if domain in ADAPTERS:
         out = ADAPTERS[domain](domain, info, aliases, args)
@@ -606,14 +611,21 @@ def crawl_domain(domain, info, aliases, args):
                    key=_slug_priority)[: args.max_profiles]
     out["slugs"] = slugs
 
-    def harvest(url, st_s):
+    def harvest(url, st_s, post=False):
         """Fetch one page; return True if usable. Collects slug-matched media + item links."""
+        good = _GOOD_POSTS.get(url) if post else None
+        if good:
+            for m in good[0]:
+                out["media"].setdefault(m, good[1])
+            out["pages"].update(good[2])
+            return True
         status, fu, html = fetch(url, args.timeout)
         if status != 200 or len(html) < 300:
             return False
         links, media = extract_urls(url, html)
         # precise path: media whose URL carries the slug (nudostar/fapeza/leakgallery style)
         slug_media = [m for m in media if st_s in norm(urllib.parse.urlparse(m).path)]
+        kept, items = slug_media, []
         if slug_media:
             for m in slug_media:
                 out["media"].setdefault(m, fu or url)   # remember which page each image came from
@@ -624,6 +636,7 @@ def crawl_domain(domain, info, aliases, args):
             is_search = any(s.lower() in ("search", "search_v2") for s in psegs)
             page_is_creator = (not is_search) and any(st_s and st_s in norm(s) for s in psegs)
             if page_is_creator:
+                kept = media
                 for m in media:
                     out["media"].setdefault(m, fu or url)
         for l in links:
@@ -632,6 +645,9 @@ def crawl_domain(domain, info, aliases, args):
             is_item = len(seg) >= 2 and seg[-1].isdigit() and seg[-2] != "page"  # real post, not /page/N
             if registrable(pr.netloc) == domain and st_s in norm(pr.path) and is_item:
                 out["pages"].add(l)
+                items.append(l)
+        if post and kept:
+            _GOOD_POSTS[url] = (list(kept), fu or url, items)
         return True
 
     stop = getattr(args, "early_stop", False)
@@ -682,7 +698,7 @@ def crawl_domain(domain, info, aliases, args):
                 break
             pr = urllib.parse.urlparse(u)
             posts_done.add((registrable(pr.netloc), pr.path.rstrip("/").rsplit("/", 1)[-1]))
-            if not harvest(u, st_s):
+            if not harvest(u, st_s, post=True):
                 dead += 1
                 if dead >= 5:            # 5 consecutive misses = past the last post (or a big gap)
                     break
@@ -708,7 +724,7 @@ def crawl_domain(domain, info, aliases, args):
             for key in order[:item_depth]:
                 if deadline and time.time() > deadline:
                     break
-                harvest(byid[key], st_s)
+                harvest(byid[key], st_s, post=True)
                 if len(out["media"]) >= args.max_media:
                     break
 
@@ -945,8 +961,8 @@ def main():
         rescan = {r["domain"]: dmap[r["domain"]] for r in results
                   if (not r["media"] and not r["pages"]) or profile_template(dmap[r["domain"]])}
         if new_ids and rescan:
-            # only the NEW identities are added to the alias set — suffix-slugs were already
-            # matched in pass 1, so re-passing them would just re-hammer for nothing.
+            # The pass-1 names stay in: a site that refused, timed out, answered empty or hit its budget in
+            # pass 1 gets its second chance here. Posts that already gave media are not downloaded again.
             expanded = list(dict.fromkeys(aliases + new_ids))[:MAX_DISCOVERY_ALIASES]
             print(f"Alias expansion: new identities {new_ids[:12]}{' …' if len(new_ids) > 12 else ''}; "
                   f"re-scanning {len(rescan)} domains with {len(expanded)} aliases ...",
