@@ -2861,7 +2861,7 @@ _JS_MANGLE_SYMS = (
     "_frOn", "_frRaf", "_schedCommit", "_flushFrame", "_flushFeed", "_flushWall", "_flushShots", "_tx", "_stW",
     "_pSt", "_pFeed", "_pWall", "_pShot", "_pAst", "_pEnd", "_pLog", "_pLogR", "_pScM", "_wSS", "_wGD", "_pPulse", "_pMile", "_pTst", "_pExp",
     "_barMap", "_grpMap", "_topMap", "_barsSig", "_grpSig", "_topSig", "_galsoSig", "_megaSig", "_progSig", "_wallCnt",
-    "_gdeepRows", "_gdeepNext", "_gdeepNP", "_gdeepH",
+    "_gdeepRows", "_gdeepNext", "_gdeepNP", "_gdeepH", "_gdeepRep",
     "_ldCSS", "_ldJS", "_need", "_get", "_auto", "_form", "_idleForm", "_reload", "_restore", "_KEEP", "_RETRY", "_svg", "_BL", "_ld", "_rl",
     "PHASE", "REPLAY", "PREFIX", "optOn", "buildCard", "assetSig",
 )
@@ -4307,8 +4307,16 @@ function _schedCommit(isAnim){
   if(!id&&!isAnim){_frOn=false;_flushFrame(performance.now());}
   else _frRaf=id;
 }
+function _flushNow(){if(_frOn){if(_frRaf&&typeof cancelAnimationFrame==='function')cancelAnimationFrame(_frRaf);_flushFrame(performance.now());}}
 function _flushFrame(t){
-  _frOn=false;_frRaf=0;
+  _frOn=false;_frRaf=0;let more=0;
+  try{more=_flushParts(t);}
+  finally{   // a renderer that throws must not strand what is still queued behind it
+    const hasWork=_wSS||_wGD||_pSt||_pAst||_pEnd||_pFeed.length||_pWall.length||_pShot.length||_pLog.length||_pLogR!==null||_pScM||_pPulse||_pMile||_pTst!==null||_pExp!==null;
+    if(more||hasWork)_schedCommit(Boolean(more&&!hasWork));
+  }
+}
+function _flushParts(t){
   if(_pLogR!==null||_pLog.length){
     const log=$('scanlog');
     if(log){
@@ -4351,7 +4359,6 @@ function _flushFrame(t){
   if(_pMile){const m=_pMile;_pMile=null;m.classList.add('show');}
   if(_pEnd){
     const s=_pEnd;_pEnd=null;
-    D.body.classList.add('scandone');
     if(s.rc===0&&((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))setPhase('done');
     _pTst=s.rc===0?'Scan complete ✓ — CSE evidence kept below':'Scan stopped';
     clearTimeout(toast._t);toast._t=setTimeout(()=>{_pTst=false;_schedCommit();},2600);
@@ -4367,8 +4374,7 @@ function _flushFrame(t){
     if(ex.t!=null){$('exportbox').value=ex.t;const n=ex.t.split('\n').filter(x=>x&&!x.startsWith('#')).length;_tx($('exportpill'),fmt(n)+' links');}
     if(b){b.disabled=Boolean(ex.busy);_tx(b,ex.busy?'loading…':'⟳ Load full list');}
   }
-  const hasWork=_wSS||_wGD||_pSt||_pAst||_pEnd||_pFeed.length||_pWall.length||_pShot.length||_pLog.length||_pLogR!==null||_pScM||_pPulse||_pMile||_pTst!==null||_pExp!==null;
-  if(more||hasWork)_schedCommit(Boolean(more&&!hasWork));
+  return more;
 }
 let _rl=0;
 const _KEEP=['scanhandle','scanaliases','mailto','askinput','cin'],_RETRY='Could not load — check your connection and tap again';
@@ -4775,7 +4781,7 @@ function orgRows(rep){
     push((pg&&pg.url)||'https://'+dm,dm,h+' leaks — '+dm,d.n,'@'+h+"'s leaked content indexed on "+dm+' — '+fmt(d.n||0)+' files …');});
   return out;
 }
-let _gdeepSig='',_gdeepGen=0,_gdeepRows=null,_gdeepNext=0,_gdeepNP=0,_gdeepH='',_galsoSig='';
+let _gdeepSig='',_gdeepGen=0,_gdeepRows=null,_gdeepNext=0,_gdeepNP=0,_gdeepH='',_gdeepRep=null,_galsoSig='';
 function renderGoogleDeep(){
   const box=$('gsearchsec'),strip=$('gstrip');if(!box||!strip||!_lastRep)return;
   const wv=['leaks','onlyfans leaked','nudes','leaked video','gallery','sextape','xxx','porn'];
@@ -4784,10 +4790,10 @@ function renderGoogleDeep(){
     const end=Math.min(_gdeepNP,_gdeepNext+2);let ch='';
     for(;_gdeepNext<end;_gdeepNext++)ch+=at(_gdeepH,_gdeepRows,_gdeepNext);
     if(ch)strip.insertAdjacentHTML('beforeend',ch);
-    if(_gdeepNext<_gdeepNP){_wGD=true;_schedCommit();}
+    if(_gdeepNext<_gdeepNP||_gdeepRep!==_lastRep){_wGD=true;_schedCommit();}   // a newer report landed while building: look again
     return;
   }
-  const rep=_lastRep,h=rep.handle||'',rows=orgRows(rep);
+  const rep=_gdeepRep=_lastRep,h=rep.handle||'',rows=orgRows(rep);
   if(!rows.length){if(!box.hidden)box.hidden=true;return;}
   const sig=h+'|'+(rep.google_total||0)+'|'+rows.length+'|'+(rows[rows.length-1]?rows[rows.length-1].dom:'');
   if(sig===_gdeepSig&&strip.children.length>0)return;
@@ -5376,13 +5382,15 @@ function resetReportTiles(){
   $('herofaces').innerHTML='';_heroSeen.clear();
   $('shotpill').textContent='0 captured';$('exportbox').value='';$('exportpill').textContent='0 links';
 }
-function maybeAutoSaveCard(done){const k=JOB||'x';if(_cardAutoSaved===k||!((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))return;_cardAutoSaved=k;buildCard({done:done===true});}
+function maybeAutoSaveCard(done){_flushNow();   // hidden tab: the final numbers still wait for a frame
+  const k=JOB||'x';if(_cardAutoSaved===k||!((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))return;_cardAutoSaved=k;buildCard({done:done===true});}
 function streamScan(){
   if(streamScan._es){try{streamScan._es.close()}catch(e){}}
   const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;const log=$('scanlog');
   se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);if(s.lines&&s.lines.length){_pLog.length=0;_pLogR=s.lines.join('\n')+'\n';}_pScM=s;_schedCommit();});
   se.addEventListener('lines',e=>{const d=JSON.parse(e.data);if(d.lines&&d.lines.length)_pLog.push(...d.lines);if(d.scan)_pScM=d.scan;_schedCommit();});
   se.addEventListener('end',e=>{const s=JSON.parse(e.data);_pScM=s;_pEnd=s;lastScan.running=false;se.close();
+    D.body.classList.add('scandone');   // now, not in the frame: 'done' state in the same frame must not start the replay
     _schedCommit();
     _need('actions',()=>loadExport(),1);
     if(s.rc===0)setTimeout(()=>_need('card',()=>maybeAutoSaveCard(true),1),900);
@@ -5418,6 +5426,7 @@ function onSnapshot(e){
   renderChips(s.report);
   if(typeof MILES!=='undefined'){mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;}
   if(s.assets||s.assets_streamed)_assetSig=assetSig(s.asset_counts);
+  _pSt=null;   // older than this snapshot
   applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();
   if(PHASE==='idle'&&U&&U.sessions)_idleForm();
   if(s.assets){_pAst=s.assets;_schedCommit();}
@@ -5460,7 +5469,7 @@ function _pollTick(){
   if(!JOB&&PHASE==='idle'&&!lastScan.running&&es&&es.readyState===1){_stopPoll();return;}
   const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
   if(settled){if(!_wasScan||_donePolls>=2){_stopPoll();return;}_donePolls++;}else{_donePolls=0;}
-  if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();}).catch(()=>{});
+  if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{_pSt=null;applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();}).catch(()=>{});
 }
 function openStream(skipSeq,skipVer){
   if(es){try{es.close()}catch(e){}}
@@ -5498,7 +5507,7 @@ function __boot(){
     }catch(e){openStream();}
   }else{openStream();}
   _armPoll();_maybeStopPoll();
-  if(D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden){if(_frOn){if(_frRaf&&typeof cancelAnimationFrame==='function')cancelAnimationFrame(_frRaf);_flushFrame(performance.now());}if(es&&es.readyState!==1){_armPoll();_pollTick();}}});
+  if(D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden){_flushNow();if(es&&es.readyState!==1){_armPoll();_pollTick();}}});
   if(typeof loadSessions==='function'){
     loadSessions(true);if(!JOB)setInterval(()=>loadSessions(false),4000);
     if(!JOB&&D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden)loadSessions(true);});

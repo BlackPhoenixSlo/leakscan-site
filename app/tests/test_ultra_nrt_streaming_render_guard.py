@@ -313,3 +313,82 @@ def test_no_forced_layout_scrolltop_in_stream_scan_js():
     m = re.search(r"<script>\n(.*?)\n</script>", src, re.S)
     assert m
     assert "log.scrollTop=1e9" not in m.group(1), "log.scrollTop=1e9 forces synchronous layout on every scan console batch"
+
+
+_STATE = r"""
+const rep = (tot, sites, phase) => ({
+  total: tot, likely: tot, possible: 0, pages: 0, direct_media: tot,
+  domains: [{ domain: 'site1.example', n: tot }], aliases: ['janedoee'], phase: phase || 'scanning',
+  cse_sites: Array.from({ length: sites }, (_, i) => ({ domain: `cse${i}.example`, occ: 1 })),
+  top_leaks: [], google_total: 1000 + sites, handle: 'janedoee', quote: 300, mega: [],
+});
+const st = (tot, seq, sites, phase) => ({
+  seq, total: tot, pages: 0, mode: 'report', status: 'x', done: false,
+  asset_counts: { gallery: 0, cse: 0, grids: 0, linkcards: 0, gimages: 0 },
+  report: rep(tot, sites || 0, phase), by_domain: {},
+  scan: { running: phase !== 'done', status: 'crawling', handle: 'janedoee', phase: 'crawl', step_idx: 3, prog: null },
+});
+const run = n => { for (let i = 0; i < n && rafQ.length; i++) { nowMs += 1000; rafQ.shift()(nowMs); } };
+const need = (ok, ...a) => { if (!ok) { console.error(...a); process.exit(1); } };
+const es = esList.find(x => String(x.url).includes('/api/stream'));
+"""
+
+
+def test_older_pending_state_never_overwrites_a_newer_snapshot():
+    """A hidden tab holds its frame; the stream then reconnects with a newer snapshot: coming back must not lower the count."""
+    _run_node(_STATE + r"""
+es.fire('snapshot', st(10, 1)); run(50);
+es.fire('batch', { events: [], state: st(49, 2) });      // waits: no frame while hidden
+es.fire('snapshot', st(509, 9));                         // reconnect
+run(50);
+need(byId.linkpill.textContent === '509 links', 'stale state won:', byId.linkpill.textContent);
+""")
+
+
+def test_scan_end_blocks_the_finished_report_replay_before_the_next_frame():
+    """'done' state and 'end' share a frame: the replay (extra leak-site image requests) must already see scandone."""
+    _run_node(_STATE + r"""
+ctx.streamScan();
+const se = esList.find(x => String(x.url).includes('/api/scan/stream'));
+es.fire('snapshot', st(10, 1)); run(50);
+es.fire('batch', { events: [], state: st(20, 2, 0, 'done') });
+se.fire('end', { rc: 0, status: 'complete', running: false });
+need(ctx.document.body.classList.contains('scandone'), 'scandone only set in the frame, after the done state');
+""")
+
+
+def test_google_strip_picks_up_a_report_that_lands_while_it_is_building():
+    _run_node(_STATE + r"""
+let html = '';
+const strip = ctx.document.getElementById('gstrip'), add = strip.insertAdjacentHTML;
+strip.insertAdjacentHTML = function (p, h) { html += h; return add.call(this, p, h); };
+es.fire('snapshot', st(10, 1, 60)); run(2);
+es.fire('batch', { events: [], state: st(11, 2, 120) });
+run(100);
+need(html.includes('cse59.example'), 'first report not drawn');
+need(html.includes('cse119.example'), 'second report was swallowed while the strip was still building');
+""")
+
+
+def test_a_renderer_that_throws_does_not_strand_the_rest_of_the_frame():
+    _run_node(_STATE + r"""
+es.fire('snapshot', st(10, 1)); run(50);
+ctx.applyReport = () => { throw new Error('boom'); };
+ctx.toast('still here');
+es.fire('batch', { events: [], state: st(11, 2) });
+let threw = 0;
+for (let i = 0; i < 20 && rafQ.length; i++) { nowMs += 1000; try { rafQ.shift()(nowMs); } catch (e) { threw++; } }
+need(threw === 1, 'errors:', threw);
+need(byId.toast.textContent === 'still here', 'toast stranded behind the broken renderer');
+""")
+
+
+def test_card_saved_at_scan_end_in_a_hidden_tab_has_the_final_count():
+    _run_node(_STATE + r"""
+let drawn = null;
+ctx.buildCard = () => { drawn = vm.runInContext('_lastRep.total', ctx); };
+es.fire('snapshot', st(10, 1)); run(50);
+es.fire('batch', { events: [], state: st(4440, 2, 0, 'done') });   // no frame runs: hidden
+ctx.maybeAutoSaveCard(true);
+need(drawn === 4440, 'card drawn with', drawn);
+""")
