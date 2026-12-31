@@ -921,6 +921,8 @@ class Hub:
                        "domains": [], "by_domain": {}, "aliases": []}
         self._seen: set[str] = set()
         self._seen_norm: set[str] = set()   # normalized-URL dedup for the live wall (mirror/param dupes)
+        self._ver = 0
+        self._rep_sig = None
 
     def emit(self, domain: str, url: str, kind: str):
         with self.cv:
@@ -965,6 +967,18 @@ class Hub:
                 self.recent.append(ev)
             if len(self.recent) > 200:
                 self.recent = self.recent[-200:]
+            sig = (rep.get("total"), rep.get("likely"), rep.get("possible"), rep.get("phase"),
+                   len(rep.get("domains") or ()), len(rep.get("cse_sites") or ()),
+                   len(rep.get("top_leaks") or ()))
+            if sig != self._rep_sig:
+                self._rep_sig = sig
+                self._ver += 1
+            self.cv.notify_all()
+
+    def set_assets(self, cat: dict):
+        with self.cv:
+            self.assets = cat
+            self._ver += 1
             self.cv.notify_all()
 
     def set_status(self, s: str):
@@ -978,8 +992,10 @@ class Hub:
             self.status = "complete"
             self.cv.notify_all()
 
-    def snapshot(self, scan=None, prefix="", slug="", include_assets=False):
+    def snapshot(self, scan=None, prefix="", slug="", include_assets=False, _ver_out=None):
         with self.cv:
+            if _ver_out is not None:
+                _ver_out.append(self._ver)
             top = sorted(self.domains.items(), key=lambda kv: -kv[1])
             snap = {
                 "seq": self.seq, "total": self.total, "pages": self.pages,
@@ -1016,6 +1032,13 @@ class Hub:
                 self.cv.wait(timeout)
             new = [e for e in self.recent if e["seq"] > seq]
             return new, self.seq, self.done
+
+    def wait_after_state(self, seq: int, ver: int, timeout: float):
+        with self.cv:
+            if self.seq <= seq and self._ver <= ver and not self.done:
+                self.cv.wait(timeout)
+            new = [e for e in self.recent if e["seq"] > seq]
+            return new, self.seq, self._ver, self.done
 
 
 # ── real new scan (reuses pipeline_steps.py — same step FORMAT as public_app) ──
@@ -1480,9 +1503,9 @@ class LiveSession:
         self._producer = None
         self._prod_lock = threading.Lock()
 
-    def snapshot(self, include_assets=False):
+    def snapshot(self, include_assets=False, _ver_out=None):
         return self.hub.snapshot(scan=self.scan, prefix=self.prefix, slug=self.slug,
-                                 include_assets=include_assets)
+                                 include_assets=include_assets, _ver_out=_ver_out)
 
     def ensure_producer(self):
         if not self.auto:                   # a legacy replay/watch producer owns this hub instead
@@ -1623,6 +1646,25 @@ def session_gc():
         del SESSIONS[s]
 
 
+def _hydrate_session(sess):
+    """Populate a disk-rebuilt readonly session before the first /api/state or SSE snapshot."""
+    hub, prefix = sess.hub, sess.prefix
+    hub.mode = "report"
+    hub.source = f"live crawl · {prefix}" if prefix else "(no scan yet)"
+    rep = build_report_live(sess.assets_dir, prefix, sess.scan)
+    if prefix:
+        try:
+            hub.set_assets(build_catalog(sess.assets_dir, prefix))
+        except Exception:
+            pass
+    hub.set_report(rep, _feed_sample(rep))
+    if rep["total"]:
+        hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
+                       f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
+    else:
+        hub.set_status("no scan yet — start a deep scan to begin")
+
+
 def session_get(slug, create_readonly=True):
     """In-memory session for a slug, or lazily rebuild a read-only (done) one from the on-disk
     artifacts + sidecar so a /s/<slug> link keeps working after a restart / GC. None if unknown."""
@@ -1644,6 +1686,7 @@ def session_get(slug, create_readonly=True):
     sess.scan.handle = sess.handle
     sess.scan.aliases = (_real_aliases_for(prefix) or list(sess.aliases)
                          or ([sess.handle] if sess.handle else []))
+    _hydrate_session(sess)
     with SESSIONS_LOCK:
         fresh = SESSIONS.setdefault(slug, sess) is sess
         sess = SESSIONS[slug]
@@ -1705,7 +1748,7 @@ def _finalize_session(sess):
     """Clean finish — rebuild the visual catalog from the scan's own artifacts."""
     try:
         sess.assets_dir = _assets_dir_for(sess.prefix)
-        sess.hub.assets = build_catalog(sess.assets_dir, sess.prefix)
+        sess.hub.set_assets(build_catalog(sess.assets_dir, sess.prefix))
     except Exception:
         pass
 
@@ -1974,7 +2017,10 @@ def producer_session(sess, poll: float = 1.5):
     from disk via session_get → ensure_producer)."""
     hub, prefix = sess.hub, sess.prefix
     hub.mode = "report"
-    last_asset_sig = None
+    cur_a = hub.assets or {}
+    last_asset_sig = (len(cur_a.get("gallery", ())), len(cur_a.get("cse", ())),
+                      len(cur_a.get("grids", ())), len(cur_a.get("linkcards", ())),
+                      len(cur_a.get("gimages", ()))) if any(cur_a.values()) else None
     idle_rounds = 0
     while True:
         scan = sess.scan
@@ -1993,7 +2039,7 @@ def producer_session(sess, poll: float = 1.5):
                 sig = (len(cat["gallery"]), len(cat["cse"]), len(cat["grids"]),
                        len(cat["linkcards"]), len(cat["gimages"]))
                 if sig != last_asset_sig:
-                    hub.assets = cat
+                    hub.set_assets(cat)
                     last_asset_sig = sig
             except Exception:
                 pass
@@ -2432,25 +2478,27 @@ def make_handler(page_html: bytes):
             try:
                 # 1) hand the late joiner a full snapshot (+ asset catalog) so the UI can
                 #    build its evidence wall and jump counters to current
-                snap = sess.snapshot(include_assets=True)
+                ver_box = []
+                snap = sess.snapshot(include_assets=True, _ver_out=ver_box)
                 self.wfile.write(b"event: snapshot\ndata: "
                                  + json.dumps(snap).encode("utf-8") + b"\n\n")
                 self.wfile.flush()
                 last = snap["seq"]
+                last_ver = ver_box[0] if ver_box else 0
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
                 while True:
-                    new, cur, done = hub.wait_after(last, timeout=10)
-                    if new:
-                        if not done:
+                    new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=10)
+                    if new or cur_ver > last_ver:
+                        if not done and new:
                             # coalesce a burst into ONE frame — at 80 leaks/s this cuts SSE
                             # messages ~10x (fewer client reflows) without losing counts
                             time.sleep(0.12)
-                            new, cur, done = hub.wait_after(last, timeout=0)
+                            new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=0)
                         payload = {"events": new[-60:], "state": sess.snapshot()}
                         self.wfile.write(b"event: batch\ndata: "
                                          + json.dumps(payload).encode("utf-8") + b"\n\n")
                         self.wfile.flush()
-                        last = cur
+                        last, last_ver = cur, cur_ver
                     else:
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
@@ -3640,9 +3688,10 @@ function renderGoogleAlso(rep){
   box.hidden=false;
 }
 let _assetSig='';
+function assetSig(c){return c?(c.gallery||0)+'/'+(c.cse||0)+'/'+(c.grids||0)+'/'+(c.linkcards||0)+'/'+(c.gimages||0):'';}
 function refreshAssetsIfGrew(counts){
   if(!counts)return;
-  const sig=(counts.gallery||0)+'/'+(counts.cse||0)+'/'+(counts.grids||0)+'/'+(counts.linkcards||0)+'/'+(counts.gimages||0);
+  const sig=assetSig(counts);
   if(sig===_assetSig)return;_assetSig=sig;
   if(counts.gallery||counts.cse||counts.grids||counts.linkcards||counts.gimages)   // gimages = CSE thumbs
     fetch(api('/api/assets')).then(r=>r.json()).then(applyAssets).catch(()=>{});
@@ -4309,6 +4358,7 @@ function onSnapshot(e){
   initFeatures(s);
   renderChips(s.report);                              // rebuild alias chips (applyReport also refreshes them)
   mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;
+  if(s.assets)_assetSig=assetSig(s.asset_counts);
   applyReport(s.report,s.by_domain);setStatus(s);
   applyAssets(s.assets);                             // render screenshots + Google evidence (live-growable)
   const seed=(s.recent||[]).slice(-40);
