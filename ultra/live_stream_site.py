@@ -3426,6 +3426,8 @@ function renderBars(domains){
   // still reads ~70-80% instead of vanishing. Falls back to plain when everything is small/equal.
   const lmax=Math.log(max+1)||1;
   const barW=n=>Math.max(4,Math.round(Math.log(n+1)/lmax*100));
+  const keepD=new Set(domains.slice(0,22).map(d=>d.domain));
+  [...wrap.children].forEach(c=>{if(c.dataset&&c.dataset.d&&!keepD.has(c.dataset.d))c.remove();});
   const seen={};[...wrap.children].forEach(c=>seen[c.dataset.d]=c);
   domains.slice(0,22).forEach(d=>{
     let el=seen[d.domain];
@@ -3925,7 +3927,7 @@ function loadDomainLinks(det){
 }
 function renderGroups(byDomain,domains){
   const wrap=$('groups');if(!wrap)return;
-  [...wrap.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&domCount[dm]==null)c.remove();});
+  [...wrap.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&domCount[dm]==null){clearTimeout(c._retryT);c._retryT=null;c.remove();}});
   domains.forEach((d,i)=>{
     let det=wrap.querySelector('details[data-dom="'+CSS.escape(d.domain)+'"]');
     if(!det){
@@ -3961,7 +3963,9 @@ function renderTop(byDomain,domains){
   const rows=topLinks(byDomain,domains);
   const ol=$('toplist');if(!ol)return;
   $('toppill').textContent=rows.length?fmt(rows.length)+' sites':'most-linked';
-  // INCREMENTAL: update each site's count IN PLACE and append only NEW sites — no innerHTML wipe, so
+  const keep=new Set(rows.map(r=>r.domain));
+  [...ol.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&!keep.has(dm))c.remove();});
+  // INCREMENTAL: update each site's link/count IN PLACE and append only NEW sites — no innerHTML wipe, so
   // the list never re-creates existing rows (that full rebuild every update was the flashing).
   rows.forEach(r=>{
     let li=ol.querySelector('li[data-dom="'+CSS.escape(r.domain)+'"]');
@@ -3971,7 +3975,15 @@ function renderTop(byDomain,domains){
         `<a class=tu href="${r.url}" target=_blank rel=noopener>${shortUrl(r.url)}</a>`+
         `<span class=mut style="flex:0 0 auto" data-n>${fmt(r.n)}</span>`;
       ol.appendChild(li);
-    }else{const nEl=li.querySelector('[data-n]');if(nEl&&nEl.textContent!==fmt(r.n))nEl.textContent=fmt(r.n);}
+    }else{
+      const kEl=li.querySelector('.tk');if(kEl&&kEl.textContent!==icon(r.kind))kEl.textContent=icon(r.kind);
+      const aEl=li.querySelector('a.tu');
+      if(aEl){
+        if(aEl.getAttribute('href')!==r.url){aEl.setAttribute('href',r.url);aEl.href=r.url;}
+        const su=shortUrl(r.url);if(aEl.textContent!==su)aEl.textContent=su;
+      }
+      const nEl=li.querySelector('[data-n]');if(nEl&&nEl.textContent!==fmt(r.n))nEl.textContent=fmt(r.n);
+    }
   });
 }
 
@@ -4295,7 +4307,12 @@ function renderChips(rep){
   al.forEach(a=>{const c=document.createElement('span');c.className='chip2';c.textContent=a;el.appendChild(c)});
 }
 function applyReport(rep,byDomain){
+  const prevPhase=_lastRep?_lastRep.phase:'';
+  const prevTotal=_lastRep?_lastRep.total:-1;
+  const phaseChanged=Boolean(prevPhase&&prevPhase!==rep.phase);
+  const repChanged=Boolean(_lastRep&&(prevPhase!==rep.phase||prevTotal!==rep.total));
   _lastRep=rep;
+  if(repChanged){const w=$('groups');if(w)[...w.children].forEach(c=>{if(c.dataset)c.dataset.loaded='';});}
   renderChips(rep);
   domCount={};rep.domains.forEach(d=>domCount[d.domain]=d.n);
   repPages=rep.pages||0;                              // kept for the chat context (no Pages card now)
@@ -4304,9 +4321,9 @@ function applyReport(rep,byDomain){
     Object.keys(byDomain).forEach(k=>{
       if(domCount[k]==null)return;
       const inc=byDomain[k]||[],cur=_byDom[k];
-      if(!cur||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;
+      if(!cur||phaseChanged||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;
     });
-  }_doms=rep.domains;      // merge without truncating fuller domain lists, while honoring shrink/removal
+  }_doms=rep.domains;      // merge without truncating fuller domain lists, while honoring shrink/removal/phase change
   setNum('h_leaks',rep.total);setNum('h_sites',rep.domains.length);
   setNum('s_total',rep.total);setNum('s_likely',rep.likely);setNum('s_sites',rep.domains.length);
   setNum('s_dm',rep.direct_media);

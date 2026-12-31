@@ -26,12 +26,15 @@ function makeEl(tag) {
     _html: '',
     _text: '',
     _listeners: {},
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    getAttribute(k) { return this.attrs[k]; },
-    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v); },
+    getAttribute(k) { return k === 'href' && this.href != null ? this.href : this.attrs[k]; },
+    appendChild(c) {
+      if (c && c._isFrag) { c.children.slice().forEach(x => this.appendChild(x)); c.children.length = 0; return c; }
+      c.parentNode = this; this.children.push(c); return c;
+    },
     insertBefore(c, ref) { c.parentNode = this; this.children.unshift(c); return c; },
     insertAdjacentHTML() {},
-    removeChild(c) { this.children = this.children.filter(x => x !== c); },
+    removeChild(c) { this.children = this.children.filter(x => x !== c); c.parentNode = null; },
     remove() { if (this.parentNode) this.parentNode.removeChild(this); },
     addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn); },
     fire(ev) { (this._listeners[ev] || []).forEach(fn => fn()); },
@@ -48,21 +51,46 @@ function makeEl(tag) {
       }
       if (sel === '[data-n]') return this._nEl || (this._nEl = { textContent: '' });
       if (sel === '[data-ul]') return this._ulEl;
+      if (sel === '.tk') return this._tkEl || (this._tkEl = { textContent: '' });
+      if (sel === 'a.tu') return this._aEl || null;
       if (sel === '.bt>i') return this._btI || (this._btI = { style: {} });
       if (sel === '.fill') return this._fill || (this._fill = { style: {} });
       if (sel === '.bv') return this._bv || (this._bv = { innerHTML: '', textContent: '0' });
+      if (sel === 'a') return this.querySelectorAll('a')[0] || null;
       if (sel === '.bv b') return { textContent: (this._bv && this._bv.innerHTML.match(/<b>([^<]+)/) || ['','0'])[1] };
       return null;
     },
-    querySelectorAll() { return []; },
+    querySelectorAll(sel) {
+      if (sel === 'a') {
+        const out = [];
+        const walk = n => { (n.children || []).forEach(c => { if (c.tagName === 'A') out.push(c); walk(c); }); };
+        walk(this); return out;
+      }
+      if (sel === 'li[data-status]') return this.children.filter(c => c.tagName === 'LI' && 'status' in c.dataset);
+      return [];
+    },
     get innerHTML() { return this._html; },
     set innerHTML(v) {
       this._html = String(v);
+      this.children.length = 0;
       const um = this._html.match(/<ul data-ul>([\s\S]*?)<\/ul>/);
       if (um) {
         this._nEl = { textContent: '' };
         this._ulEl = makeEl('ul');
         this._ulEl.innerHTML = um[1];
+      }
+      if (this._html.includes('data-status')) {
+        const li = makeEl('li'); li.className = 'mut'; li.setAttribute('data-status', '');
+        li.textContent = this._html.replace(/<[^>]+>/g, '');
+        this.appendChild(li);
+      }
+      const am = this._html.match(/<a class=tu href="([^"]+)"[^>]*>([^<]*)<\/a>/);
+      if (am) {
+        this._aEl = makeEl('a');
+        this._aEl.setAttribute('href', am[1]);
+        this._aEl.href = am[1];
+        this._aEl.textContent = am[2];
+        this._nEl = { textContent: '' };
       }
     },
     get textContent() { return this._text; },
@@ -83,7 +111,8 @@ function boot(pathname) {
     'exportpill', 'cmdcopy', 'scancmdpre', 'scancmd', 'csend', 'cin', 'askform', 'askinput',
     'askans', 'newscanbtn', 'scanhandle', 'scanaliases', 'optnocse', 'optnovar', 'scancancel',
     'scango', 'sessionssec', 'sesslist', 'sesspill', 'progwrap', 'progsteps', 'progtx',
-    'statusbadge', 'live', 'livetx', 'foot', 'dmrow', 'clog', 'qr', 'toast'];
+    'statusbadge', 'live', 'livetx', 'foot', 'dmrow', 'clog', 'qr', 'toast',
+    'megasec', 'megapill', 'megalist'];
   ids.forEach(id => { byId[id] = makeEl('div'); });
   const intervals = [];
   const fetches = [];
@@ -98,13 +127,18 @@ function boot(pathname) {
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
     clearInterval: () => {},
     addEventListener: () => {},
-    fetch: (url) => { fetches.push(String(url)); return Promise.resolve({ json: () => Promise.resolve({}) }); },
+    fetch: (url) => {
+      fetches.push(String(url));
+      if (ctx._fetchImpl) return ctx._fetchImpl(String(url));
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    },
     EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; this.readyState = 1; },
     location: { pathname, search: '', origin: 'http://127.0.0.1:8090', host: '127.0.0.1:8090' },
     history: { pushState: () => {} },
     document: {
       getElementById: id => byId[id] || null,
       createElement: tag => makeEl(tag),
+      createDocumentFragment: () => ({ _isFrag: true, children: [], get childNodes() { return this.children; }, appendChild(c) { this.children.push(c); return c; } }),
       addEventListener: () => {},
       querySelectorAll: () => [],
       body: makeEl('body'),
@@ -148,8 +182,8 @@ const d1 = byId.groups.querySelector('details[data-dom="site01.example"]');
 const d56 = byId.groups.querySelector('details[data-dom="site56.example"]');
 d1.open = true; d1.fire('toggle');
 d56.open = true; d56.fire('toggle');
-const li1 = (d1._ulEl.innerHTML.match(/<li>/g) || []).length;
-const li56 = (d56._ulEl.innerHTML.match(/<li>/g) || []).length;
+const li1 = d1._ulEl.querySelectorAll('a').length;
+const li56 = d56._ulEl.querySelectorAll('a').length;
 if (li1 !== 80 || li56 !== 30) {
   console.error(`TRUNCATED: site01 has ${li1} (want 80), site56 has ${li56} (want 30)`);
   process.exit(1);
@@ -158,35 +192,111 @@ if (li1 !== 80 || li56 !== 30) {
 
 
 def test_final_export_shrink_and_removed_domain_update_groups():
-    """Links and domains removed by final export must not stay listed in _byDom or #groups."""
+    """Links and domains removed by final export must be removed from #groups, #bars, and #toplist, and #toplist links updated."""
     _run_node(r"""
 const { ctx, byId } = boot('/s/whaleRep0001');
-const mk = (dom, n) => Array.from({ length: n }, (_, k) => ({ url: `https://${dom}/p/${k}`, kind: 'page', bucket: 'LIKELY' }));
+const mk = (dom, n, pfx) => Array.from({ length: n }, (_, k) => ({ url: `https://${dom}/${pfx || 'p'}/${k}`, kind: 'image', bucket: 'LIKELY' }));
 const rep1 = {
-  total: 420, likely: 420, possible: 0, pages: 420, direct_media: 0,
+  total: 420, likely: 420, possible: 0, pages: 0, direct_media: 420,
   domains: [{ domain: 'keep.example', n: 210 }, { domain: 'drop.example', n: 210 }],
   aliases: ['janedoee'], phase: 'scanning', cse_sites: [], top_leaks: [], google_total: 0, handle: 'janedoee', quote: 300,
 };
-ctx.applyReport(rep1, { 'keep.example': mk('keep.example', 210), 'drop.example': mk('drop.example', 210) });
+ctx.applyReport(rep1, { 'keep.example': mk('keep.example', 210, 'old'), 'drop.example': mk('drop.example', 210, 'old') });
 
 const rep2 = {
-  total: 120, likely: 120, possible: 0, pages: 120, direct_media: 0,
+  total: 120, likely: 120, possible: 0, pages: 0, direct_media: 120,
   domains: [{ domain: 'keep.example', n: 120 }],
   aliases: ['janedoee'], phase: 'done', cse_sites: [], top_leaks: [], google_total: 0, handle: 'janedoee', quote: 250,
 };
-ctx.applyReport(rep2, { 'keep.example': mk('keep.example', 120) });
+ctx.applyReport(rep2, { 'keep.example': mk('keep.example', 120, 'new') });
 
 if (byId.groups.querySelector('details[data-dom="drop.example"]') !== null) {
   console.error('removed domain drop.example remained in #groups');
   process.exit(1);
 }
-const dk = byId.groups.querySelector('details[data-dom="keep.example"]');
-dk.open = true; dk.fire('toggle');
-const got = (dk._ulEl.innerHTML.match(/<li>/g) || []).length;
-if (got !== 120) {
-  console.error(`shrunk domain keep.example had ${got} links, want 120`);
+if (byId.bars.children.some(c => c.dataset.d === 'drop.example')) {
+  console.error('removed domain drop.example remained in #bars');
   process.exit(1);
 }
+if (byId.toplist.querySelector('li[data-dom="drop.example"]') !== null) {
+  console.error('removed domain drop.example remained in #toplist');
+  process.exit(1);
+}
+const topKeep = byId.toplist.querySelector('li[data-dom="keep.example"]');
+const topA = topKeep && topKeep.querySelector('a.tu');
+if (!topA || topA.getAttribute('href') !== 'https://keep.example/new/0' || !topA.textContent.includes('/new/0')) {
+  console.error('stale link in #toplist for keep.example:', topA && topA.getAttribute('href'), topA && topA.textContent);
+  process.exit(1);
+}
+const dk = byId.groups.querySelector('details[data-dom="keep.example"]');
+dk.open = true; dk.fire('toggle');
+const dkLinks = dk._ulEl.querySelectorAll('a').map(a => a.href);
+if (dkLinks.length !== 120 || !dkLinks.some(u => u.includes('/new/0'))) {
+  console.error(`shrunk domain keep.example had ${dkLinks.length} links, want 120 new links`);
+  process.exit(1);
+}
+""")
+
+
+def test_reopening_group_after_same_count_link_swap_refetches():
+    """When final export replaces N links with N different links (same count), reopening the group must refetch fresh links."""
+    _run_node(r"""
+const { ctx, byId, fetches } = boot('/s/whaleRep0001');
+const mk = (dom, n, pfx) => Array.from({ length: n }, (_, k) => ({ url: `https://${dom}/${pfx}/${k}`, kind: 'image', bucket: 'LIKELY' }));
+let serverLinks = mk('site02.example', 24, 'mid');
+ctx._fetchImpl = (url) => {
+  if (url.startsWith('/api/domain-links')) {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ links: serverLinks }) });
+  }
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+};
+
+const repMid = {
+  total: 24, likely: 24, possible: 0, pages: 0, direct_media: 24,
+  domains: [{ domain: 'site02.example', n: 24 }],
+  aliases: ['janedoee'], phase: 'scanning', cse_sites: [], top_leaks: [], google_total: 0, handle: 'janedoee', quote: 250,
+};
+ctx.applyReport(repMid, { 'site02.example': serverLinks.slice(0, 4) });
+const det = byId.groups.querySelector('details[data-dom="site02.example"]');
+det.open = true; det.fire('toggle');
+
+let verified = false;
+process.on('beforeExit', () => { if (!verified) { console.error('async verification did not complete'); process.exit(1); } });
+Promise.resolve().then(() => Promise.resolve()).then(() => {
+  const midHrefs = det._ulEl.querySelectorAll('a').map(a => a.href);
+  if (!midHrefs.some(u => u.includes('/mid/23'))) {
+    console.error('initial expand did not load mid links:', midHrefs.slice(-3));
+    process.exit(1);
+  }
+  det.open = false;
+  // Final export swaps all 24 links for 24 different links, same count (24) and same total (24), phase scanning -> done
+  serverLinks = mk('site02.example', 24, 'final');
+  const repFinal = Object.assign({}, repMid, { phase: 'done' });
+  ctx.applyReport(repFinal, { 'site02.example': serverLinks.slice(0, 4) });
+
+  // #toplist must immediately point to final/0
+  const topA = byId.toplist.querySelector('li[data-dom="site02.example"]').querySelector('a.tu');
+  if (!topA || topA.getAttribute('href') !== 'https://site02.example/final/0') {
+    console.error('#toplist kept stale link after swap:', topA && topA.getAttribute('href'));
+    process.exit(1);
+  }
+
+  // Reopen the group -> must refetch /api/domain-links and show final links
+  const prevFetches = fetches.length;
+  det.open = true; det.fire('toggle');
+  if (fetches.length <= prevFetches) {
+    console.error('reopening group after phase change did not refetch /api/domain-links');
+    process.exit(1);
+  }
+  return Promise.resolve().then(() => Promise.resolve()).then(() => {
+    const finHrefs = det._ulEl.querySelectorAll('a').map(a => a.href);
+    if (!finHrefs.some(u => u.includes('/final/23')) || finHrefs.some(u => u.includes('/mid/'))) {
+      console.error('reopened group showed stale links:', finHrefs.slice(0, 5));
+      process.exit(1);
+    }
+    verified = true;
+  });
+}).catch(err => { console.error(err); process.exit(1); });
 """)
 
 
