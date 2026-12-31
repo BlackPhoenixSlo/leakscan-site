@@ -67,7 +67,7 @@ function makeEl(tag, id) {
       const self = this;
       return {
         clearRect() {},
-        drawImage(im, dx, dy, dw, dh) { canvasDraws.push({ w: self.width, h: self.height, src: im.src, dw, dh }); },
+        drawImage(im, dx, dy, dw, dh) { canvasDraws.push({ w: self.width, h: self.height, src: im.src, dx, dy, dw, dh }); },
       };
     },
     toDataURL(mime) { return `data:${mime || 'image/webp'};base64,FIT_${this.width}x${this.height}`; },
@@ -173,10 +173,13 @@ const ctx = {
   clearTimeout: id => { if (id && timers[id - 1]) timers[id - 1].done = true; },
   setInterval: () => 0, clearInterval: () => {}, addEventListener: () => {},
   fetch: (u, opts) => {
-    fetchCalls.push({ url: String(u), accept: (opts && opts.headers && opts.headers.Accept) || '' });
-    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), blob: () => Promise.resolve({ url: String(u) }) });
+    const s = String(u);
+    fetchCalls.push({ url: s, accept: (opts && opts.headers && opts.headers.Accept) || '' });
+    if (s.includes('FAIL404')) return Promise.resolve({ ok: false, status: 404, blob: () => Promise.resolve(null) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), blob: () => Promise.resolve({ url: s }) });
   },
   createImageBitmap: (bl, opts) => {
+    if (bl && String(bl.url).includes('BADBMP')) return Promise.reject(new Error('decode failed'));
     const isHero = bl && String(bl.url).includes('HERO');
     const w = (opts && opts.resizeWidth) ? opts.resizeWidth : (isHero ? 220 : 360);
     const h = (opts && opts.resizeWidth) ? Math.round(w * 480 / 360) : (isHero ? 260 : 480);
@@ -259,6 +262,26 @@ if (byId.cardimg.src !== 'blob:card-test-9mb') fail('showCardPop did not set car
 byId.cardclose.onclick();
 if (byId.cardimg.src) fail('_hidePop did not clear cardimg.src: ' + byId.cardimg.src);
 if (!revoked.includes('blob:card-test-9mb')) fail('_hidePop did not revoke card blob URL: ' + JSON.stringify(revoked));
+
+// 5. HTTP 404 never triggers a second request via img.src; createImageBitmap failure still falls back cleanly; top crop matches object-position
+if (canvasDraws.some(d => d.dy !== 0)) fail('Blurred/hero preview must crop from top (dy=0): ' + JSON.stringify(canvasDraws));
+byId.reveal.checked = false;
+byId.reveal.dispatch('change', { target: byId.reveal });
+const im404 = makeEl('img');
+ctx._setBlur(im404, '/media?u=FAIL404&w=360');
+await flushMicro();
+if (im404.src) fail('HTTP 404 in _setBlur must not set img.src (would double-fetch): ' + im404.src);
+
+const imBadBmp = makeEl('img');
+ctx._setBlur(imBadBmp, '/media?u=BADBMP&w=360');
+await flushMicro();
+if (imBadBmp.src !== '/media?u=BADBMP&w=360') fail('createImageBitmap rejection in _setBlur must fall back to img.src: ' + imBadBmp.src);
+
+vm.runInContext(`_lastAssets = { gimages: [{ src: 'data:image/jpeg;base64,HERO_BADBMP', host: 'b.example' }], gallery: [] };`, ctx);
+ctx.renderHeroFaces();
+await flushMicro();
+const heroImgs = byId.herofaces.querySelectorAll('img');
+if (!heroImgs.some(im => im.src === 'data:image/jpeg;base64,HERO_BADBMP')) fail('createImageBitmap rejection in renderHeroFaces must fall back to req src');
 })().catch(e => { console.error(e); process.exit(1); });
 """
     r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],
