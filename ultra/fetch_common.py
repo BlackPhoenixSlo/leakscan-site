@@ -154,18 +154,24 @@ def page_title(html):
     return re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""
 
 
+def is_challenge_page(status, body=""):
+    title = page_title(body).lower()
+    if title and any(m in title for m in CHALLENGE_TITLES):
+        return True
+    if status and 200 <= status < 600:
+        low = (body or "").lower()
+        return len(body or "") < MIN_REAL_PAGE_BYTES and any(m in low for m in CHALLENGE_BODY)
+    return False
+
+
 def is_blocked(status, body=""):
     """True when the HOST REFUSED US. False when it answered — including 404 and a
     "not found" 200. A transport failure (status 0) is neither: it is a dead
     network, which callers already handle separately."""
-    title = page_title(body).lower()
-    if title and any(m in title for m in CHALLENGE_TITLES):
+    if is_challenge_page(status, body):
         return True
     if status in BLOCKING_STATUSES:
         return True
-    if status and 200 <= status < 300:
-        low = (body or "").lower()
-        return len(body or "") < MIN_REAL_PAGE_BYTES and any(m in low for m in CHALLENGE_BODY)
     return False
 
 

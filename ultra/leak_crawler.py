@@ -168,7 +168,7 @@ def fetch(url, timeout=15, retries=2, hdrs=None):
         status, final_url, body = fetch_common.http_get(
             url, timeout, extra_headers=hdrs, max_bytes=900000)
         _note_blocked(url, status, body)
-        if status in (429, 503) and attempt < retries:        # backoff on rate-limit
+        if status in (429, 503) and attempt < retries and not fetch_common.is_challenge_page(status, body):
             time.sleep(min(2.0 * (attempt + 1), 30))
             continue
         if status == 0 and attempt < retries:                 # timeout / reset — retry
@@ -265,7 +265,7 @@ def discover_slugs(domain, info, aliases, timeout, deadline=None):
                         cracked.add(stem(seg))
 
     # blind profile-variation probing — only for stems still uncracked, deduped + capped
-    if ptmpl:
+    if ptmpl and not (not cracked and host_blocked(domain)):
         cands, seen = [], set(slugs) | set(aliases)
         for a in aliases:
             st_a = stem(a)
