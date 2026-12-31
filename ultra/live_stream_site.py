@@ -1150,9 +1150,15 @@ class Hub:
 
     def set_assets(self, cat: dict):
         with self.cv:
+            old = self.assets or {}
+            sig_old = (len(old.get("gallery", ())), len(old.get("cse", ())), len(old.get("grids", ())),
+                       len(old.get("linkcards", ())), len(old.get("gimages", ())))
+            sig_new = (len(cat.get("gallery", ())), len(cat.get("cse", ())), len(cat.get("grids", ())),
+                       len(cat.get("linkcards", ())), len(cat.get("gimages", ())))
             self.assets = cat
-            self._ver += 1
-            self.cv.notify_all()
+            if sig_new != sig_old:
+                self._ver += 1
+                self.cv.notify_all()
 
     def set_status(self, s: str):
         with self.cv:
@@ -2410,11 +2416,27 @@ def producer_watch(hub: Hub, paths, poll: float, replay_fallback: str, rate: flo
         time.sleep(poll)
 
 
+def _safe_inline_json(obj) -> bytes:
+    """Serialize JSON safe to embed inside a <script type="application/json"> tag."""
+    return (json.dumps(obj, separators=(",", ":"))
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+            .encode("utf-8"))
+
+
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 def make_handler(page_html: bytes):
     page_html_gz = gzip.compress(page_html, compresslevel=6)
+    page_head, page_tail = page_html.split(b"<script>\n", 1)
+    page_body_tail, page_end = page_tail.rsplit(b"</body></html>", 1)
+    boot_pre = page_head + b'<script id="__init" type="application/json">'
+    boot_mid = b"</script>\n<script>\n" + page_body_tail
+    boot_tail_plain = b"</body></html>" + page_end
+    boot_assets_pre = b'<script id="__assets" type="application/json">'
+    boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
     _assets_ser_lock = threading.Lock()
     _assets_ser_cache = [None, b"{}", None]   # [id(assets), raw_bytes, gz_bytes]
+    _boot_lock = threading.Lock()
+    _boot_cache = {}   # (slug, seq, ver) -> (raw_bytes, gz_bytes)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2499,8 +2521,39 @@ def make_handler(page_html: bytes):
             # landing (/) and every shareable /s/<slug> serve the SAME page shell; the client reads
             # the slug from location.pathname and binds all its API calls to ?job=<slug>.
             is_share = path.startswith("/s/") and bool(SLUG_RE.match(path[3:]))
-            if path in ("/", "/index.html") or (is_share and _slug_known(path[3:])):
+            if path in ("/", "/index.html"):
                 self._send(200, "text/html; charset=utf-8", page_html, extra=set_cookie, pre_gz=page_html_gz)
+            elif is_share and _slug_known(path[3:]):
+                slug = path[3:]
+                sess = session_get(slug)
+                if sess is not None and not sess.scan.running:
+                    ver_box, assets_box = [], []
+                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
+                    ver = ver_box[0] if ver_box else 0
+                    key = (slug, snap["seq"], ver)
+                    with _boot_lock:
+                        hit = _boot_cache.get(key)
+                    if hit is None:
+                        snap["_ver"] = ver
+                        assets_full = assets_box[0] if assets_box else {}
+                        has_assets = any(assets_full.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
+                        if has_assets:
+                            # Stream lean snapshot before main <script> so counts/layout paint immediately,
+                            # then stream heavy assets (incl. base64 gimages) right after in the same response.
+                            snap["assets_streamed"] = True
+                            raw = (boot_pre + _safe_inline_json(snap) + boot_mid
+                                   + boot_assets_pre + _safe_inline_json(assets_full) + boot_assets_post)
+                        else:
+                            snap["assets"] = {}
+                            raw = boot_pre + _safe_inline_json(snap) + boot_mid + boot_tail_plain
+                        hit = (raw, gzip.compress(raw, compresslevel=5))
+                        with _boot_lock:
+                            if len(_boot_cache) >= 8:
+                                _boot_cache.clear()
+                            _boot_cache[key] = hit
+                    self._send(200, "text/html; charset=utf-8", hit[0], extra=set_cookie, pre_gz=hit[1])
+                else:
+                    self._send(200, "text/html; charset=utf-8", page_html, extra=set_cookie, pre_gz=page_html_gz)
             elif path.startswith("/s"):
                 # forgive a MISREAD /s/<slug> link — the thin second slash reads as l/1/I or drops
                 # out, so '.../s/zAbc…' arrives as '.../slzAbc…' or '.../szAbc…'. If it resolves to a
@@ -2849,20 +2902,34 @@ def make_handler(page_html: bytes):
                 self.send_header("Vary", "Accept-Encoding")
             self.end_headers()
             try:
-                # 1) hand the late joiner the lean count/report snapshot first so the UI paints
-                #    immediately, then stream the embedded asset catalog as a second event
-                ver_box = []
-                assets_box = []
-                snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
-                snap["assets_streamed"] = True
-                send_sse(b"event: snapshot\ndata: " + json.dumps(snap).encode("utf-8") + b"\n\n")
-                assets_init = assets_box[0] if assets_box else {}
-                has_assets = any(assets_init.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
-                send_sse(b"event: assets\ndata: "
-                         + (json.dumps(assets_init).encode("utf-8") if has_assets else b"{}")
-                         + b"\n\n")
-                last = snap["seq"]
-                last_ver = ver_box[0] if ver_box else 0
+                from urllib.parse import urlparse, parse_qs
+                q = parse_qs(urlparse(self.path).query)
+                skip_snap = (q.get("skip_snap") or [""])[0] == "1"
+                try:
+                    after_seq = int((q.get("after") or ["-1"])[0])
+                    after_ver = int((q.get("after_ver") or ["-1"])[0])
+                except ValueError:
+                    after_seq = after_ver = -1
+                with hub.cv:
+                    cur_seq, cur_ver = hub.seq, hub._ver
+                if skip_snap and cur_seq == after_seq and cur_ver == after_ver:
+                    send_sse(b": ok\n\n")
+                    last, last_ver = cur_seq, cur_ver
+                else:
+                    # 1) hand the late joiner the lean count/report snapshot first so the UI paints
+                    #    immediately, then stream the embedded asset catalog as a second event
+                    ver_box = []
+                    assets_box = []
+                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
+                    snap["assets_streamed"] = True
+                    send_sse(b"event: snapshot\ndata: " + json.dumps(snap).encode("utf-8") + b"\n\n")
+                    assets_init = assets_box[0] if assets_box else {}
+                    has_assets = any(assets_init.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
+                    send_sse(b"event: assets\ndata: "
+                             + (json.dumps(assets_init).encode("utf-8") if has_assets else b"{}")
+                             + b"\n\n")
+                    last = snap["seq"]
+                    last_ver = ver_box[0] if ver_box else 0
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
                 while True:
                     new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=10)
@@ -4920,7 +4987,8 @@ function initFeatures(s){
 
 let es=null;
 function onSnapshot(e){
-  const s=JSON.parse(e.data);
+  const fromInit=Boolean(e&&e._snap);
+  const s=fromInit?e._snap:JSON.parse(e.data);
   initFeatures(s);
   renderChips(s.report);                              // rebuild alias chips (applyReport also refreshes them)
   mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;
@@ -4946,9 +5014,10 @@ function onBatch(e){
   setStatus(state);                                  // set phase before rendering wall tiles
   events.forEach(ev=>{pushFeed(ev,true);pushWall(ev);});
 }
-function openStream(){                                // (re)bind the live report stream to the current job
+function openStream(skipSeq,skipVer){                 // (re)bind the live report stream to the current job
   if(es){try{es.close()}catch(e){}}
-  es=new EventSource(api('/api/stream'));
+  const p=(skipSeq!=null)?{skip_snap:'1',after:String(skipSeq),after_ver:String(skipVer||0)}:null;
+  es=new EventSource(api('/api/stream',p));
   es.addEventListener('snapshot',onSnapshot);
   es.addEventListener('assets',onAssets);
   es.addEventListener('batch',onBatch);
@@ -4957,7 +5026,23 @@ function openStream(){                                // (re)bind the live repor
 }
 if(JOB)showShare();
 wireExport();
-openStream();
+window.__bootAssets=function(){
+  const el=$('__assets');if(!el)return;
+  try{
+    const a=JSON.parse(el.textContent);el.remove();
+    _assetsReady=true;
+    if(a&&Object.keys(a).length)setTimeout(()=>applyAssets(a),0);else maybeReplay();
+  }catch(e){fetch(api('/api/assets')).then(r=>r.json()).then(applyAssets).catch(()=>{});}
+};
+const _initEl=$('__init');
+if(_initEl){
+  try{
+    const _initSnap=JSON.parse(_initEl.textContent);
+    _initEl.remove();
+    onSnapshot({_snap:_initSnap});
+    openStream(_initSnap.seq,_initSnap._ver||0);
+  }catch(e){openStream();}
+}else{openStream();}
 let _donePolls=0;
 setInterval(()=>{
   const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
