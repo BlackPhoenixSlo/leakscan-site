@@ -104,7 +104,7 @@ _LINKS_CACHE: "collections.OrderedDict" = collections.OrderedDict()
 def _file_sig(path: str):
     try:
         st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
         return None
 
@@ -852,6 +852,21 @@ except Exception:
 _thumb_cache: "collections.OrderedDict" = collections.OrderedDict()
 _thumb_lock = threading.Lock()
 _THUMB_CACHE_CAP = 512
+_THUMB_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_CACHE_ITEM_MAX_BYTES = 1 * 1024 * 1024
+
+
+def _bytes_cache_put(cache: "collections.OrderedDict", key, val, cap: int, max_bytes: int) -> None:
+    body = val[1] if val else None
+    if not body or len(body) > min(_CACHE_ITEM_MAX_BYTES, max_bytes):
+        return
+    cache[key] = val
+    cache.move_to_end(key)
+    total = sum(len(v[1]) for v in cache.values() if v and v[1])
+    while len(cache) > cap or total > max_bytes:
+        _, old = cache.popitem(last=False)
+        if old and old[1]:
+            total -= len(old[1])
 
 
 def asset_bytes(full: str, ext: str, width: int, accept_webp: bool = False):
@@ -891,10 +906,7 @@ def asset_bytes(full: str, ext: str, width: int, accept_webp: bool = False):
         with open(full, "rb") as fh:
             return CTYPE.get(ext, "application/octet-stream"), fh.read()
     with _thumb_lock:
-        _thumb_cache[key] = res
-        _thumb_cache.move_to_end(key)
-        while len(_thumb_cache) > _THUMB_CACHE_CAP:
-            _thumb_cache.popitem(last=False)
+        _bytes_cache_put(_thumb_cache, key, res, _THUMB_CACHE_CAP, _THUMB_CACHE_MAX_BYTES)
     return res
 
 
@@ -908,13 +920,14 @@ _MEDIA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 _media_cache: "collections.OrderedDict" = collections.OrderedDict()
 _media_lock = threading.Lock()
 _MEDIA_CACHE_CAP = 500
+_MEDIA_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _MEDIA_MAX_BYTES = 10_000_000
 
 
-def _thumb_from_bytes(data: bytes, ctype: str, width: int, accept_webp: bool = False):
-    """Downscale raw image bytes to `width`px WebP/JPEG (or pass through if Pillow/width absent)."""
+def _encode_thumb_bytes(data: bytes, ctype: str, width: int, accept_webp: bool = False):
+    """Return (ctype, bytes, ok_for_cache). Failed Pillow decodes fall back without caching."""
     if not width or not _HAVE_PIL:
-        return ctype or "application/octet-stream", data
+        return ctype or "application/octet-stream", data, True
     use_webp = bool(accept_webp and _HAVE_WEBP)
     try:
         from io import BytesIO
@@ -932,11 +945,17 @@ def _thumb_from_bytes(data: bytes, ctype: str, width: int, accept_webp: bool = F
             buf = BytesIO()
             if use_webp:
                 im.save(buf, "WEBP", quality=68, method=2)
-                return "image/webp", buf.getvalue()
+                return "image/webp", buf.getvalue(), True
             im.save(buf, "JPEG", quality=72, optimize=True)
-            return "image/jpeg", buf.getvalue()
+            return "image/jpeg", buf.getvalue(), True
     except Exception:
-        return ctype or "application/octet-stream", data
+        return ctype or "application/octet-stream", data, False
+
+
+def _thumb_from_bytes(data: bytes, ctype: str, width: int, accept_webp: bool = False):
+    """Downscale raw image bytes to `width`px WebP/JPEG (or pass through if Pillow/width absent)."""
+    ct, body, _ = _encode_thumb_bytes(data, ctype, width, accept_webp=accept_webp)
+    return ct, body
 
 
 def _blocked_media_host(host: str) -> bool:
@@ -993,6 +1012,7 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
             return hit
     import urllib.request
     res = (None, None)
+    cacheable = False
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": _MEDIA_UA, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
@@ -1001,14 +1021,13 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
             ctype = (r.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
             data = r.read(_MEDIA_MAX_BYTES + 1)
         if len(data) <= _MEDIA_MAX_BYTES and (not ctype or ctype.startswith("image/")):
-            res = _thumb_from_bytes(data, ctype or "image/jpeg", width, accept_webp=use_webp)
+            ct, body, cacheable = _encode_thumb_bytes(data, ctype or "image/jpeg", width, accept_webp=use_webp)
+            res = (ct, body)
     except Exception:
         res = (None, None)
-    with _media_lock:
-        _media_cache[key] = res
-        _media_cache.move_to_end(key)
-        while len(_media_cache) > _MEDIA_CACHE_CAP:
-            _media_cache.popitem(last=False)
+    if cacheable and res[1]:
+        with _media_lock:
+            _bytes_cache_put(_media_cache, key, res, _MEDIA_CACHE_CAP, _MEDIA_CACHE_MAX_BYTES)
     return res
 
 
@@ -3878,7 +3897,7 @@ def make_handler(page_html: bytes):
             accept_webp = bool(width and _HAVE_WEBP and "image/webp" in (self.headers.get("Accept") or "").lower())
             fmt_tag = "w" if accept_webp else "j"
             sig = _file_sig(full)
-            etag = f'"{sig[0]:x}-{sig[1]:x}-{width}-{fmt_tag}"' if sig else None
+            etag = f'"{sig[0]:x}-{sig[1]:x}-{sig[2]:x}-{width}-{fmt_tag}"' if sig else None
             base_hdrs = {"Cache-Control": "public, max-age=3600"}
             if width:
                 base_hdrs["Vary"] = "Accept"
