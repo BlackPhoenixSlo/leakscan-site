@@ -370,3 +370,28 @@ Promise.resolve().then(() => Promise.resolve()).then(() => {
   }
 }).catch(e => { console.error(e); process.exit(1); });
 """)
+
+
+def test_export_list_of_the_old_report_never_lands_in_the_new_one():
+    """Fails without the guard: a slow /api/links answer fills #exportbox after the next scan started, and the button stays 'loading…'."""
+    _run_node(_HARNESS + r"""
+let answer;
+ctx.fetch = url => String(url).includes('/api/links') ? new Promise(res => { answer = res; }) : Promise.resolve({ ok: true, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
+const flush = () => ctx._flushNow();
+ctx.loadExport(); flush();
+if (byId.exportload.textContent !== 'loading…') { console.error('button:', byId.exportload.textContent); process.exit(1); }
+byId.wallcount.textContent = '20 shown';
+const slow = []; ctx.Image = function () { const im = makeEl('img'); im.complete = false; slow.push(im); return im; };
+ctx.setPhase('scanning'); ctx.pushWall({ domain: 'old.example', url: 'https://old.example/old.jpg', kind: 'image' });
+for (const [id, t] of [...activeTimeouts.entries()]) if (t.ms === 0) { activeTimeouts.delete(id); t.fn(); }
+if (slow.length !== 1 || !slow[0].src) { console.error('no wall image'); process.exit(1); }
+ctx.resetReportTiles(); ctx.setPhase('scanning'); ctx._schedCommit(); flush();
+if (slow[0].src !== '') { console.error('old wall image still loading'); process.exit(1); }
+answer({ text: () => Promise.resolve('https://old.example/janedoee/1\n') });
+setImmediate(() => {
+  flush();
+  if (String(byId.exportbox.value || '').includes('old.example')) { console.error('old links in the new report'); process.exit(1); }
+  if (byId.exportload.textContent === 'loading…' || byId.exportload.disabled) { console.error('button stuck'); process.exit(1); }
+  if (byId.wallcount.textContent !== '0 shown') { console.error('wall count of the old report:', byId.wallcount.textContent); process.exit(1); }
+});
+""")

@@ -5230,7 +5230,7 @@ let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,
 const _scanTimers=[];
 function _scanT(f,m){const i=setTimeout(f,m);_scanTimers.push(i);return i;}
 const odo={},_odoA={},_inV={},lastScan={running:false,handle:'',status:'',progress:''},_ld={},U=window.__U;
-let _frOn=false,_frRaf=0,_pSt=null,_pAst=null,_wSS=false,_wGD=false,_pPulse=null,_pTst=null,_pExp=null,_visIO=null,_tileIO=null,_panIO=null,_fitCv=null,_cardUrl='';
+let _frOn=false,_frRaf=0,_pSt=null,_pAst=null,_wSS=false,_wGD=false,_pPulse=null,_pTst=null,_pExp=null,_visIO=null,_tileIO=null,_panIO=null,_fitCv=null,_cardUrl='',_scanAC=typeof AbortController==='function'?new AbortController():null;
 const _imgC=new Map();
 function _syncVis(){D.body.classList.toggle('tab-hidden',Boolean(D.hidden));}
 function _initVis(){
@@ -5461,7 +5461,7 @@ function _fullSrc(u){
 }
 async function _bmpBlur(u,sz,q){
   let v=!sz&&_imgC.get(u);if(v&&v.b)return v.b;
-  const g=_sGen,r=await fetch(u,{headers:{Accept:'image/webp,*/*'}});if(!r.ok)throw 1;
+  const g=_sGen,r=await fetch(u,_scanAC?{headers:{Accept:'image/webp,*/*'},signal:_scanAC.signal}:{headers:{Accept:'image/webp,*/*'}});if(!r.ok)throw 1;
   const bl=await r.blob();if(_sGen!==g)throw 1;
   let o;v={bl:u[0]==='d'?0:bl};
   if(!sz){if(_imgC.size>=240){const k=_imgC.keys().next().value;_revU(_imgC.get(k).o);_imgC.delete(k);}_imgC.set(u,v);}
@@ -6051,6 +6051,7 @@ function _topReplay(arm){
     }
   }
 }
+let _wallIn=[];   // still loading: stopped at the next scan, or they hold the browser's few connections and the new images come late
 function pumpWall(){
   const off=()=>((PHASE!=='scanning'&&!REPLAY)||!_wallQ.length||(PHASE!=='scanning'&&D.hidden));
   if(_wallPump||off())return;
@@ -6075,7 +6076,7 @@ function pumpWall(){
         const el=ce('img');el.decoding='async';el.dataset.full=u;el.src=_isRev()?_fullSrc(u):src;
         addWallImg(ev,el,u);if(PHASE!=='scanning')_topReplay(1);}};
       if(!_isRev()&&_hasCv())_bmpBlur(u).then(onOk,onFail);
-      else{const im=new Image();im.decoding='async';im.onload=()=>onOk(u);im.onerror=onFail;im.src=u;}
+      else{const im=new Image();im.decoding='async';im.onload=()=>onOk(u);im.onerror=onFail;im.src=u;_wallIn=_wallIn.filter(x=>!x.complete);_wallIn.push(im);}
     }
     if(PHASE!=='scanning')_topReplay(0);
     if(PHASE!=='scanning'||_wallQ.length>40)delay=Math.min(delay,45);
@@ -6280,9 +6281,9 @@ async function sendMailLinks(){
   }catch(e){$('mailmsg').textContent='✗ failed'}
   $('mailbtn').disabled=false;
 }
-async function loadExport(){_pExp={busy:true};_schedCommit();let t='';
-  try{t=await (await fetch(api('/api/links'))).text();_pExp={busy:false,t};_schedCommit();}
-  catch(e){_pExp={busy:false};_schedCommit();toast('Load failed');}
+async function loadExport(){const g=_sGen;_pExp={busy:true};_schedCommit();let t='';
+  try{t=await (await fetch(api('/api/links'))).text();if(_sGen!==g)return '';_pExp={busy:false,t};_schedCommit();}
+  catch(e){if(_sGen!==g)return '';_pExp={busy:false};_schedCommit();toast('Load failed');}
   return t;}
 async function copyExportLinks(){let t=$('exportbox').value;if(!t)t=await loadExport();
   if(t){try{await navigator.clipboard.writeText(t);toast('Copied the full collected-links list');}
@@ -6403,7 +6404,7 @@ function _wireCancel(){const cx=$('scancancel');if(cx){cx.textContent='■ Cance
 _wireCancel();
 function openScan(){document.body.classList.add('scanopen');$('scanpanel').scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>$('scanhandle').focus(),250)}
 function resetReportTiles(){
-  ++_sGen;
+  ++_sGen;if(_scanAC){_scanAC.abort();_scanAC=new AbortController();}_wallIn.forEach(im=>{if(!im.complete)im.src='';});_wallIn=[];
   _scanTimers.forEach(clearTimeout);_scanTimers.length=0;
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearTimeout(_wallPump);_wallPump=null;}if(_tileIO)_tileIO.disconnect();if(_panIO)_panIO.disconnect();_imgC.forEach(v=>_revU(v.o));_imgC.clear();$('livewall').innerHTML='';
   if(_ssTimer){clearTimeout(_ssTimer);_ssTimer=null;}
@@ -6414,7 +6415,7 @@ function resetReportTiles(){
   if(typeof mileIdx!=='undefined')mileIdx=0;
   _grpMap.forEach(r=>{if(r&&r.det&&r.det._retryT){clearTimeout(r.det._retryT);r.det._retryT=null;}});
   _barMap.clear();_grpMap.clear();_topMap.clear();_barsSig='';_grpSig='';_topSig='';_galsoSig='';_megaSig='';_progSig='';_wallCnt=-1;
-  _pSt=null;_pAst=null;_pEnd=null;_pTst=null;_pExp=null;_pFeed.length=0;_pWall.length=0;_pShot.length=0;_pLog.length=0;_pLogR=null;_pScM=null;_wSS=false;_wGD=false;_pPulse=null;_pMile=null;_gdeepRows=null;_gdeepNext=0;_gdeepNP=0;_gdeepH='';_gdeepRep=null;
+  _pSt=null;_pAst=null;_pEnd=null;_pTst=null;_pExp={busy:false};_pFeed.length=0;_pWall.length=0;_pShot.length=0;_pLog.length=0;_pLogR=null;_pScM=null;_wSS=false;_wGD=false;_pPulse=null;_pMile=null;_gdeepRows=null;_gdeepNext=0;_gdeepNP=0;_gdeepH='';_gdeepRep=null;
   renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_wallAt=0;_replayDone=[];_replayNext=0;_replayRest=[];_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
   _revU(_cardUrl);_cardUrl='';
   if($('cardpop')&&$('cardpop').classList)$('cardpop').classList.remove('show');
@@ -6427,7 +6428,7 @@ function resetReportTiles(){
   ['gsearchsec','galsosec','megasec'].forEach(id=>{const e=$(id);if(e)e.hidden=true;});
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
-  $('shotpill').textContent='0 captured';$('exportbox').value='';$('exportpill').textContent='0 links';
+  $('shotpill').textContent='0 captured';$('exportbox').value='';$('exportpill').textContent='0 links';$('wallcount').textContent='0 shown';$('mailmsg').textContent='';
   _wireCancel();
 }
 function maybeAutoSaveCard(done){_flushNow();   // hidden tab: the final numbers still wait for a frame
