@@ -2051,7 +2051,8 @@ _MEGA_SLOTS = threading.BoundedSemaphore(4)
 _MEGA_INFLIGHT: set = set()
 _MEGA_INFLIGHT_LOCK = threading.Lock()
 _SIDECAR_CACHE: "collections.OrderedDict" = collections.OrderedDict()  # fname -> ((mtime_ns, size), parsed_item)
-_SESS_DIR_SIG_CACHE = [None, ()]                                       # [dir_sig, disk_tuple]
+_SESS_DIR_SIG_CACHE = [None, (), {}]                                   # [dir_sig, disk_tuple, disk_items_by_slug]
+_SESS_CACHE_LOCK = threading.Lock()
 _SESS_DISK_GEN = 0
 _EVICTED: "collections.OrderedDict" = collections.OrderedDict()        # slug -> (evicted at, total, finished ScanJob or None)
 _ALLOC_TRIM_FN = None
@@ -2165,7 +2166,7 @@ def _persist_session(sess):
             json.dump({"slug": sess.slug, "handle": sess.handle, "aliases": sess.aliases,
                        "prefix": sess.prefix, "created": sess.created}, fh)
         os.replace(tmp, path)
-        with _CACHE_LOCK:
+        with _SESS_CACHE_LOCK:
             _SESS_DISK_GEN += 1
     except Exception:
         if tmp:
@@ -2210,50 +2211,17 @@ def _recover_slug(path: str):
     return None
 
 
-def _sessions_sig():
-    """Cheap change signature for /api/sessions (1 dir stat on steady disk, 0 file opens)."""
+def _disk_sessions():
+    """Cached (disk_sig_tuple, {slug: item_dict}) for SESS_DIR (1 dir stat when steady, 0 scandir/opens)."""
     try:
         st_dir = os.stat(SESS_DIR)
-        dir_sig = (SESS_DIR, _SESS_DISK_GEN, st_dir.st_mtime_ns, st_dir.st_ctime_ns)
+        dir_sig = (SESS_DIR, _SESS_DISK_GEN, st_dir.st_mtime_ns, st_dir.st_ctime_ns, st_dir.st_size)
     except OSError:
-        dir_sig = (SESS_DIR, _SESS_DISK_GEN, None, None)
-    with _CACHE_LOCK:
-        cached_disk = _SESS_DIR_SIG_CACHE[1] if _SESS_DIR_SIG_CACHE[0] == dir_sig else None
-    if cached_disk is None:
-        disk = []
-        try:
-            with os.scandir(SESS_DIR) as it:
-                for e in it:
-                    if e.name.endswith(".json"):
-                        try:
-                            st = e.stat()
-                            disk.append((e.name, st.st_mtime_ns, st.st_size))
-                        except OSError:
-                            pass
-        except OSError:
-            pass
-        disk.sort()
-        cached_disk = tuple(disk)
-        with _CACHE_LOCK:
-            _SESS_DIR_SIG_CACHE[:] = [dir_sig, cached_disk]
-    live = []
-    with SESSIONS_LOCK:
-        for slug, sess in sorted(SESSIONS.items()):
-            sc = sess.scan
-            live.append((
-                slug, sess.handle, sess.prefix, sess.created,
-                bool(sc and sc.running), getattr(sc, "phase", ""),
-                getattr(sc, "status", ""), getattr(sess.hub, "total", None),
-                getattr(sess, "viewers", 0),
-            ))
-        kept = tuple((s, v[1]) for s, v in _EVICTED.items())
-    return (cached_disk, tuple(live), kept)
-
-
-def _sessions_list() -> list:
-    """Every scan this server knows about — the live (in-memory) ones AND the on-disk sidecars that
-    survive a restart — tagged running / queued / done, for the public 'Live scans on this server'
-    panel. In-memory state wins (authoritative for the live scans); disk-only slugs are history."""
+        dir_sig = (SESS_DIR, _SESS_DISK_GEN, None, None, None)
+    with _SESS_CACHE_LOCK:
+        if len(_SESS_DIR_SIG_CACHE) == 3 and _SESS_DIR_SIG_CACHE[0] == dir_sig:
+            return _SESS_DIR_SIG_CACHE[1], _SESS_DIR_SIG_CACHE[2]
+    disk = []
     items = {}
     seen_files = set()
     try:
@@ -2268,12 +2236,13 @@ def _sessions_list() -> list:
             sig = (st.st_mtime_ns, st.st_size)
         except OSError:
             continue
-        with _CACHE_LOCK:
+        disk.append((e.name, st.st_mtime_ns, st.st_size))
+        with _SESS_CACHE_LOCK:
             cached = _SIDECAR_CACHE.get(e.name)
             if cached is not None:
                 _SIDECAR_CACHE.move_to_end(e.name)
         if cached is not None and cached[0] == sig:
-            item = dict(cached[1])
+            item = cached[1]
         else:
             try:
                 with open(e.path, encoding="utf-8") as fh:
@@ -2285,16 +2254,63 @@ def _sessions_list() -> list:
                     "prefix": os.path.basename(d.get("prefix") or ""),
                     "created": d.get("created") or 0.0,
                     "state": "done", "status": "", "total": None, "viewers": 0}
-            with _CACHE_LOCK:
-                _SIDECAR_CACHE[e.name] = (sig, dict(item))
+            with _SESS_CACHE_LOCK:
+                _SIDECAR_CACHE[e.name] = (sig, item)
                 _SIDECAR_CACHE.move_to_end(e.name)
                 while len(_SIDECAR_CACHE) > 2048:
                     _SIDECAR_CACHE.popitem(last=False)
         items[item["slug"]] = item
-    with _CACHE_LOCK:
+    disk.sort()
+    disk_t = tuple(disk)
+    with _SESS_CACHE_LOCK:
         for k in list(_SIDECAR_CACHE):
             if k not in seen_files:
                 del _SIDECAR_CACHE[k]
+        _SESS_DIR_SIG_CACHE[:] = [dir_sig, disk_t, items]
+    return disk_t, items
+
+
+def _sessions_sig():
+    """Cheap change signature for /api/sessions (unchanged across idle eviction/reload -> cache hits)."""
+    disk_t, disk_items = _disk_sessions()
+    overlay = {}
+    with SESSIONS_LOCK:
+        deleting = tuple(sorted(_DELETING))
+        del_set = set(deleting)
+        for slug, sess in SESSIONS.items():
+            if slug in del_set:
+                continue
+            sc = sess.scan
+            running = bool(sc and sc.running)
+            phase = (getattr(sc, "phase", "") or "")
+            state = "queued" if (running and phase == "queued") else ("running" if running else "done")
+            overlay[slug] = (
+                clean_handle(sess.handle) or "?",
+                os.path.basename(sess.prefix or ""),
+                getattr(sess, "created", 0.0),
+                state,
+                (getattr(sc, "status", "") or "")[:140],
+                getattr(sess.hub, "total", None),
+                getattr(sess, "viewers", 0),
+            )
+        for slug, (_, total, scan) in _EVICTED.items():
+            if slug in overlay or slug in del_set:
+                continue
+            base = disk_items.get(slug)
+            if base is not None:
+                overlay[slug] = (
+                    base["handle"], base["prefix"], base["created"],
+                    "done", (scan.status if scan else "idle")[:140], total, 0,
+                )
+    return (disk_t, deleting, tuple(sorted(overlay.items())))
+
+
+def _sessions_list() -> list:
+    """Every scan this server knows about — the live (in-memory) ones AND the on-disk sidecars that
+    survive a restart — tagged running / queued / done, for the public 'Live scans on this server'
+    panel. In-memory state wins (authoritative for the live scans); disk-only slugs are history."""
+    _, disk_items = _disk_sessions()
+    items = {slug: dict(it) for slug, it in disk_items.items()}
     with SESSIONS_LOCK:
         for slug in _DELETING:
             items.pop(slug, None)
@@ -2358,7 +2374,7 @@ def _delete_session_now(slug: str):
     global _SESS_DISK_GEN
     try:
         os.remove(os.path.join(SESS_DIR, slug + ".json"))
-        with _CACHE_LOCK:
+        with _SESS_CACHE_LOCK:
             _SESS_DISK_GEN += 1
     except FileNotFoundError:
         pass

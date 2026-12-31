@@ -283,6 +283,37 @@ def test_sidecar_cache_zero_reopens_and_wall_cache_cleared(tmp_path, monkeypatch
     assert sess.hub._wall_keep_cache == {}
 
 
+def test_sessions_sig_stable_across_idle_eviction_reload_and_zero_scandir(tmp_path, monkeypatch):
+    """Fails on unoptimized #240: evicting/reloading idle reports churns _sessions_sig and re-scans SESS_DIR."""
+    L = _load_ultra()
+    _tmp_app(L, tmp_path, monkeypatch, cap=3)
+    monkeypatch.setattr(L, "_SIDECAR_CACHE", collections.OrderedDict())
+    monkeypatch.setattr(L, "_SESS_DIR_SIG_CACHE", [None, (), {}])
+
+    slugs = [_seed_done_report(tmp_path, i)[0] for i in range(1, 10)]
+    # Open all reports once so every slug has its known total in SESSIONS or _EVICTED
+    for s in slugs:
+        L.session_get(s)
+    sig_before = L._sessions_sig()
+    rows_before = L._sessions_list()
+
+    # Re-opening evicted slugs churns LRU between SESSIONS and _EVICTED without changing visible output
+    scandirs = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path="."):
+        if str(path) == str(tmp_path / ".live_sessions"):
+            scandirs.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+    for s in slugs[:4]:
+        L.session_get(s)
+    assert L._sessions_sig() == sig_before, "_sessions_sig changed on idle eviction/reload"
+    assert L._sessions_list() == rows_before
+    assert scandirs == [], f"_sessions_list/_sessions_sig re-scanned steady SESS_DIR: {len(scandirs)}"
+
+
 def _tmp_app(L, tmp_path, monkeypatch, cap=2):
     monkeypatch.setattr(L, "HERE", str(tmp_path))
     monkeypatch.setattr(L, "SESS_DIR", str(tmp_path / ".live_sessions"))
