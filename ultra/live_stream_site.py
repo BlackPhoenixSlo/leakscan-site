@@ -2897,6 +2897,7 @@ def make_handler(page_html: bytes):
 PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Live leak report</title>
+<script>if(/^\/s\//.test(location.pathname))document.documentElement.classList.add('is-report');</script>
 <style>
 :root{--bg:#0f1020;--bg2:#171833;--card:#1c1e3d;--card2:#24264a;--tx:#eef0ff;--mut:#a3a7c9;
 --acc:#7c5cff;--acc2:#38d9c7;--ok:#38d98a;--warn:#f5b74e;--bad:#ff6b6b;--line:#2c2e57;--r:16px}
@@ -2956,7 +2957,9 @@ body.revealed .herofaces .hf img{filter:none}
 .herofaces .hfmore{width:52px;height:52px;border-radius:50%;margin-left:-14px;border:2px solid var(--bg);
   background:var(--card2);color:var(--mut);display:flex;align-items:center;justify-content:center;
   font:700 14px -apple-system,system-ui,sans-serif;box-shadow:0 3px 10px rgba(0,0,0,.4);flex:0 0 auto}
-.chips{display:flex;flex-wrap:wrap;gap:7px;justify-content:center;margin:0 auto 6px;max-width:680px}
+.chips{display:flex;flex-wrap:wrap;gap:7px;justify-content:center;margin:0 auto 6px;max-width:680px;min-height:28px}
+html.is-report #sessionssec{display:none}
+#gsearchsec,#galsosec,#linksec,#exportsec{content-visibility:auto;contain-intrinsic-size:auto 500px}
 .chip2{background:var(--card);border:1px solid var(--line);color:#c7cbf0;padding:4px 11px;border-radius:999px;font-size:12.5px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:13px;margin:22px 0}
 .stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:15px 17px}
@@ -3633,7 +3636,7 @@ document.addEventListener('click',e=>{
 });
 
 const odo={};
-function setNum(id,target){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur){el.textContent=fmt(target);return}
+function setNum(id,target,instant){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur||instant){odo[id]=target;el.textContent=fmt(target);return}
   odo[id]=target;const from=cur,t0=performance.now(),dur=800;
   (function step(t){const k=Math.max(0,Math.min(1,(t-t0)/dur));el.textContent=fmt(from+(target-from)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(performance.now());}
 
@@ -3641,12 +3644,12 @@ function setNum(id,target){const el=$(id);if(!el)return;const cur=odo[id]||0;if(
 $('reveal').addEventListener('change',e=>document.body.classList.toggle('revealed',e.target.checked));
 const MILES=[100,500,1000,2500,5000,10000,25000,50000];let mileIdx=0;
 function checkMile(t){while(mileIdx<MILES.length&&t>=MILES[mileIdx]){const m=MILES[mileIdx++],el=$('mile');
-  el.textContent='🚨 '+fmt(m)+' leaks detected';el.classList.remove('show');void el.offsetWidth;el.classList.add('show');}}
+  el.textContent='🚨 '+fmt(m)+' leaks detected';el.classList.remove('show');requestAnimationFrame(()=>el.classList.add('show'));}}
 
 /* domain map for screenshot counts */
 let domCount={};
 function renderBars(domains){
-  const wrap=$('bars');const max=domains.length?domains[0].n:1;
+  const wrap=$('bars');if(!wrap)return;const max=domains.length?domains[0].n:1;
   // LOG scale for the bar LENGTH — when one site dwarfs the rest (fapello 2,000 vs others 200 / 20)
   // a linear bar makes every small site a 1% sliver. Log keeps them all visible; the label still
   // shows the true count. width = log(n+1)/log(max+1), so the biggest = 100%, a 10x-smaller site
@@ -3656,15 +3659,24 @@ function renderBars(domains){
   const keepD=new Set(domains.slice(0,22).map(d=>d.domain));
   [...wrap.children].forEach(c=>{if(c.dataset&&c.dataset.d&&!keepD.has(c.dataset.d))c.remove();});
   const seen={};[...wrap.children].forEach(c=>seen[c.dataset.d]=c);
-  domains.slice(0,22).forEach(d=>{
+  const top22=domains.slice(0,22);
+  const frag=document.createDocumentFragment?document.createDocumentFragment():null;
+  top22.forEach(d=>{
     let el=seen[d.domain];
-    if(!el){el=document.createElement('div');el.className='bar';el.dataset.d=d.domain;
-      el.innerHTML=`<span class=bl>${d.domain}</span><span class=bt><i></i></span><span class=bv><b>${fmt(d.n)}</b> files</span>`;
-      wrap.appendChild(el);}
-    el.querySelector('.bt>i').style.width=barW(d.n)+'%';
-    el.querySelector('.bv').innerHTML=`<b>${fmt(d.n)}</b> files`;
+    const w=barW(d.n)+'%',lbl=fmt(d.n);
+    if(!el){el=document.createElement('div');el.className='bar';el.dataset.d=d.domain;el.dataset.n=String(d.n);
+      el.innerHTML=`<span class=bl>${d.domain}</span><span class=bt><i style="width:${w}"></i></span><span class=bv><b>${lbl}</b> files</span>`;
+      if(frag)frag.appendChild(el);else wrap.appendChild(el);}
+    else{
+      const bi=el.querySelector('.bt>i');if(bi&&bi.style.width!==w)bi.style.width=w;
+      if(el.dataset.n!==String(d.n)){el.dataset.n=String(d.n);el.querySelector('.bv').innerHTML=`<b>${lbl}</b> files`;}
+    }
   });
-  [...wrap.children].sort((a,b)=>(+b.querySelector('.bv b').textContent.replace(/,/g,''))-(+a.querySelector('.bv b').textContent.replace(/,/g,''))).forEach(n=>wrap.appendChild(n));
+  if(frag&&frag.childNodes.length)wrap.appendChild(frag);
+  const kids=[...wrap.children];
+  let sorted=true;
+  for(let i=1;i<kids.length;i++){if((+kids[i-1].dataset.n||0)<(+kids[i].dataset.n||0)){sorted=false;break;}}
+  if(!sorted){kids.sort((a,b)=>(+b.dataset.n||0)-(+a.dataset.n||0)).forEach(n=>wrap.appendChild(n));}
 }
 function domFilesFor(dom){ // match gallery domain to a report domain (exact or suffix)
   if(domCount[dom]!=null)return domCount[dom];
@@ -3743,7 +3755,7 @@ function evidenceTiles(max){
     if(m.src&&!seen.has(m.src)){seen.add(m.src);out.push({src:m.src,host:m.host||''});}
   });
   ((_lastAssets&&_lastAssets.gallery)||[]).forEach(function(g){
-    const s=g.src?asset(g.src,300):'';
+    const s=g.src?asset(g.src,520):'';
     if(s&&!seen.has(s)){seen.add(s);out.push({src:s,host:g.domain||''});}
   });
   return out.slice(0,max);
@@ -3797,13 +3809,11 @@ function applyAssets(assets){
   if(gsec)gsec.hidden=!evidenceTiles(1).length;         // show only when we have REAL de-duped images
   renderHeroFaces();                                    // overlapping thumbnail stack under the hero title
   if(gal.length)renderShots(gal);
+  maybeReplay();                                        // Stage 1: instant 20-tile reliable wall batch; Stage 2 once /api/replay-media lands
   setTimeout(()=>{
     if(_lastAssets!==assets)return;
-    renderSiteShotGrids();                              // generated Google-Images screenshots LEAD the section
-    setTimeout(()=>{
-      if(_lastAssets!==assets)return;
-      maybeReplay();                                    // opened a finished report → flood the wall + fill panels
-    },0);
+    renderSiteShotGrids();
+    setTimeout(()=>{if(_lastAssets===assets)renderGoogleDeep();},0);
   },0);
 }
 
@@ -3878,7 +3888,7 @@ function renderCseShots(strip){
 function cseToWall(tiles){
   if(PHASE!=='scanning')return;
   (tiles||cseTiles()).slice(0,12).forEach(t=>{
-    const k='cse:'+(t.src||'').slice(0,80);
+    const k='cse:'+t.src;
     if(!t.src||wallSeen.has(k))return;wallSeen.add(k);
     const im=new Image();im.decoding='async';
     im.onload=()=>{if(PHASE!=='scanning')return;
@@ -3890,55 +3900,49 @@ function cseToWall(tiles){
     im.src=t.src;
   });
 }
+let _ssChunkTimer=null;
 function renderSiteShotGrids(){
   const strip=$('siteshotgrids');if(!strip)return;
   const _before=strip.children.length;                 // detect NEW panels this pass → snap focus left
   renderCseShots(strip);                               // #3: lead/anchor with real CSE captures
-  // POOL = the filtered live-wall leak images ONLY (fed by pushWall). We deliberately do NOT fold in
-  // the CSE Google-Images thumbnails here: those are Google's indexed thumbs and are polluted with
-  // site logos / mascots / "join now" ad cards / text banners we can't skin-vet live. The wall images
-  // are the real, de-duped, junk-filtered leaked photos.
+  if(strip.children.length>_before){
+    strip.hidden=false;enableDrag(strip);strip.scrollLeft=0;
+    if(!renderedShots.size)$('shotpill').textContent=strip.querySelectorAll('.gspanel').length+' generated';
+    if(_ssPool.length>=SS_PER&&!_ssChunkTimer)_ssChunkTimer=setTimeout(()=>{_ssChunkTimer=null;renderSiteShotGrids();},0);
+    return;
+  }
   const handle=(_lastRep&&_lastRep.handle)||'';
   const total=(_lastRep&&_lastRep.google_total)?fmt(_lastRep.google_total)
               :fmt(((_lastRep&&_lastRep.domains)||[]).length);
-  // #5: ONE panel per DOMAIN — the search query names that domain ("<handle> fapelloleaks") and every
-  // tile in it comes from that same domain, so the keyword matches the source shown under each image.
-  // need at least a full screen's worth of images in the pool before building panels, so every panel
-  // can be padded to the SAME phone-screen height (no short, half-empty panels).
-  if(_ssPool.length<SS_PER){if(strip.querySelector('.gspanel')){strip.hidden=false;if(strip.children.length>_before)strip.scrollLeft=0;}return;}
+  if(_ssPool.length<SS_PER){if(strip.querySelector('.gspanel')){strip.hidden=false;}return;}
   const byHost={};
   _ssPool.forEach(t=>{const h=(t.host||'').replace(/^www\./,'');if(!h)return;(byHost[h]=byHost[h]||[]).push(t);});
-  // Reliable aggregators that consistently host the REAL creator — each is GUARANTEED its own per-domain
-  // panel (never squeezed out by the panel cap) because their images are trustworthy; junk / other-creator
-  // hosts fill only the leftover slots. Kept in sync with build_google_shots.PREFERRED_DOMAINS.
   const PREF_DOMS=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','nudogram.com','leakgallery.com','thefappening.plus','fapeza.com','fapexy.com'];
   const _reg=h=>{const p=(h||'').replace(/^www\./,'').split('.');return p.length>=2?p.slice(-2).join('.'):(h||'');};
   const _prefIx=h=>PREF_DOMS.indexOf(_reg(h));
-  // a domain is ready once it has enough real leaks for a believable panel and isn't already built
   const _ready=h=>byHost[h] && byHost[h].length>=SS_MIN && !strip.querySelector('.gspanel[data-host="'+CSS.escape(h)+'"]');
   const prefQ=Object.keys(byHost).filter(h=>_prefIx(h)>=0&&_ready(h)).sort((a,b)=>_prefIx(a)-_prefIx(b));
   const restQ=Object.keys(byHost).filter(h=>_prefIx(h)<0&&_ready(h)).sort((a,b)=>byHost[b].length-byHost[a].length);
   let have=strip.querySelectorAll('.gspanel:not(.cseshot)').length;
   const room=Math.max(0,SS_MAXPANELS-have);
-  // reserve one slot per ready reliable domain; the rest split what's left. Reliable domains render LAST
-  // so (with left-prepend) they land leftmost = most visible.
   const order=restQ.slice(0,Math.max(0,room-prefQ.length)).concat(prefQ);
-  order.forEach(h=>{
+  const batch=order.slice(0,1);
+  batch.forEach(h=>{
     const own=byHost[h];
-    const q=handle+' '+h.split('.')[0];                // keyword domain === most tiles' domain
-    // this domain's tiles FIRST (so the query matches most), padded from the rest of the pool to fill the screen
+    const q=handle+' '+h.split('.')[0];
     const tiles=fillPanel(own,_ssPool.filter(t=>((t.host||'').replace(/^www\./,''))!==h));
     const div=document.createElement('div');
     div.innerHTML=gMasonryPanel(q,tiles,total,handle);
     const p=div.firstElementChild;p.setAttribute('data-host',h);
     if(document.body.classList.contains('revealed'))p.classList.add('revealed');
-    strip.insertBefore(p,strip.firstChild);             // NEW panels start on the LEFT; older shift right
+    strip.insertBefore(p,strip.firstChild);
     have++;
   });
+  if(order.length>batch.length&&!_ssChunkTimer){
+    _ssChunkTimer=setTimeout(()=>{_ssChunkTimer=null;renderSiteShotGrids();},0);
+  }
   if(strip.querySelector('.gspanel')){strip.hidden=false;enableDrag(strip);}
   else{strip.hidden=true;return;}
-  // a NEW panel prepended on the left → snap the strip fully left so the freshest capture is in view
-  // (only when something was actually added, so a user's manual drag isn't yanked back every refresh).
   if(strip.children.length>_before)strip.scrollLeft=0;
   if(!renderedShots.size)$('shotpill').textContent=strip.querySelectorAll('.gspanel').length+' generated';
 }
@@ -4032,30 +4036,35 @@ function orgRows(rep){
     push(u,dom,handle+' leaks — '+dom,d.n,'@'+handle+"'s leaked content indexed on "+dom+' — '+fmt(d.n||0)+' files …')});
   return out;
 }
+let _gdeepSig='',_gdeepGen=0;
 function renderGoogleDeep(){
   const box=$('gsearchsec'),strip=$('gstrip');if(!box||!strip||!_lastRep)return;
   const rep=_lastRep,handle=rep.handle||'';
-  // LINKS ONLY — the Google search-results section shows the leak result URLs as text SERP panels
-  // (no image grids; the imagery lives in Site screenshots). One panel per 7 confirmed sites, so
-  // EVERY site where @handle surfaces is listed. Grows live as the crawl confirms more domains.
   const total=rep.google_total?fmt(rep.google_total):fmt((rep.domains||[]).length);
   const rows=orgRows(rep);
   if(!rows.length){box.hidden=true;return;}
+  const sig=handle+'|'+total+'|'+rows.length+'|'+(rows[rows.length-1]?rows[rows.length-1].dom:'');
+  if(sig===_gdeepSig&&strip.children.length>0)return;
+  _gdeepSig=sig;
+  const gen=++_gdeepGen;
   const webVar=[handle+' leaks',handle+' onlyfans leaked',handle+' nudes',handle+' leaked video',
                 handle+' gallery',handle+' sextape',handle+' xxx',handle+' porn'];
-  const panels=[];
-  for(let i=0,wi=0;i<rows.length&&wi<24;i+=7,wi++)
-    panels.push(gWebPanel(webVar[wi%webVar.length],rows.slice(i,i+7),total));
-  $('gslead').innerHTML='Reconstructed from Google’s live index (Custom Search) — every public page where @'+esc(handle)+' surfaces, as search-result links. Drag sideways to browse all '+panels.length+'.';
-  // INCREMENTAL: keep the already-rendered panels in the DOM (a full innerHTML rebuild every update
-  // was the flashing). Only re-render the last panel (it may have gained rows) and append brand-new
-  // panels; earlier full panels are never touched, so they don't flicker or reload their images.
+  const nPanels=Math.min(24,Math.ceil(rows.length/7));
+  $('gslead').innerHTML='Reconstructed from Google’s live index (Custom Search) — every public page where @'+esc(handle)+' surfaces, as search-result links. Drag sideways to browse all '+nPanels+'.';
+  const panelAt=wi=>gWebPanel(webVar[wi%webVar.length],rows.slice(wi*7,wi*7+7),total);
   const have=strip.children.length;
-  if(have>panels.length){strip.innerHTML=panels.join('');}         // shrank (fresh scan) → reset
-  else{
-    if(have>0)strip.children[have-1].outerHTML=panels[have-1];     // refresh the previously-last (partial) panel
-    for(let k=have;k<panels.length;k++)strip.insertAdjacentHTML('beforeend',panels[k]);
-  }
+  let next=have;
+  if(have>nPanels){strip.innerHTML='';next=0;}
+  else if(have>0){strip.children[have-1].outerHTML=panelAt(have-1);}
+  const pump=()=>{
+    if(gen!==_gdeepGen)return;
+    const end=Math.min(nPanels,next+2);
+    let chunk='';
+    for(;next<end;next++)chunk+=panelAt(next);
+    if(chunk)strip.insertAdjacentHTML('beforeend',chunk);
+    if(next<nPanels)setTimeout(pump,0);
+  };
+  pump();
   enableDrag(strip);
   box.hidden=false;
 }
@@ -4155,6 +4164,7 @@ function loadDomainLinks(det){
 function renderGroups(byDomain,domains){
   const wrap=$('groups');if(!wrap)return;
   [...wrap.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&domCount[dm]==null){clearTimeout(c._retryT);c._retryT=null;c.remove();}});
+  const frag=document.createDocumentFragment?document.createDocumentFragment():null;
   domains.forEach((d,i)=>{
     let det=wrap.querySelector('details[data-dom="'+CSS.escape(d.domain)+'"]');
     if(!det){
@@ -4165,7 +4175,7 @@ function renderGroups(byDomain,domains){
         if(det.open){det._retryN=0;loadDomainLinks(det);}
         else{clearTimeout(det._retryT);det._retryT=null;}
       });
-      wrap.appendChild(det);
+      if(frag)frag.appendChild(det);else wrap.appendChild(det);
     }else{
       det.dataset.want=String(d.n);
       const nEl=det.querySelector('[data-n]');if(nEl)nEl.textContent='· '+fmt(d.n);
@@ -4173,6 +4183,7 @@ function renderGroups(byDomain,domains){
     }
     det.style.order=i;
   });
+  if(frag&&frag.childNodes.length)wrap.appendChild(frag);
 }
 
 /* top results — one representative (media-first) link from each of the top sites */
@@ -4192,8 +4203,7 @@ function renderTop(byDomain,domains){
   $('toppill').textContent=rows.length?fmt(rows.length)+' sites':'most-linked';
   const keep=new Set(rows.map(r=>r.domain));
   [...ol.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&!keep.has(dm))c.remove();});
-  // INCREMENTAL: update each site's link/count IN PLACE and append only NEW sites — no innerHTML wipe, so
-  // the list never re-creates existing rows (that full rebuild every update was the flashing).
+  const frag=document.createDocumentFragment?document.createDocumentFragment():null;
   rows.forEach(r=>{
     let li=ol.querySelector('li[data-dom="'+CSS.escape(r.domain)+'"]');
     if(!li){
@@ -4201,7 +4211,7 @@ function renderTop(byDomain,domains){
       li.innerHTML=`<span class=tk>${icon(r.kind)}</span><span class=td>${r.domain}</span>`+
         `<a class=tu href="${r.url}" target=_blank rel=noopener>${shortUrl(r.url)}</a>`+
         `<span class=mut style="flex:0 0 auto" data-n>${fmt(r.n)}</span>`;
-      ol.appendChild(li);
+      if(frag)frag.appendChild(li);else ol.appendChild(li);
     }else{
       const kEl=li.querySelector('.tk');if(kEl&&kEl.textContent!==icon(r.kind))kEl.textContent=icon(r.kind);
       const aEl=li.querySelector('a.tu');
@@ -4212,6 +4222,7 @@ function renderTop(byDomain,domains){
       const nEl=li.querySelector('[data-n]');if(nEl&&nEl.textContent!==fmt(r.n))nEl.textContent=fmt(r.n);
     }
   });
+  if(frag&&frag.childNodes.length)ol.appendChild(frag);
 }
 
 function renderMega(packs){
@@ -4256,15 +4267,23 @@ async function buildCard(opts){
     const thumbs=(await Promise.all(cardThumbs(10).map(loadImg))).filter(Boolean);
     const shareUrl=(typeof JOB!=='undefined'&&JOB)?shareLink():'';
     const qrImg=shareUrl?await loadImg('/qr?u='+encodeURIComponent(shareUrl)+'&sz=8'):null;   // scannable report link (server-rendered)
-    // H is HEADROOM, not the poster height: a full report (8 domains + 5 top links + URL box + QR)
-    // runs to ~2220px and used to draw the QR clean off a 1920 canvas. finalH crops back to content.
+    const yieldTask=()=>new Promise(r=>setTimeout(r,0));
     const W=1080,H=2400,P=64,IW=W-2*P;
-    const cv=document.createElement('canvas');cv.width=W;cv.height=H;const c=cv.getContext('2d');
+    const pX=P,pY=running?300:290,pW=IW,pH=470;
+    let estY=pY+pH+72+42+58+doms.length*47+20;
+    if(tops.length)estY+=44+tops.length*35+22;
+    estY+=18+74+44+30;
+    if(shareUrl)estY+=26+94+16;
+    if(qrImg)estY+=8+210+16+34+16;
+    const finalH=Math.min(H,Math.round(estY+P));
+    const cv=document.createElement('canvas');cv.width=W;cv.height=finalH;const c=cv.getContext('2d');
     const rr=(x,y,w,h,r)=>{c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath();};
     const fit=(t,wt,mx,mw)=>{let s=mx;c.font=wt+' '+s+'px '+F;while(s>14&&c.measureText(t).width>mw){s-=2;c.font=wt+' '+s+'px '+F;}return s;};
-    const trunc=(t,mw)=>{if(c.measureText(t).width<=mw)return t;let x=t;while(x.length>4&&c.measureText(x+'…').width>mw)x=x.slice(0,-1);return x+'…';};
+    const trunc=(t,mw)=>{if(c.measureText(t).width<=mw)return t;let lo=4,hi=t.length;
+      while(lo<hi){const mid=(lo+hi+1)>>1;if(c.measureText(t.slice(0,mid)+'…').width<=mw)lo=mid;else hi=mid-1;}
+      return t.slice(0,lo)+'…';};
     // the ramp is pinned to 1920, not H, so the extra headroom doesn't stretch the purple fade
-    const bg=c.createLinearGradient(0,0,0,1920);bg.addColorStop(0,'#191138');bg.addColorStop(.35,'#0f1020');bg.addColorStop(1,'#0f1020');c.fillStyle=bg;c.fillRect(0,0,W,H);
+    const bg=c.createLinearGradient(0,0,0,1920);bg.addColorStop(0,'#191138');bg.addColorStop(.35,'#0f1020');bg.addColorStop(1,'#0f1020');c.fillStyle=bg;c.fillRect(0,0,W,finalH);
     c.textAlign='center';c.fillStyle='#eef0ff';fit('Leak Scan Results','800',60,IW-(thumbs.length?300:0));c.fillText('Leak Scan Results',W/2,150);
     c.fillStyle='#38d9c7';c.font='700 46px '+F;c.fillText(trunc('@'+handle,IW-(thumbs.length?260:0)),W/2,208);
     // cute: a tilted "photo sticker" of a real leak thumbnail flanking each side of the title
@@ -4284,14 +4303,18 @@ async function buildCard(opts){
       c.fillStyle='#3a2a12';rr(bx,by,bw,bh,bh/2);c.fill();c.strokeStyle='#7a5a1e';c.lineWidth=2;rr(bx,by,bw,bh,bh/2);c.stroke();
       c.fillStyle='#f5b74e';c.textAlign='center';c.fillText(bt,W/2,by+30);
     }
-    const pX=P,pY=running?300:290,pW=IW,pH=470;c.fillStyle='#0c0d1c';rr(pX,pY,pW,pH,22);c.fill();c.strokeStyle='#2c2e57';c.lineWidth=2;rr(pX,pY,pW,pH,22);c.stroke();
+    await yieldTask();
+    c.fillStyle='#0c0d1c';rr(pX,pY,pW,pH,22);c.fill();c.strokeStyle='#2c2e57';c.lineWidth=2;rr(pX,pY,pW,pH,22);c.stroke();
     c.textAlign='left';const word='Google',cols=['#4285F4','#EA4335','#FBBC05','#4285F4','#34A853','#EA4335'];c.font='500 40px arial,sans-serif';let pen=pX+34;
     for(let i=0;i<word.length;i++){c.fillStyle=cols[i];c.fillText(word[i],pen,pY+62);pen+=c.measureText(word[i]).width;}
     const gc=5,gr=2,gap=14,tTop=pY+110,pad=34,tW=(pW-2*pad-(gc-1)*gap)/gc,tH=(pH-110-pad-(gr-1)*gap)/gr;let ti=0;
-    for(let r=0;r<gr;r++)for(let col=0;col<gc;col++){const tx=pX+pad+col*(tW+gap),ty=tTop+r*(tH+gap);c.save();rr(tx,ty,tW,tH,12);c.clip();const im=thumbs[ti];
-      if(im){const s=Math.max(tW/im.width,tH/im.height),dw=im.width*s,dh=im.height*s;c.drawImage(im,tx+(tW-dw)/2,ty+(tH-dh)/2,dw,dh);}
-      else{const hue=(ti*43+275)%360;const g2=c.createLinearGradient(tx,ty,tx+tW,ty+tH);g2.addColorStop(0,'hsl('+hue+',46%,44%)');g2.addColorStop(1,'hsl('+((hue+40)%360)+',52%,24%)');c.fillStyle=g2;c.fillRect(tx,ty,tW,tH);c.textAlign='center';c.fillStyle='rgba(255,255,255,.85)';c.font='26px arial';c.fillText('🔒',tx+tW/2,ty+tH/2+9);c.textAlign='left';}
-      c.restore();ti++;}
+    for(let r=0;r<gr;r++){
+      for(let col=0;col<gc;col++){const tx=pX+pad+col*(tW+gap),ty=tTop+r*(tH+gap);c.save();rr(tx,ty,tW,tH,12);c.clip();const im=thumbs[ti];
+        if(im){const s=Math.max(tW/im.width,tH/im.height),dw=im.width*s,dh=im.height*s;c.drawImage(im,tx+(tW-dw)/2,ty+(tH-dh)/2,dw,dh);}
+        else{const hue=(ti*43+275)%360;const g2=c.createLinearGradient(tx,ty,tx+tW,ty+tH);g2.addColorStop(0,'hsl('+hue+',46%,44%)');g2.addColorStop(1,'hsl('+((hue+40)%360)+',52%,24%)');c.fillStyle=g2;c.fillRect(tx,ty,tW,tH);c.textAlign='center';c.fillStyle='rgba(255,255,255,.85)';c.font='26px arial';c.fillText('🔒',tx+tW/2,ty+tH/2+9);c.textAlign='left';}
+        c.restore();ti++;}
+      await yieldTask();
+    }
     let y=pY+pH+72;c.textAlign='left';c.fillStyle='#eef0ff';const hl=fmt(confirmed)+(running?' leaks so far across ':' confirmed leaks across ')+sites+' site'+(sites===1?'':'s');fit(hl,'800',46,IW);c.fillText(hl,P,y);y+=42;
     c.fillStyle='#8ea0ff';c.font='400 28px '+F;c.fillText(fmt(mediaN)+' media files identified · takedown €'+fmt(quote)+' + €'+fmt(monthly)+'/mo',P,y);y+=58;
     c.font='600 30px '+F;doms.forEach(([d,n])=>{c.textAlign='left';c.fillStyle='#dfe2ff';c.fillText('•  '+trunc(d,IW-260),P+4,y);c.textAlign='right';c.fillStyle='#f5b74e';c.fillText(fmt(n)+' URLs',W-P,y);y+=47;});y+=20;
@@ -4299,26 +4322,20 @@ async function buildCard(opts){
     c.textAlign='center';c.fillStyle='#ff6b6b';const loss='Loss: €'+lossLo.toFixed(1)+' – €'+lossHi.toFixed(1)+' per OnlyFans fan';fit(loss,'800',42,IW);y+=18;c.fillText(loss,W/2,y);y+=74;
     const ig=igHandle();c.fillStyle='#38d9c7';const cta=ig?('DM @'+ig+' on Instagram to get them removed'):'DM us to get them removed';fit(cta,'800',34,IW);c.fillText(cta,W/2,y);y+=44;
     c.fillStyle='#a3a7c9';c.font='400 24px '+F;c.fillText('Free scan & how to remove it yourself — or we do it for you.',W/2,y);y+=30;
-    // bake the shareable report link onto the poster so the image alone leads back to the live report.
-    // Draw the URL in MONOSPACE so the "/s/" slash reads unambiguously — in the proportional font it
-    // crowded into the slug and people mistyped ".../s/z…" as ".../slz…" (a dead 404).
     if(shareUrl){y+=26;
       c.font='600 28px '+MONO;const urlTxt=trunc(shareUrl,IW-48);
       const boxW=Math.min(IW,c.measureText(urlTxt).width+56),boxX=(W-boxW)/2,boxH=94;
       c.fillStyle='#141631';rr(boxX,y,boxW,boxH,16);c.fill();c.strokeStyle='#2c2e57';c.lineWidth=2;rr(boxX,y,boxW,boxH,16);c.stroke();
       c.textAlign='center';c.fillStyle='#8ea0ff';c.font='700 22px '+F;c.fillText('Open the full live report',W/2,y+32);
       c.fillStyle='#38d9c7';c.font='600 28px '+MONO;c.fillText(urlTxt,W/2,y+70);y+=boxH+16;}
-    // QR of that same link — scan instead of typing the slug. Sits at the very bottom so it obstructs
-    // nothing; skipped silently if the QR endpoint is unavailable (qrImg===null).
     if(qrImg){
       const qs=210,qx=(W-qs)/2,qy=y+8,pad=16;
-      c.fillStyle='#ffffff';rr(qx-pad,qy-pad,qs+2*pad,qs+2*pad,20);c.fill();   // white panel = the quiet zone the scanner needs
+      c.fillStyle='#ffffff';rr(qx-pad,qy-pad,qs+2*pad,qs+2*pad,20);c.fill();
       c.drawImage(qrImg,qx,qy,qs,qs);
       c.textAlign='center';c.fillStyle='#a3a7c9';c.font='600 22px '+F;c.fillText('📱 Scan to open the report',W/2,qy+qs+pad+34);
       y=qy+qs+pad+34+16;}
-    const finalH=Math.min(H,Math.round(y+P));let outCv=cv;
-    if(finalH<H-4){outCv=document.createElement('canvas');outCv.width=W;outCv.height=finalH;outCv.getContext('2d').drawImage(cv,0,0);}
-    outCv.toBlob(bl=>{if(!bl){toast('Card failed');return;}
+    await yieldTask();
+    cv.toBlob(bl=>{if(!bl){toast('Card failed');return;}
       const url=URL.createObjectURL(bl),name='leakscan-'+handle+(running?'-partial':'')+'.png';
       if(opts&&opts.preview===true){showCardPop(url,name);return;}   // popup: show it, visitor hits Download
       const a=document.createElement('a');a.href=url;a.download=name;
@@ -4345,7 +4362,9 @@ function maybeAutoSaveCard(done){
 
 /* Same card, shown instead of saved: EVERY load of a finished report pops it up with a Download
    button (the auto-save above already handed it to whoever ran the scan, so that view skips it). */
-function showCardPop(url,name){$('cardimg').src=url;const a=$('carddl');a.href=url;a.download=name;$('cardpop').classList.add('show');}
+function showCardPop(url,name){const im=$('cardimg'),a=$('carddl');a.href=url;a.download=name;
+  const open=()=>$('cardpop').classList.add('show');
+  im.onload=open;im.src=url;if(im.complete&&im.naturalWidth)open();}
 function hideCardPop(){$('cardpop').classList.remove('show');}
 let _cardPopped=false;
 function maybeShowCardPopup(rep){
@@ -4376,7 +4395,20 @@ function wallKey(u){try{const x=new URL(u);let p=(x.hostname+x.pathname).toLower
 function wallCount(){const n=$('livewall').querySelectorAll('.wtile').length;$('wallcount').textContent=n+' shown';
   const e=$('livewall').querySelector('.wallempty');if(n&&e)e.remove();}
 function trimWall(){const wall=$('livewall');while(wall.querySelectorAll('.wtile').length>WALL_MAX)wall.removeChild(wall.lastElementChild);}
-function addWallTile(t){const wall=$('livewall');t.onclick=()=>t.classList.toggle('show');wall.prepend(t);trimWall();wallCount();}
+let _wallSlot=0;
+function addWallTile(t){
+  const wall=$('livewall');
+  const e=wall.querySelector('.wallempty');if(e)e.remove();
+  t.onclick=()=>t.classList.toggle('show');
+  const tiles=wall.querySelectorAll('.wtile');
+  if(tiles.length>=WALL_MAX){
+    wall.replaceChild(t,tiles[_wallSlot%tiles.length]);
+    _wallSlot=(_wallSlot+1)%WALL_MAX;
+  }else{
+    wall.appendChild(t);
+  }
+  wallCount();
+}
 /* caption host → clickable link to the ACTUAL page/file hosting the leak (url), not the domain root.
    stopPropagation so the click opens the leak instead of toggling the tile's reveal; new tab,
    noopener/nofollow (we don't vouch for these). Falls back to the domain root only if no url. */
@@ -4393,22 +4425,26 @@ function pushWall(ev){
   // Two tile sources: crawl media (ev.url → proxied through /media, may be hotlink-blocked) and CSE
   // thumbnails (ev.imgsrc = a base64 data: URI that ALWAYS loads — real Google-indexed leak images).
   if(!ev.imgsrc){if(!ev.url||ev.kind==='page'||ev.kind==='video')return;}   // videos/pages have no thumbnail
-  const k=ev.imgsrc?('cse:'+ev.imgsrc.slice(0,80)):wallKey(ev.url);         // dedup key per source
+  const k=ev.imgsrc?('cse:'+ev.imgsrc):wallKey(ev.url);         // dedup key per source (full data URI avoids JPEG header collisions)
   if(wallSeen.has(k))return;wallSeen.add(k);
   if(ev.imgsrc)_wallQ.unshift(ev);else _wallQ.push(ev);          // CSE (reliable) jumps ahead of crawl media
   if(_wallQ.length>2000)_wallQ.length=2000;                      // bound the backlog (raised: don't drop eligible leaks)
   pumpWall();
 }
-function addWallImg(ev,im){                             // build + place a wall tile around a loaded <img>
+function buildWallTile(ev,im){
   const t=document.createElement('div');t.className='wtile';
   im.className='wimg';
-  const url=ev.url||'';                                 // make the IMAGE itself open the leak (caption link stays too)
+  const url=ev.url||'';
   if(url){const a=document.createElement('a');a.className='wlink';a.href=url;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}
   else t.appendChild(im);
-  const stamp=ev.imgsrc?'CSE':'LEAK';                   // CSE thumbs (Google-indexed) vs live crawl media
+  const stamp=ev.imgsrc?'CSE':'LEAK';
   t.insertAdjacentHTML('beforeend',
     `<div class=stamp>${stamp}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||(ev.domain||'')}</span></div>`);
-  addWallTile(t);
+  t.onclick=()=>t.classList.toggle('show');
+  return t;
+}
+function addWallImg(ev,im){                             // build + place a wall tile around a loaded <img>
+  addWallTile(buildWallTile(ev,im));
   feedSiteShot({src:(im.getAttribute('src')||''),host:ev.domain||'',page:ev.url||''});
   scheduleSiteShot();
 }
@@ -4496,29 +4532,58 @@ function replayPool(){
       if(r&&r.url&&!seen.has(r.url)&&(r.kind==='image'||/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(r.url))){
         seen.add(r.url);out.push({domain:(dom||'').replace(/^www\./,''),url:r.url,kind:'image'});}});});
   }
-  // vetted gallery images last — same-origin /asset URLs that always load
-  ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,360):'';
+  // vetted gallery images last — same-origin /asset URLs at unified width 520
+  ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,520):'';
     if(s&&!seen.has(s)){seen.add(s);out.push({domain:(g.domain||'').replace(/^www\./,''),url:g.domain?('https://'+g.domain):'',imgsrc:s,kind:'image'});}});
   return out;
 }
-let _replayed='';
+let _replayed='',_wallSeeded='';
 function maybeReplay(){
   if(PHASE!=='done')return;                            // only a finished report, never mid-scan
   if(document.body.classList.contains('scandone'))return;  // a scan we just ran already streamed live
   const key=JOB||PREFIX||'x';
   if(_replayed===key)return;
   if(!_assetsReady)return;                             // wait for initial assets event before starting replay
-  if(_replayKey!==key){ensureReplayMedia();return;}    // wait for /api/replay-media so wall+panels get full pool
+  const w=$('livewall');
+  // Stage 1: render the first WALL_MAX reliable tiles immediately in one fragment (no RTT wait)
+  if(_wallSeeded!==key){
+    const rel=[];
+    const seenR=new Set();
+    ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m&&m.src&&!seenR.has(m.src)){seenR.add(m.src);
+      rel.push({domain:(m.host||'').replace(/^www\./,''),url:m.host?('https://'+m.host):'',imgsrc:m.src,kind:'image'});}});
+    ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,520):'';
+      if(s&&!seenR.has(s)){seenR.add(s);rel.push({domain:(g.domain||'').replace(/^www\./,''),url:g.domain?('https://'+g.domain):'',imgsrc:s,kind:'image'});}});
+    if(rel.length&&w){
+      _wallSeeded=key;REPLAY=true;
+      document.body.classList.add('replaying');
+      const sub=$('wallsub');if(sub)sub.textContent='— replaying this scan';
+      const frag=document.createDocumentFragment?document.createDocumentFragment():null;
+      let added=0;
+      for(const ev of rel){
+        if(added>=WALL_MAX)break;
+        const k='cse:'+ev.imgsrc;
+        if(wallSeen.has(k))continue;wallSeen.add(k);
+        const im=document.createElement('img');im.decoding='async';im.src=ev.imgsrc;
+        const t=buildWallTile(ev,im);
+        if(frag)frag.appendChild(t);else w.appendChild(t);
+        feedSiteShot({src:ev.imgsrc,host:ev.domain||'',page:ev.url||''});
+        added++;
+      }
+      if(frag&&frag.childNodes.length)w.appendChild(frag);
+      trimWall();wallCount();
+    }
+  }
+  // Stage 2: once /api/replay-media has arrived, queue the full pool (remaining reliable + up to 2,000 crawled images)
+  if(_replayKey!==key){ensureReplayMedia();return;}
   const pool=replayPool();
   if(!pool.length)return;
   _replayed=key;REPLAY=true;
   document.body.classList.add('replaying');
   const sub=$('wallsub');if(sub)sub.textContent='— replaying this scan';
-  const w=$('livewall');
   if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){
     const d=document.createElement('div');d.className='wallempty';
     d.textContent='◗ replaying — the leaks this scan found, streaming back in…';w.appendChild(d);}
-  pool.forEach(pushWall);                              // preloads + drops hotlink-blocked, feeds the panel pool
+  pool.forEach(pushWall);
   pumpWall();
 }
 
@@ -4551,9 +4616,10 @@ function applyReport(rep,byDomain){
       if(!cur||phaseChanged||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;
     });
   }_doms=rep.domains;      // merge without truncating fuller domain lists, while honoring shrink/removal/phase change
-  setNum('h_leaks',rep.total);setNum('h_sites',rep.domains.length);
-  setNum('s_total',rep.total);setNum('s_likely',rep.likely);setNum('s_sites',rep.domains.length);
-  setNum('s_dm',rep.direct_media);
+  const instant=rep.phase!=='scanning'&&!odo.s_total;
+  setNum('h_leaks',rep.total,instant);setNum('h_sites',rep.domains.length,instant);
+  setNum('s_total',rep.total,instant);setNum('s_likely',rep.likely,instant);setNum('s_sites',rep.domains.length,instant);
+  setNum('s_dm',rep.direct_media,instant);
   // takedown quote — the €250–€500 (capped) price_for(confirmed) figure the make_report/public_app report shows
   const quote=rep.quote||0, monthly=rep.monthly||0;
   $('s_quote').textContent='€'+fmt(quote);
@@ -4576,9 +4642,9 @@ function applyReport(rep,byDomain){
   renderMega(rep.mega);
   renderGoogle();                                     // de-duped leak-image evidence (fed by _byDom)
   renderLiveSiteTiles();                              // per-domain Site-screenshot tiles fill MID-SCAN
-  scheduleGoogleDeep();renderGoogleAlso(rep);           // Google search results + Also all over Google
+  setTimeout(()=>{renderGoogleDeep();renderGoogleAlso(rep);},0);
   checkMile(rep.total);
-  if(rep.total>lastPulse){lastPulse=rep.total;const st=$('s_total').closest('.stat');if(st){if(st.classList.contains('pulse')){st.classList.remove('pulse');void st.offsetWidth;}st.classList.add('pulse')}}
+  if(rep.total>lastPulse){lastPulse=rep.total;const st=$('s_total').closest('.stat');if(st){st.classList.remove('pulse');requestAnimationFrame(()=>st.classList.add('pulse'));}}
   maybeShowCardPopup(rep);                            // finished report → pop the results card once
 }
 function setStatus(s){
@@ -4786,7 +4852,7 @@ $('scancancel').onclick=()=>{$('scancancel').textContent='stopping…';fetch(api
 function resetReportTiles(){                            // clear a previous campaign's live-rendered content before a new scan
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearInterval(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
   renderedShots.clear();_evSeen.clear();_evQueue=[];if(_evObs){_evObs.disconnect();_evObs=null;}
-  _assetSig='';_grpSig='';_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_assetsReady=false;
+  _assetSig='';_grpSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
   $('shotgrid').innerHTML='';$('gmason').innerHTML='';$('grids').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();_cseSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
@@ -4863,8 +4929,10 @@ function onSnapshot(e){
   if(s.assets)setTimeout(()=>applyAssets(s.assets),0); // yield before visual sections so count paints first
   if(PHASE==='done'&&!document.body.classList.contains('scandone'))
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
-  const seed=(s.recent||[]).slice(-40);
-  seed.forEach((ev,i)=>setTimeout(()=>{pushFeed(ev,true);pushWall(ev);},i*120));
+  if(s.report&&s.report.phase==='scanning'){
+    const seed=(s.recent||[]).slice(-40);
+    seed.forEach((ev,i)=>setTimeout(()=>{pushFeed(ev,true);pushWall(ev);},i*120));
+  }
 }
 function onAssets(e){
   const a=JSON.parse(e.data);
