@@ -167,6 +167,26 @@ if (!byId.shotgrid.children[0].classList.contains('an')) {
   console.error('On-screen shot missing .an animation class');
   process.exit(1);
 }
+
+// 5. Wall tiles enter animated when their slot is on screen: the first ones, a replaced one, and on phones the one moved down
+const wall = byId.livewall, tileIO = ioObs.find(o => o !== secIO), tile = () => { const t = makeEl('div'); t.className = 'wtile'; return t; };
+const bad = msg => { console.error(msg); process.exit(1); };
+secIO.fire(wall, false);
+const hiddenTile = tile(); ctx.addWallTile(hiddenTile);
+if (hiddenTile.classList.contains('an')) bad('Off-screen wall tile animates');
+secIO.fire(wall, true);
+for (let i = 0; i < 19; i++) { const t = tile(); ctx.addWallTile(t); if (!t.classList.contains('an')) bad('First wall tiles enter without animation'); }
+wall.children.forEach(t => { t.classList.remove('an'); tileIO.fire(t, true); });
+ctx.matchMedia = () => ({ matches: true });
+const first = wall.children[0], fresh = tile(); ctx.addWallTile(fresh);
+if (!fresh.classList.contains('an') || !first.classList.contains('an')) bad('Phone: new or moved wall tile enters without animation');
+const second = wall.children[1]; tileIO.fire(wall.children[7], false); ctx.addWallTile(tile());
+if (second.classList.contains('an')) bad('Tile moved off screen animates');
+
+// 6. A big batch flashes only the rows the feed box can show
+secIO.fire(byId.feed, true); byId.feed.children = [];
+ctx._flushFeed(Array.from({ length: 60 }, (_, i) => ({ domain: 'site01.example', url: 'https://site01.example/' + i, kind: 'image' })));
+if (byId.feed.children.filter(r => r.classList.contains('flash')).length !== 8 || !byId.feed.children[0].classList.contains('flash')) bad('Feed flashes rows nobody can see');
 """
     r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],
                        capture_output=True, text=True, timeout=15)

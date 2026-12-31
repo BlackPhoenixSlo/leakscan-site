@@ -5491,7 +5491,7 @@ function _flushFeed(list){
   const feed=$('feed');if(!feed||!list.length)return;
   const take=list.length>60?list.slice(-60):list,frag=D.createDocumentFragment(),fl=!D.hidden&&Boolean(_inV.feed);
   for(let i=take.length-1;i>=0;i--){
-    const ev=take[i],r=ce('div');r.className=fl?'row flash':'row';
+    const ev=take[i],r=ce('div');r.className=fl&&i>=take.length-8?'row flash':'row';
     const ic=ce('span');ic.className='ic';ic.textContent=icon(ev.kind);
     const d=ce('span');d.className='d';d.textContent=ev.domain||'';
     const u=ce('span');u.className='u';u.textContent=shortUrl(ev.url);
@@ -5522,12 +5522,12 @@ function addWallTile(t){
     w.replaceChild(t,old);
     if(top<ts.length){
       const old2=ts[top+_wallSlot%(ts.length-top)];
-      old._vis=Boolean(old2._vis);if(!old._vis)old.classList.remove('an');
+      old._vis=Boolean(old2._vis);old.classList.toggle('an',old._vis&&!D.hidden);
       if(_tileIO){_tileIO.unobserve(old2);_tileIO.observe(old);}
       w.replaceChild(old,old2);
     }
     _wallSlot++;
-  }else{if(_tileIO)_tileIO.observe(t);w.appendChild(t);}
+  }else{if(_inV.livewall&&!D.hidden)t.classList.add('an');if(_tileIO)_tileIO.observe(t);w.appendChild(t);}
   wallCount();
 }
 function _flushWall(list){
