@@ -312,6 +312,7 @@ sessions (a second scan shows "queued"). The exact commands are printed in the s
 | `GET /api/scan/stream` | SSE of the scan console: `snapshot`, `lines` `{lines, scan}`, `end` (final scan snapshot) |
 | `GET /api/assets` | `{gallery, cse, grids, linkcards, …}` asset catalog |
 | `GET /api/links?bucket=LIKELY\|POSSIBLE&fmt=txt\|download&diff=1` | found URLs, one per line (`download` = attachment) |
+| `GET /api/domain-links?d=<domain>` | JSON `{domain, links}` (up to 800 URLs for one site, loaded on demand when expanding a group) |
 | `GET /api/sessions` | every scan on the server: `[{slug, handle, prefix, created, state: running\|queued\|done, status, total, viewers}]` |
 | `GET /asset?p=<path>&w=<px>` | an image under `ultra/` (downscaled with Pillow when `w`) |
 | `GET /media?u=<url>&w=<px>` | remote image proxy + thumbnail (refuses private / loopback hosts) |

@@ -25,7 +25,7 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
 from __future__ import annotations
-import argparse, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser
+import argparse, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import mega_packs
@@ -901,6 +901,36 @@ def load_crawl(path: str):
     return out
 
 
+def _preview_by_domain(by_domain: dict, domains: list, per_dom: int = 4) -> dict:
+    """Representative preview links per domain (first page + first image + fill up to per_dom)
+    so SSE snapshots stay lean while /api/domain-links serves full domain lists on demand."""
+    out = {}
+    for d in domains or ():
+        dom = d.get("domain")
+        if not dom:
+            continue
+        links = by_domain.get(dom) or ()
+        if len(links) <= per_dom:
+            out[dom] = list(links)
+            continue
+        picks = []
+        seen_u = set()
+        for want_kind in ("page", "image"):
+            for it in links:
+                if it.get("kind") == want_kind and it.get("url") not in seen_u:
+                    picks.append(it)
+                    seen_u.add(it.get("url"))
+                    break
+        for it in links:
+            if len(picks) >= per_dom:
+                break
+            if it.get("url") not in seen_u:
+                picks.append(it)
+                seen_u.add(it.get("url"))
+        out[dom] = picks
+    return out
+
+
 class Hub:
     """Shared, thread-safe stream state. Producer appends; SSE consumers wait on the cond."""
 
@@ -1010,9 +1040,8 @@ class Hub:
                            ("likely", "possible", "total", "pages", "direct_media",
                             "domains", "aliases", "phase", "cse_sites", "top_leaks",
                             "google_total", "handle", "n_hosting", "n_sites", "quote", "mega")},
-                # capped grouped links so the "grouped by domain" section fills LIVE during a scan
-                "by_domain": {d["domain"]: (self.report.get("by_domain", {}).get(d["domain"], [])[:25])
-                              for d in self.report.get("domains", [])[:50]},
+                "by_domain": _preview_by_domain(self.report.get("by_domain", {}),
+                                                self.report.get("domains", [])),
                 "dm": DM,
                 "chat_enabled": _HAVE_CHAT,
                 "scan_enabled": SCAN_ENABLED,
@@ -1022,7 +1051,6 @@ class Hub:
             }
             if include_assets:
                 snap["assets"] = self.assets
-                snap["by_domain"] = self.report.get("by_domain", {})
             return snap
 
     def wait_after(self, seq: int, timeout: float):
@@ -2248,6 +2276,8 @@ def make_handler(page_html: bytes):
                 self._qr()
             elif path == "/api/links":
                 self._links()
+            elif path == "/api/domain-links":
+                self._domain_links()
             elif path == "/api/scan/stream":
                 self._scan_sse()
             elif path == "/api/sessions":
@@ -2329,6 +2359,25 @@ def make_handler(page_html: bytes):
             extra = {"Content-Disposition": f'attachment; filename="{fname}"'} \
                 if fmt == "download" else None
             self._send(200, "text/plain; charset=utf-8", body, extra=extra)
+
+        def _domain_links(self):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            dom = (q.get("d") or [""])[0].strip()
+            if not dom:
+                self._send(400, "application/json", b'{"error":"domain required"}')
+                return
+            sess = self._session()
+            if sess is None:
+                self._send(404, "application/json", b'{"error":"unknown job"}')
+                return
+            with sess.hub.cv:
+                by_dom = sess.hub.report.get("by_domain") or {}
+            if not by_dom and sess.prefix:
+                by_dom = build_report_live(sess.assets_dir, sess.prefix, sess.scan).get("by_domain") or {}
+            links = (by_dom.get(dom) or [])[:800]
+            self._send(200, "application/json",
+                       json.dumps({"domain": dom, "links": links}).encode("utf-8"))
 
         def _chat(self):
             if not _HAVE_CHAT:
@@ -2496,19 +2545,30 @@ def make_handler(page_html: bytes):
             hub = sess.hub
             with SESSIONS_LOCK:                       # count this viewer (keeps the producer alive)
                 sess.viewers += 1
+            use_gz = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            comp = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gz else None
+
+            def send_sse(raw: bytes):
+                if comp is not None:
+                    self.wfile.write(comp.compress(raw) + comp.flush(zlib.Z_SYNC_FLUSH))
+                else:
+                    self.wfile.write(raw)
+                self.wfile.flush()
+
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "keep-alive")
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.end_headers()
             try:
                 # 1) hand the late joiner a full snapshot (+ asset catalog) so the UI can
                 #    build its evidence wall and jump counters to current
                 ver_box = []
                 snap = sess.snapshot(include_assets=True, _ver_out=ver_box)
-                self.wfile.write(b"event: snapshot\ndata: "
-                                 + json.dumps(snap).encode("utf-8") + b"\n\n")
-                self.wfile.flush()
+                send_sse(b"event: snapshot\ndata: " + json.dumps(snap).encode("utf-8") + b"\n\n")
                 last = snap["seq"]
                 last_ver = ver_box[0] if ver_box else 0
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
@@ -2521,16 +2581,15 @@ def make_handler(page_html: bytes):
                             time.sleep(0.12)
                             new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=0)
                         payload = {"events": new[-60:], "state": sess.snapshot()}
-                        self.wfile.write(b"event: batch\ndata: "
-                                         + json.dumps(payload).encode("utf-8") + b"\n\n")
-                        self.wfile.flush()
+                        send_sse(b"event: batch\ndata: " + json.dumps(payload).encode("utf-8") + b"\n\n")
                         last, last_ver = cur, cur_ver
                     else:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
+                        send_sse(b": ping\n\n")
                     if done and last >= cur:
-                        self.wfile.write(b"event: done\ndata: {}\n\n")
-                        self.wfile.flush()
+                        send_sse(b"event: done\ndata: {}\n\n")
+                        if comp is not None:
+                            self.wfile.write(comp.flush(zlib.Z_FINISH))
+                            self.wfile.flush()
                         break
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -3730,25 +3789,40 @@ function enableDrag(el){
   el.addEventListener('mousemove',e=>{if(down){el.scrollLeft=sl-(e.pageX-sx)}});
 }
 
-/* link groups — full width, top domain first, ready for takedown (creatorm report style) */
+/* link groups — full width, top domain first, populated lazily when expanded */
 let _grpSig='';
+function renderDomainLinks(ul,links){
+  ul.innerHTML=(links||[]).slice(0,800).map(l=>`<li><a href="${l.url}" target=_blank rel=noopener>${shortUrl(l.url)}</a></li>`).join('')||'<li class=mut>…</li>';
+}
+function loadDomainLinks(det){
+  const dom=det.getAttribute('data-dom'),ul=det.querySelector('[data-ul]');
+  if(!dom||!ul)return;
+  const want=+(det.dataset.want||0);
+  if(det.dataset.loaded===String(want)&&ul.childElementCount)return;
+  const preview=_byDom[dom]||[];
+  if(preview.length>=want&&preview.length){det.dataset.loaded=String(want);renderDomainLinks(ul,preview);return;}
+  ul.innerHTML='<li class=mut>loading…</li>';
+  fetch(api('/api/domain-links',{d:dom})).then(r=>r.json()).then(j=>{
+    det.dataset.loaded=String(want);
+    renderDomainLinks(ul,(j&&j.links)||preview);
+  }).catch(()=>{renderDomainLinks(ul,preview);});
+}
 function renderGroups(byDomain,domains){
   const wrap=$('groups');if(!wrap)return;
-  // INCREMENTAL: bump each domain's count/links IN PLACE and append only NEW domains — no innerHTML
-  // wipe, so existing (possibly expanded) groups never re-render. The full rebuild was the flashing.
   domains.forEach((d,i)=>{
-    const links=byDomain[d.domain]||[];
-    const items=links.slice(0,800).map(l=>`<li><a href="${l.url}" target=_blank rel=noopener>${shortUrl(l.url)}</a></li>`).join('')||'<li class=mut>…</li>';
     let det=wrap.querySelector('details[data-dom="'+CSS.escape(d.domain)+'"]');
     if(!det){
       det=document.createElement('details');det.className='lg';det.setAttribute('data-dom',d.domain);
-      det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul>${items}</ul>`;
+      det.dataset.want=String(d.n);
+      det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
+      det.addEventListener('toggle',()=>{if(det.open)loadDomainLinks(det);});
       wrap.appendChild(det);
     }else{
+      det.dataset.want=String(d.n);
       const nEl=det.querySelector('[data-n]');if(nEl)nEl.textContent='· '+fmt(d.n);
-      const ul=det.querySelector('[data-ul]');if(ul&&!det.open)ul.innerHTML=items;   // refresh links only while collapsed
+      if(det.open&&det.dataset.loaded!==String(d.n))loadDomainLinks(det);
     }
-    det.style.order=i;   // most-to-least: grid honors `order` so ranking updates with NO DOM re-creation (no flash)
+    det.style.order=i;
   });
 }
 
@@ -4386,7 +4460,7 @@ function onSnapshot(e){
   mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;
   if(s.assets)_assetSig=assetSig(s.asset_counts);
   applyReport(s.report,s.by_domain);setStatus(s);
-  applyAssets(s.assets);                             // render screenshots + Google evidence (live-growable)
+  if(s.assets)setTimeout(()=>applyAssets(s.assets),0); // yield before visual sections so count paints first
   const seed=(s.recent||[]).slice(-40);
   seed.forEach((ev,i)=>setTimeout(()=>{pushFeed(ev,true);pushWall(ev);},i*120));
 }
