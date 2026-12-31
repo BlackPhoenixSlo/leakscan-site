@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 ULTRA = os.path.join(os.path.dirname(__file__), "..", "..", "ultra")
 
 
@@ -130,8 +132,10 @@ if (fetches.filter(u => u.startsWith('/api/state')).length !== 1) {
     assert r.returncode == 0, r.stderr or r.stdout
 
 
-def test_finished_report_replay_queue_is_bounded_for_fast_settle():
-    """Fails on base: maybeReplay dumps all 2,000 items into _wallQ, churning DOM for ~90s while idle."""
+@pytest.mark.parametrize("fail_pct", [0, 80])
+def test_finished_report_replay_settles_without_hammering_or_losing_images(fail_pct):
+    """Base replays 2,000 tiles for ~90 s. It must stop after one pass, load at most ~22 images/s (each one reaches a leak
+    site), and fall back on the rest of the pool when images fail."""
     node = shutil.which("node")
     assert node, "node required"
     script = r"""
@@ -181,32 +185,38 @@ ctx.window = ctx;
 vm.createContext(ctx);
 vm.runInContext(m[1], ctx);
 
-const imgs = [];
-for (let p = 0; p < 3 && imgs.length < 2000; p++) {
-  for (let i = 1; i <= 60 && imgs.length < 2000; i++) {
-    for (let k = 0; k < 12 && imgs.length < 2000; k++) {
-      imgs.push([`site${String(i).padStart(2, '0')}.example`, `https://site${String(i).padStart(2, '0')}.example/m/${p}_${k}.jpg`]);
-    }
-  }
-}
+const total = +process.argv[2], failPct = +process.argv[3], imgs = [];
+for (let p = 0; imgs.length < total; p++)
+  for (let h = 1; h <= 60 && imgs.length < total; h++)
+    for (let k = 0; k < 12 && imgs.length < total; k++)
+      imgs.push([`site${h}.example`, `https://site${h}.example/m/${p}_${k}.jpg`]);
+let now = 0, seq = 0, timers = [], loads = [], ok = 0, tiles = 0;
+ctx.setTimeout = (fn, ms) => { timers.push({ at: now + (ms || 0), id: ++seq, fn }); return seq; };
+ctx.Image = class { getAttribute() { return this._s; } set src(u) {
+  this._s = u; loads.push(now); const n = loads.length;
+  timers.push({ at: now + 30, id: ++seq, fn: () => { if ((n * 37) % 100 < failPct) this.onerror(); else { ok++; this.onload(); } } });
+} };
 ctx.setPhase('done');
+const perHost = {}, strip = ctx.document.getElementById('siteshotgrids');
+strip.querySelectorAll = () => Object.keys(perHost).filter(h => perHost[h] >= 5).slice(0, 18).map(h => ({ getAttribute: () => h }));
+ctx.addWallImg = ev => { tiles++; perHost[ev.domain] = (perHost[ev.domain] || 0) + 1; };
+ctx.addWallTile = () => { tiles++; };
 vm.runInContext(`_assetsReady=true; _replayKey=JOB; _replayMedia=${JSON.stringify(imgs)};`, ctx);
 ctx.maybeReplay();
-const qLen = vm.runInContext('_wallQ.length', ctx);
-const poolLen = ctx.replayPool().length;
-if (poolLen < 2000) { console.error('replayPool shrunk:', poolLen); process.exit(1); }
-if (qLen > 320) {
-  console.error('maybeReplay dumped unbounded queue into _wallQ (causes ~90s idle churn):', qLen);
-  process.exit(1);
-}
-if (qLen < 216) {
-  console.error('maybeReplay queued too few items to fill 18 site panels:', qLen);
-  process.exit(1);
-}
+while (timers.length && now < 200000) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const t = timers.shift(); now = t.at; t.fn(); }
+let peak = 0;
+loads.forEach((t, i) => { peak = Math.max(peak, loads.slice(i).filter(x => x < t + 1000).length); });
+console.log(JSON.stringify({ loads: loads.length, ok, tiles, peak, settled: now, left: vm.runInContext('_wallQ.length', ctx) }));
 """
-    r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],
+    r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py"), "2000", str(fail_pct)],
                        capture_output=True, text=True, timeout=15)
     assert r.returncode == 0, r.stderr or r.stdout
+    out = json.loads(r.stdout)
+    assert out["left"] == 0 and out["peak"] <= 24, out
+    if fail_pct:
+        assert out["ok"] >= 216, out
+    else:
+        assert 216 <= out["loads"] <= 260 and out["tiles"] <= 296 and out["settled"] < 20000, out
 
 
 def test_producer_session_skips_unchanged_idle_rebuilds_and_caches_mega(tmp_path, monkeypatch):
@@ -451,3 +461,100 @@ def test_idle_finished_report_isolated_when_new_scan_of_same_creator_starts(tmp_
     finally:
         sess1.viewers = 0
         t.join(timeout=2)
+
+
+def _finished(L, root, slug, urls):
+    sess = L.LiveSession(slug, handle="janedoee", aliases=["janedoee"], readonly=True)
+    out = root / "exports" / f"{sess.prefix}_latest"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "metadata.jsonl").write_text("".join(
+        json.dumps({"url": f"https://site01.example/m/{i}.jpg", "domain": "site01.example", "bucket": "LIKELY"}) + "\n"
+        for i in range(urls)), encoding="utf-8")
+    return sess
+
+
+def _until(fn, s=3.0):
+    end = time.monotonic() + s
+    while not fn() and time.monotonic() < end:
+        time.sleep(0.01)
+    return fn()
+
+
+def test_live_wall_gets_every_image_of_a_checkpoint_that_stays_unchanged(tmp_path, monkeypatch):
+    """One pass sends 4 per site, so the producer must go on until a pass is empty, and never add those images to the total."""
+    L = _load_ultra()
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    sess = L.LiveSession("wallDrain001", handle="janedoee", aliases=["janedoee"])
+    (tmp_path / f"{sess.prefix}.crawl.json").write_text(json.dumps([
+        {"domain": f"site{h:02d}.example", "pages": [],
+         "media": [f"https://site{h:02d}.example/media/janedoee-h{h:02d}-m{m:04d}.jpg" for m in range(150)]}
+        for h in range(3)]), encoding="utf-8")
+    L._write_real_aliases(sess.prefix, ["janedoee"])
+    sess.scan.running, sess.scan.handle, sess.scan.aliases, sess.scan.prefix = True, "janedoee", ["janedoee"], sess.prefix
+    totals = set()
+    t = threading.Thread(target=L.producer_session, args=(sess, 0.02), daemon=True)
+    t.start()
+    try:
+        assert _until(lambda: totals.add(sess.hub.total) or sess.hub.seq >= 450), sess.hub.seq
+        assert totals <= {0, 450}, totals
+    finally:
+        sess.scan.running = False
+        t.join(timeout=2)
+
+
+def test_a_failed_read_on_opening_is_retried(tmp_path, monkeypatch):
+    L = _load_ultra()
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    sess = _finished(L, tmp_path, "failOnce0001", 5)
+    gal = tmp_path / f"{sess.prefix}_gallery_imgs"
+    gal.mkdir(parents=True)
+    (gal / "site01-example.jpg").write_bytes(b"x")
+    failed = set()
+
+    def once(name):
+        orig = getattr(L, name)
+
+        def f(*a):
+            if name not in failed:
+                failed.add(name)
+                raise OSError(24, "Too many open files")
+            return orig(*a)
+        monkeypatch.setattr(L, name, f)
+    once("build_report_live")
+    once("build_catalog")
+    sess.viewers = 1
+    L._hydrate_session(sess)
+    assert failed == {"build_report_live", "build_catalog"}
+    t = threading.Thread(target=L.producer_session, args=(sess, 0.02), daemon=True)
+    t.start()
+    try:
+        assert _until(lambda: sess.hub.report["total"] == 5 and len(sess.hub.assets["gallery"]) == 1)
+    finally:
+        sess.viewers = 0
+        t.join(timeout=2)
+
+
+def test_a_restarted_producer_compares_with_what_the_hub_holds(tmp_path, monkeypatch):
+    """A backup restored with its old time stamps is the file the report was first opened from, not the one on screen."""
+    L = _load_ultra()
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    sess = _finished(L, tmp_path, "restore00001", 5)
+    meta = tmp_path / "exports" / f"{sess.prefix}_latest" / "metadata.jsonl"
+    old, st, dst = meta.read_bytes(), meta.stat(), meta.parent.stat()
+    L._hydrate_session(sess)
+
+    def watch(want):
+        sess.viewers = 1
+        t = threading.Thread(target=L.producer_session, args=(sess, 0.02), daemon=True)
+        t.start()
+        try:
+            assert _until(lambda: sess.hub.report["total"] == want), sess.hub.report["total"]
+        finally:
+            sess.viewers = 0
+            t.join(timeout=2)
+    _finished(L, tmp_path, "restore00001", 9)
+    watch(9)
+    meta.write_bytes(old)
+    os.utime(meta, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.utime(meta.parent, ns=(dst.st_atime_ns, dst.st_mtime_ns))
+    watch(5)

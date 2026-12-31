@@ -1133,13 +1133,15 @@ class Hub:
         self._rep_sig = None
         self._rep_id = next(_REP_IDS)
 
-    def emit(self, domain: str, url: str, kind: str):
+    def emit(self, domain: str, url: str, kind: str, count: bool = True):
         with self.cv:
             if url in self._seen:
                 return
             self._seen.add(url)
             self.seq += 1
-            if kind == "page":
+            if not count:                   # the published report already counts it
+                pass
+            elif kind == "page":
                 self.pages += 1
             else:
                 self.total += 1
@@ -2019,14 +2021,16 @@ def _hydrate_session(sess):
         hub.source = f"live crawl · {prefix}" if prefix else "(no scan yet)"
         if prefix:
             try:
-                sess._hydrated_cat_sig = _catalog_roots_sig(sess.assets_dir, prefix)
+                cat_sig = _catalog_roots_sig(sess.assets_dir, prefix)
                 hub.set_assets(build_catalog(sess.assets_dir, prefix))
+                sess._hydrated_cat_sig = cat_sig
             except Exception:
                 pass
         try:
-            sess._hydrated_sig = _session_disk_sig(sess.assets_dir, prefix, sess.scan)
+            disk_sig = _session_disk_sig(sess.assets_dir, prefix, sess.scan)
             rep = build_report_live(sess.assets_dir, prefix, sess.scan)
             hub.set_report(rep, _feed_sample(rep))
+            sess._hydrated_sig = disk_sig
             if rep["total"]:
                 hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
                                f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
@@ -2467,7 +2471,7 @@ def _stream_new_media(hub: Hub, prefix: str, cap: int = 90, per_domain: int = 4)
         nk = _base_image_id(u)
         if nk and nk not in hub._seen_norm and u not in hub._seen:
             hub._seen_norm.add(nk)
-            hub.emit(dom, u, kind_of(u))
+            hub.emit(dom, u, kind_of(u), count=False)
             n += 1
             lane[2] += 1
         # drop the lane when its queue is empty OR it has hit the per-domain cap for this call
@@ -2494,8 +2498,7 @@ def producer_session(sess, poll: float = 1.5):
     last_disk_sig = getattr(sess, "_hydrated_sig", None)
     last_cat_sig = getattr(sess, "_hydrated_cat_sig", None)
     last_rep = hub.report if last_disk_sig is not None else None
-    drained_cp_sig = None
-    has_more_media = False
+    drained_sig = None
     idle_rounds = 0
     while True:
         scan = sess.scan
@@ -2504,7 +2507,7 @@ def producer_session(sess, poll: float = 1.5):
             rep = build_report_live(sess.assets_dir, prefix, scan)
             hub.source = (f"live crawl · {prefix}" if prefix else "(no scan yet)")
             hub.set_report(rep, _feed_sample(rep))
-            last_disk_sig = disk_sig
+            last_disk_sig = sess._hydrated_sig = disk_sig
             last_rep = rep
             if scan.running:
                 hub.set_status(f"scanning @{scan.handle} — {scan.status} · "
@@ -2514,24 +2517,17 @@ def producer_session(sess, poll: float = 1.5):
                                f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
             else:
                 hub.set_status("no scan yet — start a deep scan to begin")
-        # stream freshly-found leak media to the wall only when crawl changed or prior batch hit cap
-        if prefix and scan.running and last_rep.get("phase") == "scanning":
-            cp = _newest_crawl(prefix)
-            cp_sig = (cp, _file_sig(cp)) if cp else None
-            if cp_sig is not None and (cp_sig != drained_cp_sig or has_more_media):
-                emitted = _stream_new_media(hub, prefix, cap=200)
-                if emitted < 200:
-                    drained_cp_sig = cp_sig
-                    has_more_media = False
-                else:
-                    has_more_media = True
+        # stream freshly-found leak media to the wall until everything in this checkpoint is sent
+        if prefix and scan.running and last_rep.get("phase") == "scanning" and disk_sig != drained_sig:
+            if not _stream_new_media(hub, prefix, cap=200):
+                drained_sig = disk_sig       # a pass sends a few per site: only an empty one means all sent
         # keep the visual catalog fresh only when its stat signature changes (0 file opens when idle)
         if prefix:
             try:
                 cat_sig = _catalog_roots_sig(sess.assets_dir, prefix)
                 if cat_sig != last_cat_sig:
-                    last_cat_sig = cat_sig
                     cat = build_catalog(sess.assets_dir, prefix)
+                    last_cat_sig = cat_sig
                     sig = (len(cat["gallery"]), len(cat["cse"]), len(cat["grids"]),
                            len(cat["linkcards"]), len(cat["gimages"]))
                     if sig != last_asset_sig:
@@ -2547,7 +2543,7 @@ def producer_session(sess, poll: float = 1.5):
         if running:
             sleep_s = 0.15 if hub.total == 0 else min(poll, 0.5)
         else:
-            sleep_s = min(poll * 3, 5.0)
+            sleep_s = min(poll * 2, 5.0)
         time.sleep(sleep_s)
 
 
@@ -2850,7 +2846,7 @@ _JS_MANGLE_SYMS = (
     "copyText", "sessLink", "domRepImg", "addMsg", "sendChat",
     "_replayFetching", "_ssChunkTimer", "_cardAutoSaved", "_realShotDoms",
     "_assetsReady", "_exportWired", "_cardPopped", "_replayMedia",
-    "_replayDone", "_replayNext", "_wallSeeded", "_lastAssets", "_dropLiveTile",
+    "_replayDone", "_replayNext", "_replayRest", "_wallSeeded", "_lastAssets", "_dropLiveTile",
     "_makeLinkLi", "_liveTiles", "_donePolls", "_replayKey",
     "_replayed", "_assetSig", "_gdeepSig", "_gdeepGen", "_heroSeen",
     "_ssStamps", "_ssPool", "_ssSeen", "_ssTimer", "_relTiles",
@@ -4905,7 +4901,7 @@ function pushFeed(ev,flash){
 
 /*@split:report*/
 const wallSeen=new Set(),WALL_MAX=20,WALL_DRIP=140,_wallQ=[],CSE_DRIP=140,REPLAY_MEDIA_CAP=216;
-let _wallSlot=0,_wallPump=null,_replayDone=[],_replayNext=0;
+let _wallSlot=0,_wallPump=null,_replayDone=[],_replayNext=0,_replayRest=[];
 function wallKey(u){try{const x=new URL(u);return (x.hostname+x.pathname).toLowerCase().replace(/\/+$/,'').replace(/-\d{2,4}x\d{2,4}(\.[a-z0-9]+)$/,'$1');}catch(e){return (u||'').split('?')[0].toLowerCase();}}
 function wallCount(){const w=$('livewall'),n=w.querySelectorAll('.wtile').length;$('wallcount').textContent=n+' shown';const e=w.querySelector('.wallempty');if(n&&e)e.remove();}
 function trimWall(){const w=$('livewall');while(w.querySelectorAll('.wtile').length>WALL_MAX)w.removeChild(w.lastElementChild);}
@@ -4944,17 +4940,14 @@ function pumpWall(){
   if(_wallPump||off())return;
   _wallPump=setTimeout(function step(){
     _wallPump=null;if(off())return;
-    const burst=PHASE!=='scanning'?Math.min(3,_wallQ.length):1;
-    let delay=PHASE!=='scanning'?20:WALL_DRIP;
-    for(let b=0;b<burst&&_wallQ.length;b++){
-      const ev=_wallQ.shift();
-      if(ev.imgsrc){const im=ce('img');im.decoding='async';im.src=ev.imgsrc;addWallImg(ev,im);if(PHASE==='scanning')delay=CSE_DRIP;}
-      else if(PHASE!=='scanning'&&!replayWants(ev)){const d=_replayDone[_replayNext++%_replayDone.length];addWallTile(buildWallTile(d.ev,d.im));}
-      else{const im=new Image();im.decoding='async';
-        im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning')_replayDone.push({ev,im});addWallImg(ev,im);}};
-        im.onerror=()=>{wallSeen.delete(wallKey(ev.url));};im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;}
-    }
-    if(PHASE==='scanning'&&_wallQ.length>40)delay=Math.min(delay,45);
+    // one image per step, never a burst: every /media call reaches a leak site
+    const ev=_wallQ.shift();let delay=WALL_DRIP;
+    if(ev.imgsrc){const im=ce('img');im.decoding='async';im.src=ev.imgsrc;addWallImg(ev,im);delay=CSE_DRIP;}
+    else if(PHASE!=='scanning'&&!replayWants(ev)){const d=_replayDone[_replayNext++%_replayDone.length];addWallTile(buildWallTile(d.ev,d.im));}
+    else{const im=new Image();im.decoding='async';
+      im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning')_replayDone.push({ev,im});addWallImg(ev,im);}};
+      im.onerror=()=>{wallSeen.delete(wallKey(ev.url));if(PHASE!=='scanning'&&_replayRest.length)pushWall(_replayRest.shift());};im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;}
+    if(PHASE!=='scanning'||_wallQ.length>40)delay=Math.min(delay,45);
     if(!off())_wallPump=setTimeout(step,delay);
   },0);
 }
@@ -5018,7 +5011,7 @@ function maybeReplay(){
   const pool=replayPool();if(!pool.length)return;
   _replayed=k;REPLAY=true;D.body.classList.add('replaying');if(sub)sub.textContent='— replaying this scan';
   if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){const d=ce('div');d.className='wallempty';d.textContent='◗ replaying — the leaks this scan found, streaming back in…';w.appendChild(d);}
-  pool.slice(0,REPLAY_MEDIA_CAP+80).forEach(pushWall);pumpWall();
+  _replayRest=pool.splice(REPLAY_MEDIA_CAP+80);pool.forEach(pushWall);pumpWall();
 }
 
 let lastPulse=0;
@@ -5222,7 +5215,7 @@ function resetReportTiles(){
   if(_odoOn&&_odoRaf&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(_odoRaf);_odoRaf=0;_odoOn=false;}
   for(const k in _odoA)delete _odoA[k];for(const k in odo)delete odo[k];
   for(const k in _liveTiles)delete _liveTiles[k];_realShotDoms.clear();domCount={};_domSig={};_lastRep=null;lastPulse=0;_wasScan=false;
-  renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayDone=[];_replayNext=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
+  renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayDone=[];_replayNext=0;_replayRest=[];_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
   $('shotgrid').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
