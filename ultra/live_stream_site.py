@@ -25,7 +25,7 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
 from __future__ import annotations
-import argparse, collections, gzip, hashlib, html, itertools, json, os, random, re, secrets, sys, threading, time, webbrowser, zlib
+import argparse, collections, gzip, hashlib, html, itertools, json, os, random, re, secrets, select as _select, socket as _socket, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit as _urlsplit
 
@@ -38,11 +38,12 @@ LIVE_TOKEN = os.environ.get("LIVE_TOKEN", "")   # if set, gate all routes behind
 def _load_env_file(path):
     """Tiny stdlib .env loader (so DM_*/DEEPSEEK_* work without importing web_common)."""
     try:
-        for ln in open(path, encoding="utf-8"):
-            ln = ln.strip()
-            if ln and not ln.startswith("#") and "=" in ln:
-                k, v = ln.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+        with open(path, encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip())
     except OSError:
         pass
 
@@ -218,11 +219,12 @@ def build_catalog(assets_dir: str, prefix: str) -> dict:
     for r in roots:
         gfile = os.path.join(r, f"{prefix}_gallery.txt")
         if os.path.exists(gfile):
-            for ln in open(gfile, encoding="utf-8"):
-                if "|" in ln:
-                    p, dom = ln.rstrip("\n").split("|", 1)
-                    if dom.strip():
-                        dommap.setdefault(os.path.basename(p), dom.strip())
+            with open(gfile, encoding="utf-8") as fh:
+                for ln in fh:
+                    if "|" in ln:
+                        p, dom = ln.rstrip("\n").split("|", 1)
+                        if dom.strip():
+                            dommap.setdefault(os.path.basename(p), dom.strip())
 
     seen_gal, seen_cse, seen_grid, seen_lc = set(), set(), set(), set()
     for r in roots:
@@ -614,7 +616,8 @@ def _real_aliases_for(prefix: str) -> list:
     for cand in (_real_aliases_path(prefix),
                  os.path.join(HERE, "campaigns", base, f"{base}.real_aliases.txt")):
         try:
-            return [l.strip() for l in open(cand, encoding="utf-8") if l.strip()][:40]
+            with open(cand, encoding="utf-8") as fh:
+                return [l.strip() for l in fh if l.strip()][:40]
         except OSError:
             continue
     return []
@@ -631,7 +634,8 @@ def _aliases_for(prefix: str) -> list:
     for cand in (os.path.join(HERE, f"{prefix}-aliases.txt"),
                  os.path.join(HERE, "campaigns", base, f"{base}-aliases.txt")):
         try:
-            return [l.strip() for l in open(cand, encoding="utf-8") if l.strip()][:10]
+            with open(cand, encoding="utf-8") as fh:
+                return [l.strip() for l in fh if l.strip()][:10]
         except OSError:
             continue
     return []
@@ -809,14 +813,15 @@ def _scan_links(prefix: str, bucket: str = "") -> list:
         return _crawl_media_links(cp, tokens)
     if os.path.exists(meta):
         out = []
-        for ln in open(meta, encoding="utf-8"):
-            try:
-                r = json.loads(ln)
-            except Exception:
-                continue
-            u = r.get("url", "")
-            if u and (not bucket or r.get("bucket") == bucket):
-                out.append(u)
+        with open(meta, encoding="utf-8") as fh:
+            for ln in fh:
+                try:
+                    r = json.loads(ln)
+                except Exception:
+                    continue
+                u = r.get("url", "")
+                if u and (not bucket or r.get("bucket") == bucket):
+                    out.append(u)
         return out
     if cp and bucket != "POSSIBLE":
         return _crawl_media_links(cp, tokens)
@@ -1219,7 +1224,7 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
     return res
 
 
-_crawl_cache: dict = {}          # path -> (mtime, parsed records) — skip re-parsing an unchanged file
+_crawl_cache: "collections.OrderedDict" = collections.OrderedDict()  # path -> (mtime, parsed records)
 _crawl_cache_lock = threading.Lock()
 
 
@@ -1235,6 +1240,7 @@ def load_crawl(path: str):
     with _crawl_cache_lock:
         hit = _crawl_cache.get(path)
         if hit and hit[0] == mt:
+            _crawl_cache.move_to_end(path)
             return hit[1]
     try:
         with open(path, encoding="utf-8") as fh:
@@ -1254,9 +1260,9 @@ def load_crawl(path: str):
         })
     with _crawl_cache_lock:
         _crawl_cache[path] = (mt, out)
-        if len(_crawl_cache) > 8:
-            _crawl_cache.clear()
-            _crawl_cache[path] = (mt, out)
+        _crawl_cache.move_to_end(path)
+        while len(_crawl_cache) > 8:
+            _crawl_cache.popitem(last=False)
     return out
 
 
@@ -2039,11 +2045,52 @@ class ScanJob:
 # slug + a unique, injective webscan_ scratch prefix per scan so cleanups never cross-delete).
 MAX_LIVE_SCANS = int(os.environ.get("MAX_LIVE_SCANS", "4"))     # concurrent scans admitted
 SESSION_TTL = float(os.environ.get("SESSION_TTL", "21600"))    # 6h idle → GC (relaunchable from disk)
+MAX_INMEM_SESSIONS = int(os.environ.get("MAX_INMEM_SESSIONS", "24"))  # LRU cap on idle in-memory sessions
 _SCAN_SLOTS = threading.BoundedSemaphore(MAX_LIVE_SCANS)
+_MEGA_SLOTS = threading.BoundedSemaphore(4)
+_MEGA_INFLIGHT: set = set()
+_MEGA_INFLIGHT_LOCK = threading.Lock()
+_SIDECAR_CACHE: "collections.OrderedDict" = collections.OrderedDict()  # fname -> ((mtime_ns, size), parsed_item)
+_SESS_DIR_SIG_CACHE = [None, ()]                                       # [dir_sig, disk_tuple]
+_SESS_DISK_GEN = 0
+_ALLOC_TRIM_FN = None
+_ALLOC_TRIM_AT = 0.0
+_ALLOC_TRIM_LOCK = threading.Lock()
 _BIG_SCAN_CV = threading.Condition()
 _BIG_SCAN_BUSY = False
 _BIG_SCAN_QUEUE: list = []
 SESS_DIR = os.path.join(HERE, ".live_sessions")                # tiny per-slug sidecars survive restart
+
+
+def _tune_glibc_allocator():
+    """Cap Linux glibc per-thread malloc arenas so transient HTTP/scan threads reuse arenas instead of
+    pinning fragmented 64 MB arenas in RSS after idle sessions are evicted."""
+    global _ALLOC_TRIM_FN
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-8, 2)  # M_ARENA_MAX = -8
+        _ALLOC_TRIM_FN = libc.malloc_trim
+    except Exception:
+        pass
+
+
+def _maybe_trim_allocator():
+    global _ALLOC_TRIM_AT
+    fn = _ALLOC_TRIM_FN
+    if fn is None:
+        return
+    now = time.monotonic()
+    with _ALLOC_TRIM_LOCK:
+        if now - _ALLOC_TRIM_AT < 2.0:
+            return
+        _ALLOC_TRIM_AT = now
+    try:
+        fn(0)
+    except Exception:
+        pass
 
 
 # All webscan_ scratch artifacts live UNDER this subdir (kept out of the repo root). The prefix carries
@@ -2076,12 +2123,14 @@ class LiveSession:
         self.readonly = readonly            # lazily rebuilt from disk (a done link) — no live scan
         self.auto = True                    # False on LANDING under legacy --mode replay/watch/auto
         self.created = time.time()
+        self.last_used = self.created
         self.viewers = 0
         self._producer = None
         self._prod_lock = threading.Lock()
         self._hydrate_lock = threading.Lock()
         self._hydrated = False
         self._deleted = False
+        self._evicted = False
         self._wake = threading.Event()
 
     def snapshot(self, _ver_out=None, _assets_out=None, slim=False, for_batch=False, include_cmd=True):
@@ -2105,6 +2154,7 @@ _DELETING: list = []         # slugs being deleted: a viewer coming back must no
 
 
 def _persist_session(sess):
+    global _SESS_DISK_GEN
     tmp = ""
     try:
         os.makedirs(SESS_DIR, exist_ok=True)
@@ -2114,6 +2164,8 @@ def _persist_session(sess):
             json.dump({"slug": sess.slug, "handle": sess.handle, "aliases": sess.aliases,
                        "prefix": sess.prefix, "created": sess.created}, fh)
         os.replace(tmp, path)
+        with _CACHE_LOCK:
+            _SESS_DISK_GEN += 1
     except Exception:
         if tmp:
             try:
@@ -2124,7 +2176,8 @@ def _persist_session(sess):
 
 def _load_session_sidecar(slug):
     try:
-        return json.load(open(os.path.join(SESS_DIR, slug + ".json"), encoding="utf-8"))
+        with open(os.path.join(SESS_DIR, slug + ".json"), encoding="utf-8") as fh:
+            return json.load(fh)
     except Exception:
         return None
 
@@ -2157,20 +2210,31 @@ def _recover_slug(path: str):
 
 
 def _sessions_sig():
-    """Cheap change signature for /api/sessions (0 file opens on cache hit)."""
-    disk = []
+    """Cheap change signature for /api/sessions (1 dir stat on steady disk, 0 file opens)."""
     try:
-        with os.scandir(SESS_DIR) as it:
-            for e in it:
-                if e.name.endswith(".json"):
-                    try:
-                        st = e.stat()
-                        disk.append((e.name, st.st_mtime_ns, st.st_size))
-                    except OSError:
-                        pass
+        st_dir = os.stat(SESS_DIR)
+        dir_sig = (SESS_DIR, _SESS_DISK_GEN, st_dir.st_mtime_ns, st_dir.st_ctime_ns)
     except OSError:
-        pass
-    disk.sort()
+        dir_sig = (SESS_DIR, _SESS_DISK_GEN, None, None)
+    with _CACHE_LOCK:
+        cached_disk = _SESS_DIR_SIG_CACHE[1] if _SESS_DIR_SIG_CACHE[0] == dir_sig else None
+    if cached_disk is None:
+        disk = []
+        try:
+            with os.scandir(SESS_DIR) as it:
+                for e in it:
+                    if e.name.endswith(".json"):
+                        try:
+                            st = e.stat()
+                            disk.append((e.name, st.st_mtime_ns, st.st_size))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        disk.sort()
+        cached_disk = tuple(disk)
+        with _CACHE_LOCK:
+            _SESS_DIR_SIG_CACHE[:] = [dir_sig, cached_disk]
     live = []
     with SESSIONS_LOCK:
         for slug, sess in sorted(SESSIONS.items()):
@@ -2181,7 +2245,7 @@ def _sessions_sig():
                 getattr(sc, "status", ""), getattr(sess.hub, "total", None),
                 getattr(sess, "viewers", 0),
             ))
-    return (tuple(disk), tuple(live))
+    return (cached_disk, tuple(live))
 
 
 def _sessions_list() -> list:
@@ -2189,16 +2253,46 @@ def _sessions_list() -> list:
     survive a restart — tagged running / queued / done, for the public 'Live scans on this server'
     panel. In-memory state wins (authoritative for the live scans); disk-only slugs are history."""
     items = {}
-    for fn in _glob.glob(os.path.join(SESS_DIR, "*.json")):
+    seen_files = set()
+    try:
+        with os.scandir(SESS_DIR) as it:
+            entries = [e for e in it if e.name.endswith(".json")]
+    except OSError:
+        entries = []
+    for e in entries:
+        seen_files.add(e.name)
         try:
-            d = json.load(open(fn, encoding="utf-8"))
-        except Exception:
+            st = e.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
             continue
-        slug = d.get("slug") or os.path.splitext(os.path.basename(fn))[0]
-        items[slug] = {"slug": slug, "handle": clean_handle(d.get("handle")) or "?",
-                       "prefix": os.path.basename(d.get("prefix") or ""),
-                       "created": d.get("created") or 0.0,
-                       "state": "done", "status": "", "total": None, "viewers": 0}
+        with _CACHE_LOCK:
+            cached = _SIDECAR_CACHE.get(e.name)
+            if cached is not None:
+                _SIDECAR_CACHE.move_to_end(e.name)
+        if cached is not None and cached[0] == sig:
+            item = dict(cached[1])
+        else:
+            try:
+                with open(e.path, encoding="utf-8") as fh:
+                    d = json.load(fh)
+            except Exception:
+                continue
+            slug = d.get("slug") or os.path.splitext(e.name)[0]
+            item = {"slug": slug, "handle": clean_handle(d.get("handle")) or "?",
+                    "prefix": os.path.basename(d.get("prefix") or ""),
+                    "created": d.get("created") or 0.0,
+                    "state": "done", "status": "", "total": None, "viewers": 0}
+            with _CACHE_LOCK:
+                _SIDECAR_CACHE[e.name] = (sig, dict(item))
+                _SIDECAR_CACHE.move_to_end(e.name)
+                while len(_SIDECAR_CACHE) > 2048:
+                    _SIDECAR_CACHE.popitem(last=False)
+        items[item["slug"]] = item
+    with _CACHE_LOCK:
+        for k in list(_SIDECAR_CACHE):
+            if k not in seen_files:
+                del _SIDECAR_CACHE[k]
     with SESSIONS_LOCK:
         for slug in _DELETING:
             items.pop(slug, None)
@@ -2253,8 +2347,11 @@ def _delete_session_now(slug: str):
             pass
     if not prefix:
         prefix = (_load_session_sidecar(slug) or {}).get("prefix") or ""
+    global _SESS_DISK_GEN
     try:
         os.remove(os.path.join(SESS_DIR, slug + ".json"))
+        with _CACHE_LOCK:
+            _SESS_DISK_GEN += 1
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -2271,14 +2368,99 @@ def _has_artifacts(prefix) -> bool:
 
 
 def session_gc():
-    """Evict finished, unwatched sessions older than the TTL (they relaunch from disk on demand).
-    Caller may or may not hold SESSIONS_LOCK — we snapshot under the lock either way is fine here
-    because we only ever call it while holding it."""
+    """Evict finished, unwatched sessions past SESSION_TTL or above MAX_INMEM_SESSIONS (LRU).
+    Running/queued scans and watched sessions (viewers > 0) are never evicted; evicted sessions
+    keep all on-disk artifacts and rebuild identically on demand. Caller holds SESSIONS_LOCK."""
     now = time.time()
-    drop = [s for s, sess in SESSIONS.items()
-            if not sess.scan.running and sess.viewers <= 0 and now - sess.created > SESSION_TTL]
+    idle = []
+    drop = []
+    for s, sess in SESSIONS.items():
+        if sess.scan.running or sess.viewers > 0:
+            continue
+        last_t = getattr(sess, "last_used", sess.created)
+        if now - last_t > SESSION_TTL:
+            drop.append(s)
+        else:
+            idle.append((last_t, s))
+    if MAX_INMEM_SESSIONS >= 0 and len(idle) > MAX_INMEM_SESSIONS:
+        idle.sort()
+        drop.extend(s for _, s in idle[:len(idle) - MAX_INMEM_SESSIONS])
     for s in drop:
-        del SESSIONS[s]
+        ev = SESSIONS.pop(s, None)
+        if ev is not None:
+            ev._evicted = True
+            ev._wake.set()
+    return len(drop)
+
+
+def _fast_report_sig(prefix: str, crawl_path):
+    if not prefix:
+        return None
+    meta = os.path.join(HERE, "exports", f"{prefix}_latest", "metadata.jsonl")
+    return (_file_sig(_mega_path(prefix)), _file_sig(crawl_path) if crawl_path else None, _file_sig(meta))
+
+
+def _refresh_session(sess):
+    """Refresh an unwatched session's Hub inline only when its disk stat signature changed (0 threads)."""
+    hub, prefix, scan = sess.hub, sess.prefix, sess.scan
+    if sess._hydrated and not scan.running and prefix:
+        now = time.monotonic()
+        if (now - getattr(sess, "_last_cat_check", 0.0) < 2.0
+                and _fast_report_sig(prefix, getattr(sess, "_known_crawl", None)) == getattr(sess, "_fast_sig", None)):
+            return
+    with sess._hydrate_lock:
+        if sess._deleted:
+            return
+        disk_sig = _session_disk_sig(sess.assets_dir, prefix, scan)
+        if disk_sig != getattr(sess, "_hydrated_sig", None):
+            try:
+                rep = build_report_live(sess.assets_dir, prefix, scan)
+                hub.mode = "report"
+                hub.source = f"live crawl · {prefix}" if prefix else "(no scan yet)"
+                hub.set_report(rep, _feed_sample(rep))
+                sess._hydrated_sig = disk_sig
+                if scan.running:
+                    hub.set_status(f"scanning @{scan.handle} — {scan.status} · "
+                                   f"{rep['total']:,} links / {len(rep['domains'])} sites so far")
+                elif rep["total"]:
+                    hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
+                                   f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
+                else:
+                    hub.set_status("no scan yet — start a deep scan to begin")
+            except Exception:
+                pass
+        if prefix:
+            try:
+                cat_sig = _catalog_roots_sig(sess.assets_dir, prefix)
+                if cat_sig != getattr(sess, "_hydrated_cat_sig", None):
+                    hub.set_assets(build_catalog(sess.assets_dir, prefix))
+                    sess._hydrated_cat_sig = cat_sig
+            except Exception:
+                pass
+            cp = disk_sig[4] if len(disk_sig) > 4 else None
+            sess._known_crawl = cp
+            sess._fast_sig = _fast_report_sig(prefix, cp)
+            sess._last_cat_check = time.monotonic()
+        sess._hydrated = True
+
+
+def _start_mega_once(prefix: str, aliases, wanted):
+    """Run _find_mega at most once in-flight per prefix, bounded by _MEGA_SLOTS."""
+    with _MEGA_INFLIGHT_LOCK:
+        if prefix in _MEGA_INFLIGHT:
+            return
+        _MEGA_INFLIGHT.add(prefix)
+
+    def _work():
+        try:
+            with _MEGA_SLOTS:
+                if wanted() and not os.path.exists(_mega_path(prefix)):
+                    _find_mega(prefix, aliases, wanted=wanted)
+        finally:
+            with _MEGA_INFLIGHT_LOCK:
+                _MEGA_INFLIGHT.discard(prefix)
+
+    threading.Thread(target=_work, daemon=True).start()
 
 
 def _catalog_roots_sig(assets_dir: str, prefix: str):
@@ -2342,6 +2524,11 @@ def _hydrate_session(sess):
             rep = build_report_live(sess.assets_dir, prefix, sess.scan)
             hub.set_report(rep, _feed_sample(rep))
             sess._hydrated_sig = disk_sig
+            if prefix:
+                cp = disk_sig[4] if len(disk_sig) > 4 else None
+                sess._known_crawl = cp
+                sess._fast_sig = _fast_report_sig(prefix, cp)
+                sess._last_cat_check = time.monotonic()
             if rep["total"]:
                 hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
                                f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
@@ -2359,6 +2546,8 @@ def session_get(slug, create_readonly=True):
         return None
     with SESSIONS_LOCK:
         sess = SESSIONS.get(slug)
+        if sess is not None:
+            sess.last_used = time.time()
     if sess:
         if sess.readonly and not sess._hydrated:
             _hydrate_session(sess)
@@ -2381,24 +2570,28 @@ def session_get(slug, create_readonly=True):
     cand.scan.aliases = (_real_aliases_for(prefix) or list(cand.aliases)
                          or ([cand.handle] if cand.handle else []))
     fresh = False
+    evicted = 0
     with SESSIONS_LOCK:
         sess = SESSIONS.get(slug)
         if sess is None:
             if slug in _DELETING or not _has_artifacts(prefix):
                 return None
             SESSIONS[slug] = cand
+            evicted = session_gc()
             sess = cand
             fresh = True
+        else:
+            sess.last_used = time.time()
+    if evicted:
+        _maybe_trim_allocator()
     if sess.readonly and not sess._hydrated:
         _hydrate_session(sess)
         with SESSIONS_LOCK:
             if SESSIONS.get(slug) is not sess:
                 return None
-    # a report from before the Mega search gets it on its first opening
+    # a report from before the Mega search gets it on its first opening (deduped + bounded)
     if fresh and sess.scan.aliases and not os.path.exists(_mega_path(prefix)):
-        threading.Thread(target=_find_mega, args=(prefix, sess.scan.aliases),
-                         kwargs={"wanted": lambda: not sess._deleted}, daemon=True).start()
-    sess.ensure_producer()
+        _start_mega_once(prefix, sess.scan.aliases, lambda: not sess._deleted)
     return sess
 
 
@@ -2430,12 +2623,20 @@ def session_start(handle, aliases, no_cse=False, no_variations=False):
             slug = secrets.token_urlsafe(9)
         sess = LiveSession(slug, handle=handle, aliases=aliases)
         with SESSIONS_LOCK:
-            session_gc()
+            ev = session_gc()
             SESSIONS[slug] = sess
+        if ev:
+            _maybe_trim_allocator()
         _persist_session(sess)
+        def _on_release():
+            try:
+                _SCAN_SLOTS.release()
+            finally:
+                sess._wake.set()
+
         started = sess.scan.start(handle, aliases, sess.prefix,
                                   on_done=lambda pfx: _finalize_session(sess),
-                                  on_release=_SCAN_SLOTS.release,
+                                  on_release=_on_release,
                                   no_cse=no_cse, no_variations=no_variations)
         if not started:
             return None, "already running"
@@ -2453,7 +2654,10 @@ def _finalize_session(sess):
     """Clean finish — rebuild the visual catalog from the scan's own artifacts."""
     try:
         sess.assets_dir = _assets_dir_for(sess.prefix)
+        cat_sig = _catalog_roots_sig(sess.assets_dir, sess.prefix)
         sess.hub.set_assets(build_catalog(sess.assets_dir, sess.prefix))
+        sess._hydrated_cat_sig = cat_sig
+        sess.hub._wall_keep_cache.clear()
     except Exception:
         pass
 
@@ -2691,10 +2895,11 @@ def _load_wall_block() -> set:
     doms = set(_WALL_BLOCK_BUILTIN)
     p = os.path.join(HERE, "fake_aggregators.txt")
     try:
-        for ln in open(p, encoding="utf-8"):
-            ln = ln.split("#", 1)[0].strip().lower()
-            if ln:
-                doms.add(ln)
+        with open(p, encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.split("#", 1)[0].strip().lower()
+                if ln:
+                    doms.add(ln)
     except OSError:
         pass
     return doms
@@ -2867,7 +3072,7 @@ def producer_session(sess, poll: float = 1.5):
     last_rep = hub.report if last_disk_sig is not None else None
     drained_sig = None
     idle_rounds = 0
-    while not sess._deleted and not hub.closed:
+    while not sess._deleted and not sess._evicted and not hub.closed:
         scan = sess.scan
         disk_sig = _session_disk_sig(sess.assets_dir, prefix, scan)
         if disk_sig != last_disk_sig or last_rep is None:
@@ -2888,13 +3093,15 @@ def producer_session(sess, poll: float = 1.5):
         if prefix and scan.running and last_rep.get("phase") == "scanning" and disk_sig != drained_sig:
             if not _stream_new_media(hub, prefix, cap=200):
                 drained_sig = disk_sig       # a pass sends a few per site: only an empty one means all sent
+        elif not scan.running and hub._wall_keep_cache:
+            hub._wall_keep_cache.clear()
         # keep the visual catalog fresh only when its stat signature changes (0 file opens when idle)
         if prefix:
             try:
                 cat_sig = _catalog_roots_sig(sess.assets_dir, prefix)
                 if cat_sig != last_cat_sig:
                     cat = build_catalog(sess.assets_dir, prefix)
-                    last_cat_sig = cat_sig
+                    last_cat_sig = sess._hydrated_cat_sig = cat_sig
                     sig = (len(cat["gallery"]), len(cat["cse"]), len(cat["grids"]),
                            len(cat["linkcards"]), len(cat["gimages"]))
                     if sig != last_asset_sig:
@@ -2905,7 +3112,13 @@ def producer_session(sess, poll: float = 1.5):
         running = bool(scan.running)
         active = running or sess.viewers > 0
         idle_rounds = 0 if active else idle_rounds + 1
-        if idle_rounds >= 2:                 # done + unwatched → settle and stop (relaunchable)
+        if idle_rounds >= 1:                 # done + unwatched → final refresh already ran, exit promptly
+            if hub._wall_keep_cache:
+                hub._wall_keep_cache.clear()
+            with SESSIONS_LOCK:
+                ev = session_gc()
+            if ev:
+                _maybe_trim_allocator()
             return
         if running:
             sleep_s = 0.15 if hub.total == 0 else min(poll, 0.5)
@@ -2913,7 +3126,7 @@ def producer_session(sess, poll: float = 1.5):
             sleep_s = min(poll * 2, 5.0)
         if sess._wake.wait(sleep_s):
             sess._wake.clear()
-            if sess._deleted or hub.closed:
+            if sess._deleted or sess._evicted or hub.closed:
                 return
 
 
@@ -3507,14 +3720,14 @@ def make_handler(page_html: bytes):
         boot_assets_pre = b'<script id="__assets" type="application/json">'
         boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
     _assets_ser_lock = threading.Lock()
-    _assets_ser_cache = [None, b"{}", None, None]   # [assets, raw_bytes, gz_bytes, etag]
+    _assets_ser_cache: "collections.OrderedDict" = collections.OrderedDict()
     _json_cache_lock = threading.Lock()
     _sessions_cache = [None, None, b"[]", None]      # [sig, etag, raw_bytes, gz_bytes]
     _state_cache: "collections.OrderedDict" = collections.OrderedDict()
     _replay_cache: "collections.OrderedDict" = collections.OrderedDict()
     _domlinks_cache: "collections.OrderedDict" = collections.OrderedDict()
     _boot_lock = threading.Lock()
-    _boot_cache = {}   # slug -> (init_json, assets, raw_bytes, gz_bytes)
+    _boot_cache: "collections.OrderedDict" = collections.OrderedDict()   # slug -> (init_json, asset_ver, raw_bytes, gz_bytes)
     _sse_cache_lock = threading.Lock()
     _sse_state_cache: "collections.OrderedDict" = collections.OrderedDict()
     _sse_batch_cache: "collections.OrderedDict" = collections.OrderedDict()
@@ -3679,8 +3892,25 @@ def make_handler(page_html: bytes):
             gz = None
         return etag, raw, gz
 
+    def _sock_closed(conn) -> bool:
+        try:
+            fd = conn.fileno()
+            if fd < 0:
+                return True
+            rdy, _, _ = _select.select([fd], [], [], 0)
+            if not rdy:
+                return False
+            return not conn.recv(1, _socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+        except Exception:
+            return False
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60
 
         def log_message(self, *a):  # quiet
             pass
@@ -3799,20 +4029,31 @@ def make_handler(page_html: bytes):
                 slug = path[3:]
                 sess = session_get(slug)
                 if sess is not None and not sess.scan.running:
-                    ver_box, assets_box = [], []
-                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box, slim=True)
-                    ver = ver_box[0] if ver_box else 0
-                    snap["_ver"] = ver
-                    assets_full = assets_box[0] if assets_box else {}
-                    has_assets = any(assets_full.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
-                    if has_assets:
-                        snap["assets_streamed"] = True
-                    else:
-                        snap["assets"] = {}
-                    init = _safe_inline_json(snap)
+                    if sess.auto and sess.prefix and sess.viewers <= 0:
+                        _refresh_session(sess)
+                    with sess.hub.cv:
+                        h_sig = (sess.hub.run_id, sess.hub.seq, sess.hub._ver, sess.hub._asset_ver,
+                                 sess.hub.status, sess.hub.done, sess.hub._rep_id)
+                    sc = sess.scan
+                    with sc.cv:
+                        sc_sig = (sc.seq, sc.handle, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
+                    boot_sig = (h_sig, sc_sig, sess.prefix, _HAVE_CHAT, SCAN_ENABLED, tuple(sorted(DM.items())))
                     with _boot_lock:
                         hit = _boot_cache.get(slug)
-                    if hit is None or hit[0] != init or hit[1] is not assets_full:
+                        if hit is not None:
+                            _boot_cache.move_to_end(slug)
+                    if hit is None or hit[0] != boot_sig:
+                        ver_box, assets_box = [], []
+                        snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box, slim=True)
+                        ver = ver_box[0] if ver_box else 0
+                        snap["_ver"] = ver
+                        assets_full = assets_box[0] if assets_box else {}
+                        has_assets = any(assets_full.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
+                        if has_assets:
+                            snap["assets_streamed"] = True
+                        else:
+                            snap["assets"] = {}
+                        init = _safe_inline_json(snap)
                         if has_assets:
                             # Stream lean snapshot before main <script> so counts/layout paint immediately,
                             # then stream heavy assets (incl. base64 gimages) right after in the same response.
@@ -3820,12 +4061,13 @@ def make_handler(page_html: bytes):
                                    + boot_assets_pre + _safe_inline_json(assets_full) + boot_assets_post)
                         else:
                             raw = boot_pre + init + boot_mid + boot_tail_plain
-                        hit = (init, assets_full, raw, gzip.compress(raw, compresslevel=5))
+                        hit = (boot_sig, raw, gzip.compress(raw, compresslevel=5))
                         with _boot_lock:
-                            if slug not in _boot_cache and len(_boot_cache) >= 8:
-                                _boot_cache.clear()
                             _boot_cache[slug] = hit
-                    self._send(200, "text/html; charset=utf-8", hit[2], extra=set_cookie, pre_gz=hit[3])
+                            _boot_cache.move_to_end(slug)
+                            while len(_boot_cache) > 8:
+                                _boot_cache.popitem(last=False)
+                    self._send(200, "text/html; charset=utf-8", hit[1], extra=set_cookie, pre_gz=hit[2])
                 else:
                     self._send(200, "text/html; charset=utf-8", running_html, extra=set_cookie, pre_gz=running_gz)
             elif path.startswith("/s"):
@@ -3849,9 +4091,12 @@ def make_handler(page_html: bytes):
                 if sess is None:
                     self._send(404, "application/json", b'{"error":"unknown job"}')
                     return
-                sess.ensure_producer()
+                if sess.scan.running or sess.viewers > 0:
+                    sess.ensure_producer()
+                elif sess.auto:
+                    _refresh_session(sess)
                 with sess.hub.cv:
-                    h_sig = (sess.hub.seq, sess.hub._ver, sess.hub.status, sess.hub.done, sess.hub._rep_id)
+                    h_sig = (sess.hub.run_id, sess.hub.seq, sess.hub._ver, sess.hub.status, sess.hub.done, sess.hub._rep_id)
                 sc = sess.scan
                 with sc.cv:
                     sc_sig = (sc.seq, sc.handle, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
@@ -3873,13 +4118,25 @@ def make_handler(page_html: bytes):
                 self._send_cached_json(*hit)
             elif path == "/api/assets":
                 sess = self._session()
-                obj = sess.hub.assets if sess else {}
+                if sess is None:
+                    etag, raw, gz = _pack_json_cached({})
+                    self._send_cached_json(etag, raw, gz)
+                    return
+                with sess.hub.cv:
+                    obj = sess.hub.assets
+                    akey = (sess.slug, sess.hub.run_id, sess.hub._asset_ver)
                 with _assets_ser_lock:
-                    if _assets_ser_cache[0] is not obj or _assets_ser_cache[3] is None:
-                        etag, raw, gz = _pack_json_cached(obj)
-                        _assets_ser_cache[:] = [obj, raw, gz, etag]
-                    raw, gz, etag = _assets_ser_cache[1], _assets_ser_cache[2], _assets_ser_cache[3]
-                self._send_cached_json(etag, raw, gz)
+                    hit = _assets_ser_cache.get(akey)
+                    if hit is not None:
+                        _assets_ser_cache.move_to_end(akey)
+                if hit is None:
+                    hit = _pack_json_cached(obj)
+                    with _assets_ser_lock:
+                        _assets_ser_cache[akey] = hit
+                        _assets_ser_cache.move_to_end(akey)
+                        while len(_assets_ser_cache) > 8:
+                            _assets_ser_cache.popitem(last=False)
+                self._send_cached_json(*hit)
             elif path == "/api/stream":
                 self._sse()
             elif path == "/asset":
@@ -4131,6 +4388,7 @@ def make_handler(page_html: bytes):
                              + json.dumps(snap0, separators=(",", ":")).encode("utf-8") + b"\n\n")
                     last = snap0["seq"]
                     last_cmd = snap0["cmd"]
+                ping_at = time.monotonic() + 10.0
                 while True:
                     if sess._deleted:
                         self.close_connection = True
@@ -4138,7 +4396,8 @@ def make_handler(page_html: bytes):
                             self.wfile.write(comp.flush(zlib.Z_FINISH))
                             self.wfile.flush()
                         break
-                    new, cur, running = scan.wait_after(last, timeout=10)
+                    wait_s = min(0.5, max(0.0, ping_at - time.monotonic()))
+                    new, cur, running = scan.wait_after(last, timeout=wait_s)
                     if sess._deleted:
                         self.close_connection = True
                         if comp is not None:
@@ -4158,8 +4417,14 @@ def make_handler(page_html: bytes):
                                                "scan": scan.meta_snapshot(include_cmd=inc_cmd)},
                                               separators=(",", ":")).encode("utf-8") + b"\n\n")
                         last = cur
+                        ping_at = time.monotonic() + 10.0
                     elif running:
-                        send_sse(b": ping\n\n")
+                        if _sock_closed(self.connection):
+                            self.close_connection = True
+                            break
+                        if time.monotonic() >= ping_at:
+                            send_sse(b": ping\n\n")
+                            ping_at = time.monotonic() + 10.0
                     if not running and last >= cur:
                         cur_cmd = scan.cmd
                         send_sse(f"id: {run}:{cur}\nevent: end\ndata: ".encode("ascii")
@@ -4173,6 +4438,8 @@ def make_handler(page_html: bytes):
                 pass
             except Exception:
                 pass
+            finally:
+                self.close_connection = True
 
         def _asset(self):
             from urllib.parse import urlparse, parse_qs, unquote
@@ -4262,33 +4529,51 @@ def make_handler(page_html: bytes):
             self._send(200, ctype, body, extra=hdrs)
 
         def _sse(self):
-            sess = self._session()
-            if sess is None:
-                self._send(404, "application/json", b'{"error":"unknown job"}')
-                return
-            sess.ensure_producer()
+            slug = self._job()
+            if not slug:
+                sess = LANDING
+                with SESSIONS_LOCK:
+                    sess.viewers += 1
+                    sess.last_used = time.time()
+            else:
+                sess = None
+                for _ in range(3):
+                    cand = session_get(slug)
+                    if cand is None:
+                        break
+                    with SESSIONS_LOCK:
+                        if SESSIONS.get(slug) is cand and not cand._deleted:
+                            cand.viewers += 1
+                            cand.last_used = time.time()
+                            sess = cand
+                            break
+                if sess is None:
+                    self._send(404, "application/json", b'{"error":"unknown job"}')
+                    return
             hub = sess.hub
-            with SESSIONS_LOCK:                       # count this viewer (keeps the producer alive)
-                sess.viewers += 1
-            use_gz = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
-            comp = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gz else None
-
-            def send_sse(raw: bytes):
-                if comp is not None:
-                    self.wfile.write(comp.compress(raw) + comp.flush(zlib.Z_SYNC_FLUSH))
-                else:
-                    self.wfile.write(raw)
-                self.wfile.flush()
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "keep-alive")
-            if use_gz:
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
-            self.end_headers()
             try:
+                if sess.scan.running or sess.prefix:
+                    sess.ensure_producer()
+                elif sess.auto:
+                    _refresh_session(sess)
+                use_gz = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                comp = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gz else None
+
+                def send_sse(raw: bytes):
+                    if comp is not None:
+                        self.wfile.write(comp.compress(raw) + comp.flush(zlib.Z_SYNC_FLUSH))
+                    else:
+                        self.wfile.write(raw)
+                    self.wfile.flush()
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "keep-alive")
+                if use_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.end_headers()
                 from urllib.parse import urlparse, parse_qs
                 q = parse_qs(urlparse(self.path).query)
                 skip_snap = (q.get("skip_snap") or [""])[0] == "1"
@@ -4332,6 +4617,7 @@ def make_handler(page_html: bytes):
                     send_sse(snap_frame)
                     send_sse(assets_frame)
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
+                ping_at = time.monotonic() + 10.0
                 while True:
                     if hub.closed or sess._deleted:
                         self.close_connection = True
@@ -4339,7 +4625,8 @@ def make_handler(page_html: bytes):
                             self.wfile.write(comp.flush(zlib.Z_FINISH))
                             self.wfile.flush()
                         break
-                    new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=10)
+                    wait_s = min(0.5, max(0.0, ping_at - time.monotonic()))
+                    new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=wait_s)
                     if hub.closed or sess._deleted:
                         self.close_connection = True
                         if comp is not None:
@@ -4358,8 +4645,14 @@ def make_handler(page_html: bytes):
                             last_cmd = cur_cmd
                         _send_batch_chunks(send_sse, sess, last, new, cur, cur_ver, inc_cmd=inc_cmd)
                         last, last_ver = cur, cur_ver
+                        ping_at = time.monotonic() + 10.0
                     else:
-                        send_sse(b": ping\n\n")
+                        if _sock_closed(self.connection):
+                            self.close_connection = True
+                            break
+                        if time.monotonic() >= ping_at:
+                            send_sse(b": ping\n\n")
+                            ping_at = time.monotonic() + 10.0
                     if done and last >= cur:
                         send_sse(f"event: done\nid: {run}:{cur}:{cur_ver}\ndata: {{}}\n\n".encode("ascii"))
                         if comp is not None:
@@ -4371,8 +4664,16 @@ def make_handler(page_html: bytes):
             except Exception:
                 pass
             finally:
+                self.close_connection = True
+                ev = 0
                 with SESSIONS_LOCK:
                     sess.viewers = max(0, sess.viewers - 1)
+                    sess.last_used = time.time()
+                    if sess.viewers == 0 and not sess.scan.running:
+                        sess._wake.set()
+                        ev = session_gc()
+                if ev:
+                    _maybe_trim_allocator()
 
     return H
 
@@ -6188,6 +6489,7 @@ if(!U)__boot();
 
 
 def main():
+    _tune_glibc_allocator()
     ap = argparse.ArgumentParser(description="Live 'watch the leaks grow' stream site.")
     ap.add_argument("--mode", choices=["report", "auto", "watch", "replay"], default="report")
     ap.add_argument("--watch", default=None,
