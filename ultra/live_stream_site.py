@@ -1144,6 +1144,9 @@ class Hub:
     def set_report(self, rep: dict, feed: list):
         """Publish the full report state (real leak data) and refresh the live link feed. Only
         genuinely-new links flash; the rest are seeded so re-polling doesn't re-flash everything."""
+        by_dom = rep.get("by_domain") or {}
+        for d in rep["domains"]:            # lets an open group notice swapped links at an unchanged count
+            d["s"] = zlib.crc32("\n".join(x["url"] for x in (by_dom.get(d["domain"]) or ())[:800]).encode("utf-8", "replace")) & 0xffff
         with self.cv:
             if rep != self.report:
                 self._rep_id = next(_REP_IDS)
@@ -2779,7 +2782,7 @@ _JS_MANGLE_SYMS = (
     "HERO_FACES", "SS_MAXPANELS", "REPLAY_MEDIA_CAP", "WALL_MAX",
     "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
-    "_byDom", "_doms", "_ldCSS", "_ldJS", "_need", "_get", "_auto", "_form", "_idleForm", "_reload", "_restore", "_KEEP", "_RETRY", "_svg", "_BL", "_ld", "_rl",
+    "_byDom", "_doms", "_domSig", "_odoA", "_odoOn", "_odoRaf", "_odoStep", "_ldCSS", "_ldJS", "_need", "_get", "_auto", "_form", "_idleForm", "_reload", "_restore", "_KEEP", "_RETRY", "_svg", "_BL", "_ld", "_rl",
     "PHASE", "REPLAY", "PREFIX", "optOn", "buildCard", "assetSig",
 )
 
@@ -4374,9 +4377,24 @@ const _hidePop=()=>$('cardpop').classList.remove('show');
 $('cardclose').onclick=_hidePop;$('cardpop').onclick=e=>{if(e.target===$('cardpop'))_hidePop()};
 D.addEventListener('keydown',e=>{if(e.key==='Escape')_hidePop()});
 $('newscanbtn').onclick=()=>{if(!U)return openScan();_form().then(()=>openScan(),st=>{if(!st)toast(_RETRY);});};
-function setNum(id,target,instant){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur||instant){odo[id]=target;el.textContent=fmt(target);return}
-  odo[id]=target;const t0=performance.now();
-  (function step(t){const k=Math.max(0,Math.min(1,(t-t0)/800));el.textContent=fmt(cur+(target-cur)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(t0);}
+const _odoA={};let _odoOn=false,_odoRaf=0;
+function _odoStep(t){
+  _odoOn=false;_odoRaf=0;let more=0;
+  for(const id in _odoA){
+    const a=_odoA[id],k=Math.max(0,Math.min(1,(t-a.t0)/800)),v=a.from+(a.to-a.from)*(1-Math.pow(1-k,3));
+    a.cur=v;a.el.textContent=fmt(v);
+    if(k<1)more=1;else delete _odoA[id];
+  }
+  if(more){_odoOn=true;_odoRaf=requestAnimationFrame(_odoStep);}
+}
+function setNum(id,target,instant){
+  const el=$(id);if(!el)return;const cur=odo[id]||0;
+  if(target===cur||instant){delete _odoA[id];odo[id]=target;const s=fmt(target);if(el.textContent!==s)el.textContent=s;return;}
+  const prev=_odoA[id],from=prev?prev.cur:cur;
+  odo[id]=target;_odoA[id]={el,from,to:target,t0:performance.now(),cur:from};
+  if(!prev)el.textContent=fmt(from);
+  if(!_odoOn){_odoOn=true;_odoRaf=requestAnimationFrame(_odoStep);}
+}
 
 $('reveal').addEventListener('change',e=>D.body.classList.toggle('revealed',e.target.checked));
 
@@ -4926,16 +4944,20 @@ function renderChips(rep){
   if(el.childElementCount===al.length&&el.dataset.k===k)return;
   el.innerHTML='';el.dataset.k=k;al.forEach(a=>{const c=ce('span');c.className='chip2';c.textContent=a;el.appendChild(c);});
 }
+let _domSig={};
 function applyReport(rep,byDomain){
-  const pp=_lastRep?_lastRep.phase:'',pt=_lastRep?_lastRep.total:-1,pc=Boolean(pp&&pp!==rep.phase),rc=Boolean(_lastRep&&(pc||pt!==rep.total));
+  const pp=_lastRep?_lastRep.phase:'',pc=Boolean(pp&&pp!==rep.phase),sg={};
   _lastRep=rep;
-  if(rc){const w=$('groups');if(w)[...w.children].forEach(c=>{if(c.dataset){c.dataset.loaded='';c._inv=true;}});}
   renderChips(rep);
-  domCount={};rep.domains.forEach(d=>domCount[d.domain]=d.n);
+  domCount={};rep.domains.forEach(d=>{domCount[d.domain]=d.n;sg[d.domain]=d.n+'/'+d.s;});
   repPages=rep.pages||0;
   Object.keys(_byDom).forEach(k=>{if(domCount[k]==null)delete _byDom[k];});
   if(byDomain)Object.keys(byDomain).forEach(k=>{if(domCount[k]==null)return;const inc=byDomain[k]||[],cur=_byDom[k];
     if(!cur||pc||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;});
+  const wg=$('groups');
+  if(wg)[...wg.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');
+    if(dm&&c.dataset&&(pc||_domSig[dm]!==sg[dm])){c.dataset.loaded='';c._inv=true;}});
+  _domSig=sg;
   _doms=rep.domains;
   const inst=rep.phase!=='scanning'&&!odo.s_total,nd=rep.domains.length,q=rep.quote||0,mo=rep.monthly||0,md=rep.direct_media||0,pg=Math.max(0,(rep.total||0)-md),sc=rep.phase==='scanning';
   [['h_leaks',rep.total],['h_sites',nd],['s_total',rep.total],['s_likely',rep.likely],['s_sites',nd],['s_dm',md]].forEach(([k,v])=>setNum(k,v,inst));
@@ -5110,7 +5132,11 @@ $('cmdcopy').onclick=()=>{const t=$('scancmdpre').textContent;if(!t)return;
 $('scancancel').onclick=()=>{$('scancancel').textContent='stopping…';fetch(api('/api/scan/cancel'),{method:'POST'})};
 function openScan(){document.body.classList.add('scanopen');$('scanpanel').scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>$('scanhandle').focus(),250)}
 function resetReportTiles(){
-  wallSeen.clear();_wallQ.length=0;if(_wallPump){clearInterval(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
+  wallSeen.clear();_wallQ.length=0;if(_wallPump){clearTimeout(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
+  if(_ssTimer){clearTimeout(_ssTimer);_ssTimer=null;}
+  if(_odoOn&&_odoRaf&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(_odoRaf);_odoRaf=0;_odoOn=false;}
+  for(const k in _odoA)delete _odoA[k];for(const k in odo)delete odo[k];
+  for(const k in _liveTiles)delete _liveTiles[k];_realShotDoms.clear();domCount={};_domSig={};_lastRep=null;lastPulse=0;
   renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayDone=[];_replayNext=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
   $('shotgrid').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();
