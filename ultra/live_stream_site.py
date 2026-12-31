@@ -1172,21 +1172,23 @@ class Hub:
             self.status = "complete"
             self.cv.notify_all()
 
-    def snapshot(self, scan=None, prefix="", slug="", _ver_out=None, _assets_out=None):
+    def snapshot(self, scan=None, prefix="", slug="", _ver_out=None, _assets_out=None,
+                 slim=False, for_batch=False, include_cmd=True):
         with self.cv:
             if _ver_out is not None:
                 _ver_out.append(self._ver)
             if _assets_out is not None:
                 _assets_out.append(self.assets)
-            top = sorted(self.domains.items(), key=lambda kv: -kv[1])
-            return {
+            rep_phase = self.report.get("phase")
+            scan_obj = (
+                scan.meta_snapshot(include_cmd=include_cmd, include_progress=True)
+                if (scan and slim)
+                else (scan.snapshot() if scan else _idle_scan_snapshot(slim=slim))
+            )
+            out = {
                 "seq": self.seq, "total": self.total, "pages": self.pages,
-                "domain_count": len(self.domains),
-                "elapsed": round(time.time() - self.started, 1),
                 "mode": self.mode, "source": self.source, "status": self.status,
                 "done": self.done,
-                "domains": [{"domain": d, "n": n} for d, n in top[:60]],
-                "recent": self.recent[-40:],
                 "asset_counts": {k: len(v) for k, v in self.assets.items()},
                 "report": {k: self.report.get(k) for k in
                            ("likely", "possible", "total", "pages", "direct_media",
@@ -1194,13 +1196,23 @@ class Hub:
                             "google_total", "handle", "n_hosting", "n_sites", "quote", "mega")},
                 "by_domain": _preview_by_domain(self.report.get("by_domain", {}),
                                                 self.report.get("domains", [])),
-                "dm": DM,
-                "chat_enabled": _HAVE_CHAT,
-                "scan_enabled": SCAN_ENABLED,
-                "scan": scan.snapshot() if scan else _idle_scan_snapshot(),
-                "prefix": prefix,
-                "slug": slug,
+                "scan": scan_obj,
             }
+            if not slim:
+                top = sorted(self.domains.items(), key=lambda kv: -kv[1])
+                out["domain_count"] = len(self.domains)
+                out["elapsed"] = round(time.time() - self.started, 1)
+                out["domains"] = [{"domain": d, "n": n} for d, n in top[:60]]
+                out["recent"] = self.recent[-40:]
+            elif not for_batch and rep_phase == "scanning":
+                out["recent"] = self.recent[-40:]
+            if not for_batch:
+                out["dm"] = DM
+                out["chat_enabled"] = _HAVE_CHAT
+                out["scan_enabled"] = SCAN_ENABLED
+                out["prefix"] = prefix
+                out["slug"] = slug
+            return out
 
     def wait_after(self, seq: int, timeout: float):
         """Block until seq advances past `seq` or `timeout`. Return events after seq."""
@@ -1230,9 +1242,24 @@ class Hub:
 SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{6,24}$")
 
 
-def _idle_scan_snapshot():
-    return {"running": False, "status": "idle", "handle": "", "prefix": "",
-            "seq": 0, "rc": None, "cmd": "", "phase": "", "lines": []}
+_STEP_MAP = {
+    "scan": 0, "cse": 1, "gshots": 1, "gcapture": 1, "images": 1,
+    "seed": 2, "seedurl": 2, "crawl": 3, "clean": 4, "triage": 5,
+    "gallery": 6, "export": 7, "report": 7,
+}
+_STEP_TAG_RE = re.compile(r"\[([a-z]+)\]")
+_PROG_PAIR_RE = re.compile(r"\[(\d+)\s*/\s*(\d+)\]")
+
+
+def _idle_scan_snapshot(slim: bool = False):
+    d = {"running": False, "status": "idle", "handle": "", "prefix": "",
+         "seq": 0, "rc": None, "cmd": "", "phase": ""}
+    if slim:
+        d["step_idx"] = -1
+        d["prog"] = None
+    else:
+        d["lines"] = []
+    return d
 
 
 class ScanJob:
@@ -1287,6 +1314,8 @@ class ScanJob:
         self.events: list = []
         self.seq = 0
         self.rc = None
+        self._step_idx = -1
+        self._prog = None
         self._procs = []            # live subprocesses (phase 1 runs two concurrently)
         self._cancelled = False
         self._gshots_lk = threading.Lock()  # single-flight guard for mid-scan Google-Images renders
@@ -1302,12 +1331,31 @@ class ScanJob:
                     "phase": self.phase,
                     "lines": [e["line"] for e in self.events[-120:]]}
 
+    def meta_snapshot(self, include_cmd: bool = True, include_progress: bool = False):
+        with self.cv:
+            d = {"running": self.running, "status": self.status, "handle": self.handle,
+                 "prefix": self.prefix, "seq": self.seq, "rc": self.rc, "phase": self.phase}
+            if include_cmd:
+                d["cmd"] = self.cmd
+            if include_progress:
+                d["step_idx"] = self._step_idx
+                d["prog"] = list(self._prog) if self._prog else None
+            return d
+
     def _log(self, line: str):
         with self.cv:
             self.seq += 1
             self.events.append({"seq": self.seq, "line": line})
             if len(self.events) > 800:
                 self.events = self.events[-800:]
+            m_step = _STEP_TAG_RE.search(line)
+            if m_step:
+                si = _STEP_MAP.get(m_step.group(1), -1)
+                if si > self._step_idx:
+                    self._step_idx = si
+            m_prog = _PROG_PAIR_RE.search(line)
+            if m_prog:
+                self._prog = (int(m_prog.group(1)), int(m_prog.group(2)))
             self.cv.notify_all()
 
     def _set(self, **kw):
@@ -1344,6 +1392,8 @@ class ScanJob:
             self.events = []
             self.seq = 0
             self.rc = None
+            self._step_idx = -1
+            self._prog = None
             self.cmd = ""
             self._cancelled = False
         threading.Thread(target=self._run, args=(handle, aliases, prefix, on_done, on_release),
@@ -1695,9 +1745,10 @@ class LiveSession:
         self._hydrate_lock = threading.Lock()
         self._hydrated = False
 
-    def snapshot(self, _ver_out=None, _assets_out=None):
+    def snapshot(self, _ver_out=None, _assets_out=None, slim=False, for_batch=False, include_cmd=True):
         return self.hub.snapshot(scan=self.scan, prefix=self.prefix, slug=self.slug,
-                                 _ver_out=_ver_out, _assets_out=_assets_out)
+                                 _ver_out=_ver_out, _assets_out=_assets_out,
+                                 slim=slim, for_batch=for_batch, include_cmd=include_cmd)
 
     def ensure_producer(self):
         if not self.auto:                   # a legacy replay/watch producer owns this hub instead
@@ -1763,6 +1814,34 @@ def _recover_slug(path: str):
         if _slug_known(c):
             return c
     return None
+
+
+def _sessions_sig():
+    """Cheap change signature for /api/sessions (0 file opens on cache hit)."""
+    disk = []
+    try:
+        with os.scandir(SESS_DIR) as it:
+            for e in it:
+                if e.name.endswith(".json"):
+                    try:
+                        st = e.stat()
+                        disk.append((e.name, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    disk.sort()
+    live = []
+    with SESSIONS_LOCK:
+        for slug, sess in sorted(SESSIONS.items()):
+            sc = sess.scan
+            live.append((
+                slug, sess.handle, sess.prefix, sess.created,
+                bool(sc and sc.running), getattr(sc, "phase", ""),
+                getattr(sc, "status", ""), getattr(sess.hub, "total", None),
+                getattr(sess, "viewers", 0),
+            ))
+    return (tuple(disk), tuple(live))
 
 
 def _sessions_list() -> list:
@@ -2447,9 +2526,22 @@ def make_handler(page_html: bytes):
     boot_assets_pre = b'<script id="__assets" type="application/json">'
     boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
     _assets_ser_lock = threading.Lock()
-    _assets_ser_cache = [None, b"{}", None]   # [assets, raw_bytes, gz_bytes]
+    _assets_ser_cache = [None, b"{}", None, None]   # [assets, raw_bytes, gz_bytes, etag]
+    _json_cache_lock = threading.Lock()
+    _sessions_cache = [None, None, b"[]", None]      # [sig, etag, raw_bytes, gz_bytes]
+    _state_cache: "collections.OrderedDict" = collections.OrderedDict()
+    _replay_cache: "collections.OrderedDict" = collections.OrderedDict()
+    _domlinks_cache: "collections.OrderedDict" = collections.OrderedDict()
     _boot_lock = threading.Lock()
     _boot_cache = {}   # slug -> (init_json, assets, raw_bytes, gz_bytes)
+
+    def _pack_json_cached(obj):
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        etag = f'"{hashlib.sha1(raw).hexdigest()[:16]}"'
+        gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 256 else None
+        if gz is not None and len(gz) >= len(raw):
+            gz = None
+        return etag, raw, gz
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2464,12 +2556,15 @@ def make_handler(page_html: bytes):
 
         def _send(self, code, ctype, body: bytes, extra=None, pre_gz: bytes = None):
             extra_d = dict(extra) if extra else {}
-            if (code == 200 and len(body) >= 1024 and self._accepts_gzip()
+            if (code == 200 and self._accepts_gzip()
                     and (ctype.startswith("text/") or ctype.startswith("application/json"))
-                    and "Content-Encoding" not in extra_d):
-                body = pre_gz if pre_gz is not None else gzip.compress(body, compresslevel=5)
-                extra_d["Content-Encoding"] = "gzip"
-                extra_d["Vary"] = "Accept-Encoding"
+                    and "Content-Encoding" not in extra_d
+                    and (pre_gz is not None or len(body) >= 1024)):
+                gz = pre_gz if pre_gz is not None else gzip.compress(body, compresslevel=5)
+                if len(gz) < len(body):
+                    body = gz
+                    extra_d["Content-Encoding"] = "gzip"
+                    extra_d["Vary"] = "Accept-Encoding"
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -2481,12 +2576,21 @@ def make_handler(page_html: bytes):
             if body:
                 self.wfile.write(body)
 
+        def _send_cached_json(self, etag: str, raw: bytes, gz: bytes | None):
+            hdrs = {"Cache-Control": "no-cache", "ETag": etag}
+            if self.headers.get("If-None-Match") == etag:
+                self._send(304, "application/json", b"", extra=hdrs)
+                return
+            self._send(200, "application/json", raw, extra=hdrs, pre_gz=gz)
+
         def _send_json_gz(self, code, obj):
-            body = json.dumps(obj).encode("utf-8")
+            body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
             extra = None
-            if len(body) >= 256 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
-                body = gzip.compress(body, compresslevel=5)
-                extra = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
+            if len(body) >= 256 and self._accepts_gzip():
+                gz = gzip.compress(body, compresslevel=5)
+                if len(gz) < len(body):
+                    body = gz
+                    extra = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
             self._send(code, "application/json", body, extra=extra)
 
         # ── per-request session resolution (?job=<slug>) ──────────────────────
@@ -2541,10 +2645,9 @@ def make_handler(page_html: bytes):
                 sess = session_get(slug)
                 if sess is not None and not sess.scan.running:
                     ver_box, assets_box = [], []
-                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
+                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box, slim=True)
                     ver = ver_box[0] if ver_box else 0
                     snap["_ver"] = ver
-                    snap["elapsed"] = 0      # unread by the page; would defeat the cache
                     assets_full = assets_box[0] if assets_box else {}
                     has_assets = any(assets_full.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
                     if has_assets:
@@ -2584,22 +2687,44 @@ def make_handler(page_html: bytes):
                     # landing page rather than a dead 404, so a mistyped link still lands somewhere.
                     self._send(302, "text/plain", b"", extra={**(set_cookie or {}), "Location": "/"})
             elif path == "/api/state":
+                from urllib.parse import urlparse, parse_qs
+                q = parse_qs(urlparse(self.path).query)
+                slim = (q.get("slim") or [""])[0] == "1"
                 sess = self._session()
                 if sess is None:
                     self._send(404, "application/json", b'{"error":"unknown job"}')
                     return
                 sess.ensure_producer()
-                self._send(200, "application/json",
-                           json.dumps(sess.snapshot()).encode("utf-8"))
+                with sess.hub.cv:
+                    h_sig = (sess.hub.seq, sess.hub._ver, sess.hub.status, sess.hub.done, id(sess.hub.report))
+                sc = sess.scan
+                with sc.cv:
+                    sc_sig = (sc.seq, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
+                ckey = (sess.slug, slim, h_sig, sc_sig)
+                with _json_cache_lock:
+                    hit = _state_cache.get(ckey)
+                    if hit is not None:
+                        _state_cache.move_to_end(ckey)
+                if hit is None:
+                    snap = sess.snapshot(slim=slim)
+                    if not slim:
+                        snap["elapsed"] = 0 if not sc.running else snap.get("elapsed", 0)
+                    hit = _pack_json_cached(snap)
+                    with _json_cache_lock:
+                        _state_cache[ckey] = hit
+                        _state_cache.move_to_end(ckey)
+                        while len(_state_cache) > 16:
+                            _state_cache.popitem(last=False)
+                self._send_cached_json(*hit)
             elif path == "/api/assets":
                 sess = self._session()
                 obj = sess.hub.assets if sess else {}
                 with _assets_ser_lock:
-                    if _assets_ser_cache[0] is not obj:
-                        raw = json.dumps(obj).encode("utf-8")
-                        _assets_ser_cache[:] = [obj, raw, gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None]
-                    raw, gz = _assets_ser_cache[1], _assets_ser_cache[2]
-                self._send(200, "application/json", raw, pre_gz=gz)
+                    if _assets_ser_cache[0] is not obj or _assets_ser_cache[3] is None:
+                        etag, raw, gz = _pack_json_cached(obj)
+                        _assets_ser_cache[:] = [obj, raw, gz, etag]
+                    raw, gz, etag = _assets_ser_cache[1], _assets_ser_cache[2], _assets_ser_cache[3]
+                self._send_cached_json(etag, raw, gz)
             elif path == "/api/stream":
                 self._sse()
             elif path == "/asset":
@@ -2617,8 +2742,17 @@ def make_handler(page_html: bytes):
             elif path == "/api/scan/stream":
                 self._scan_sse()
             elif path == "/api/sessions":
-                self._send(200, "application/json",
-                           json.dumps(_sessions_list()).encode("utf-8"))
+                sig = _sessions_sig()
+                with _json_cache_lock:
+                    if _sessions_cache[0] == sig and _sessions_cache[1] is not None:
+                        etag, raw, gz = _sessions_cache[1], _sessions_cache[2], _sessions_cache[3]
+                    else:
+                        etag = None
+                if etag is None:
+                    etag, raw, gz = _pack_json_cached(_sessions_list())
+                    with _json_cache_lock:
+                        _sessions_cache[:] = [sig, etag, raw, gz]
+                self._send_cached_json(etag, raw, gz)
             elif path == "/favicon.ico":
                 self._send(204, "text/plain", b"")
             else:
@@ -2709,8 +2843,21 @@ def make_handler(page_html: bytes):
                 return
             with sess.hub.cv:
                 by_dom = sess.hub.report.get("by_domain") or {}
-            links = (by_dom.get(dom) or [])[:800]
-            self._send_json_gz(200, {"domain": dom, "links": links})
+                links = (by_dom.get(dom) or [])[:800]
+                ckey = (sess.slug, dom, id(by_dom), len(links),
+                        links[0].get("url") if links else "", links[-1].get("url") if links else "")
+            with _json_cache_lock:
+                hit = _domlinks_cache.get(ckey)
+                if hit is not None:
+                    _domlinks_cache.move_to_end(ckey)
+            if hit is None:
+                hit = _pack_json_cached({"domain": dom, "links": links})
+                with _json_cache_lock:
+                    _domlinks_cache[ckey] = hit
+                    _domlinks_cache.move_to_end(ckey)
+                    while len(_domlinks_cache) > 64:
+                        _domlinks_cache.popitem(last=False)
+            self._send_cached_json(*hit)
 
         def _replay_media(self):
             sess = self._session()
@@ -2721,7 +2868,19 @@ def make_handler(page_html: bytes):
                 rep = sess.hub.report
                 by_dom = rep.get("by_domain") or {}
                 domains = rep.get("domains") or []
-            self._send_json_gz(200, {"images": _replay_media_items(by_dom, domains, limit=2000)})
+                ckey = (sess.slug, id(rep), id(by_dom), len(by_dom))
+            with _json_cache_lock:
+                hit = _replay_cache.get(ckey)
+                if hit is not None:
+                    _replay_cache.move_to_end(ckey)
+            if hit is None:
+                hit = _pack_json_cached({"images": _replay_media_items(by_dom, domains, limit=2000)})
+                with _json_cache_lock:
+                    _replay_cache[ckey] = hit
+                    _replay_cache.move_to_end(ckey)
+                    while len(_replay_cache) > 16:
+                        _replay_cache.popitem(last=False)
+            self._send_cached_json(*hit)
 
         def _chat(self):
             if not _HAVE_CHAT:
@@ -2783,30 +2942,55 @@ def make_handler(page_html: bytes):
                 self._send(404, "application/json", b'{"error":"unknown job"}')
                 return
             scan = sess.scan
+            use_gz = self._accepts_gzip()
+            comp = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gz else None
+
+            def send_sse(raw: bytes):
+                if comp is not None:
+                    self.wfile.write(comp.compress(raw) + comp.flush(zlib.Z_SYNC_FLUSH))
+                else:
+                    self.wfile.write(raw)
+                self.wfile.flush()
+
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.end_headers()
             try:
-                self.wfile.write(b"event: snapshot\ndata: "
-                                 + json.dumps(scan.snapshot()).encode() + b"\n\n")
-                self.wfile.flush()
-                last = scan.snapshot()["seq"]
+                snap0 = scan.snapshot()
+                send_sse(b"event: snapshot\ndata: "
+                         + json.dumps(snap0, separators=(",", ":")).encode("utf-8") + b"\n\n")
+                last = snap0["seq"]
+                last_cmd = snap0["cmd"]
                 while True:
                     new, cur, running = scan.wait_after(last, timeout=10)
                     if new:
-                        self.wfile.write(b"event: lines\ndata: "
-                                         + json.dumps({"lines": [e["line"] for e in new],
-                                                       "scan": scan.snapshot()}).encode() + b"\n\n")
-                        self.wfile.flush()
+                        if running:
+                            time.sleep(0.12)
+                            new, cur, running = scan.wait_after(last, timeout=0)
+                        cur_cmd = scan.cmd
+                        inc_cmd = cur_cmd != last_cmd
+                        if inc_cmd:
+                            last_cmd = cur_cmd
+                        send_sse(b"event: lines\ndata: "
+                                 + json.dumps({"lines": [e["line"] for e in new],
+                                               "scan": scan.meta_snapshot(include_cmd=inc_cmd)},
+                                              separators=(",", ":")).encode("utf-8") + b"\n\n")
                         last = cur
-                    else:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
+                    elif running:
+                        send_sse(b": ping\n\n")
                     if not running and last >= cur:
-                        self.wfile.write(b"event: end\ndata: "
-                                         + json.dumps(scan.snapshot()).encode() + b"\n\n")
-                        self.wfile.flush()
+                        cur_cmd = scan.cmd
+                        send_sse(b"event: end\ndata: "
+                                 + json.dumps(scan.meta_snapshot(include_cmd=(cur_cmd != last_cmd)),
+                                              separators=(",", ":")).encode("utf-8") + b"\n\n")
+                        if comp is not None:
+                            self.wfile.write(comp.flush(zlib.Z_FINISH))
+                            self.wfile.flush()
                         break
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -2927,24 +3111,28 @@ def make_handler(page_html: bytes):
                     after_seq = after_ver = -1
                 with hub.cv:
                     cur_seq, cur_ver = hub.seq, hub._ver
+                last_cmd = ""
                 if skip_snap and cur_seq == after_seq and cur_ver == after_ver:
                     send_sse(b": ok\n\n")
                     last, last_ver = cur_seq, cur_ver
+                    last_cmd = sess.scan.cmd
                 else:
                     # 1) hand the late joiner the lean count/report snapshot first so the UI paints
                     #    immediately, then stream the embedded asset catalog as a second event
                     ver_box = []
                     assets_box = []
-                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
+                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box, slim=True)
                     snap["assets_streamed"] = True
-                    send_sse(b"event: snapshot\ndata: " + json.dumps(snap).encode("utf-8") + b"\n\n")
+                    send_sse(b"event: snapshot\ndata: "
+                             + json.dumps(snap, separators=(",", ":")).encode("utf-8") + b"\n\n")
                     assets_init = assets_box[0] if assets_box else {}
                     has_assets = any(assets_init.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
                     send_sse(b"event: assets\ndata: "
-                             + (json.dumps(assets_init).encode("utf-8") if has_assets else b"{}")
+                             + (json.dumps(assets_init, separators=(",", ":")).encode("utf-8") if has_assets else b"{}")
                              + b"\n\n")
                     last = snap["seq"]
                     last_ver = ver_box[0] if ver_box else 0
+                    last_cmd = (snap.get("scan") or {}).get("cmd", "")
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
                 while True:
                     new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=10)
@@ -2954,8 +3142,14 @@ def make_handler(page_html: bytes):
                             # messages ~10x (fewer client reflows) without losing counts
                             time.sleep(0.12)
                             new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=0)
-                        payload = {"events": new[-60:], "state": sess.snapshot()}
-                        send_sse(b"event: batch\ndata: " + json.dumps(payload).encode("utf-8") + b"\n\n")
+                        cur_cmd = sess.scan.cmd
+                        inc_cmd = cur_cmd != last_cmd
+                        if inc_cmd:
+                            last_cmd = cur_cmd
+                        payload = {"events": new[-60:],
+                                   "state": sess.snapshot(slim=True, for_batch=True, include_cmd=inc_cmd)}
+                        send_sse(b"event: batch\ndata: "
+                                 + json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n\n")
                         last, last_ver = cur, cur_ver
                     else:
                         send_sse(b": ping\n\n")
@@ -3695,14 +3889,22 @@ function renderSessions(list){
   });
   box.innerHTML=html||'<div class=mut2>No scans yet — start one above.</div>';
 }
-function loadSessions(){
+let _sessBusy=false,_sessTick=0;
+function loadSessions(force){
   const sec=$('sessionssec');
   // LOBBY: the directory only makes sense on the home page. Inside a specific report — a /s/<slug>
   // share link OR a scan you just started (both set JOB) — hide it and stop polling; you're already
   // watching that one report.
   if(JOB){if(sec)sec.hidden=true;return;}
   if(sec)sec.hidden=false;
-  fetch(api('/api/sessions')).then(r=>r.json()).then(renderSessions).catch(()=>{});
+  if(!force){
+    if(typeof document!=='undefined'&&document.hidden)return;
+    if(!_sessBusy&&(++_sessTick%3)!==0)return;
+  }
+  fetch(api('/api/sessions')).then(r=>r.json()).then(list=>{
+    _sessBusy=Array.isArray(list)&&list.some(s=>s&&(s.state==='running'||s.state==='queued'));
+    renderSessions(list);
+  }).catch(()=>{});
 }
 document.addEventListener('click',e=>{
   const b=e.target.closest('.sessdel');if(!b)return;
@@ -3712,7 +3914,7 @@ document.addEventListener('click',e=>{
   b.disabled=true;b.textContent='…';
   fetch('/api/sessions/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug})})
     .then(r=>r.json()).then(j=>{
-      if(j&&j.ok){if(row)row.remove();try{toast('Scan deleted 🗑')}catch(_){}loadSessions();}
+      if(j&&j.ok){if(row)row.remove();try{toast('Scan deleted 🗑')}catch(_){}loadSessions(true);}
       else{b.disabled=false;b.textContent='✕';try{toast('Delete failed: '+((j&&j.error)||'?'))}catch(_){}}
     }).catch(()=>{b.disabled=false;b.textContent='✕';});
 });
@@ -4738,9 +4940,11 @@ function setStatus(s){
   setPhase(scanning?'scanning':(total>0?'done':'idle'));
   if(s.scan){lastScan.running=!!s.scan.running;lastScan.handle=s.scan.handle||lastScan.handle;
     lastScan.status=s.scan.status||'';renderCmd(s.scan);   // keep the copyable full-run command shown
-    const ls=s.scan.lines||[];
-    for(let i=ls.length-1;i>=0;i--){const m=String(ls[i]).match(/\[(\d+)\s*\/\s*(\d+)\]/);
-      if(m){lastScan.progress=m[1]+' of '+m[2]+' known leak sites crawled';break;}}}
+    if(Array.isArray(s.scan.prog)&&s.scan.prog.length===2&&s.scan.prog[1]>0){
+      lastScan.progress=s.scan.prog[0]+' of '+s.scan.prog[1]+' known leak sites crawled';
+    }else{const ls=s.scan.lines||[];
+      for(let i=ls.length-1;i>=0;i--){const m=String(ls[i]).match(/\[(\d+)\s*\/\s*(\d+)\]/);
+        if(m){lastScan.progress=m[1]+' of '+m[2]+' known leak sites crawled';break;}}}}
   // live crawl-progress bar — segmented into the 8 pipeline steps. The furthest step reached is
   // read from the "=== [id] title ===" markers; completed steps light up in the accent gradient,
   // the ACTIVE step fills amber with its own sub-progress (e.g. "136 / 187 sites" during the crawl).
@@ -4765,12 +4969,13 @@ function setStatus(s){
       const ls2=(s.scan&&s.scan.lines)||[];
       const idx={};STEPS8.forEach((s2,i)=>s2.ids.forEach(id=>{idx[id]=i;}));
       // furthest step reached = highest-index step marker seen so far (monotonic, no flicker)
-      let ci=-1;
-      for(const ln of ls2){const m=String(ln).match(/\[([a-z]+)\]/);if(m&&idx[m[1]]!=null&&idx[m[1]]>ci)ci=idx[m[1]];}
+      let ci=(s.scan&&typeof s.scan.step_idx==='number')?s.scan.step_idx:-1;
+      if(ci<0){for(const ln of ls2){const m=String(ln).match(/\[([a-z]+)\]/);if(m&&idx[m[1]]!=null&&idx[m[1]]>ci)ci=idx[m[1]];}}
       if(ci<0)ci=0;
       // deep-crawl sub-progress = last "[N / M] known leak sites crawled" console line
       let cur=0,tot=0;
-      for(let i=ls2.length-1;i>=0;i--){const m=String(ls2[i]).match(/\[(\d+)\s*\/\s*(\d+)\]/);if(m){cur=+m[1];tot=+m[2];break;}}
+      if(s.scan&&Array.isArray(s.scan.prog)&&s.scan.prog.length===2){cur=+s.scan.prog[0]||0;tot=+s.scan.prog[1]||0;}
+      else{for(let i=ls2.length-1;i>=0;i--){const m=String(ls2[i]).match(/\[(\d+)\s*\/\s*(\d+)\]/);if(m){cur=+m[1];tot=+m[2];break;}}}
       const isCrawl=ci===3&&tot>0;
       const frac=isCrawl?Math.min(1,cur/tot):0;
       for(let i=0;i<segs.length;i++){
@@ -5068,9 +5273,10 @@ setInterval(()=>{
   if(!JOB&&PHASE==='idle'&&!lastScan.running&&es&&es.readyState===1)return;
   const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
   if(settled){if(_donePolls>=2)return;_donePolls++;}else{_donePolls=0;}
-  fetch(api('/api/state')).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
+  fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
 },5000);
-loadSessions();if(!JOB)setInterval(loadSessions,4000);   // "Live scans on this server" panel — running/queued/history for everyone
+loadSessions(true);if(!JOB)setInterval(()=>loadSessions(false),4000);   // "Live scans on this server" panel — running/queued/history for everyone
+if(!JOB&&typeof document!=='undefined'&&document.addEventListener)document.addEventListener('visibilitychange',()=>{if(!document.hidden)loadSessions(true);});
 </script></body></html>
 """
 
