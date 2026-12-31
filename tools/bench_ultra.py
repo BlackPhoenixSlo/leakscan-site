@@ -518,11 +518,26 @@ CLIENT_INIT_JS = r"""
 """
 
 
+def _write_fail_log(diag_box: list, fname: str, content: str) -> str:
+    """Persist failure diagnostics even when --out was omitted (lazily creates a temp dir once)."""
+    d = diag_box[0]
+    if d is None:
+        d = pathlib.Path(tempfile.mkdtemp(prefix="ultra-bench-fail-"))
+        diag_box[0] = d
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / fname
+    p.write_text(content, encoding="utf-8")
+    return str(p)
+
+
 def _measure_report_open(browser, ultra_dir: pathlib.Path, shim_dir: pathlib.Path,
                          slug: str, expect: dict, vp_name: str, vp_size: dict, throttle: bool,
-                         shot_path: pathlib.Path = None, warm_server: bool = False):
+                         shot_path: pathlib.Path = None, warm_server: bool = False,
+                         stub_port: int = 0, diag_box: list = None, tag: str = ""):
     """Open /s/<slug> in a fresh browser context."""
-    proc, err_fh, _err_path, base = start_ultra_server(ultra_dir, scan_enabled=False, shim_dir=shim_dir)
+    proc, err_fh, err_path, base = start_ultra_server(
+        ultra_dir, scan_enabled=False, stub_port=stub_port, shim_dir=shim_dir,
+    )
     if warm_server:
         try:
             urllib.request.urlopen(f"{base}/api/state?job={slug}", timeout=10).read()
@@ -535,6 +550,8 @@ def _measure_report_open(browser, ultra_dir: pathlib.Path, shim_dir: pathlib.Pat
             pass
     non_loopback = []
     req_bytes = {}  # requestId -> {"path": str, "recv": int, "finished": int | None}
+    ctx = None
+    page = None
     try:
         ctx = browser.new_context(viewport=vp_size)
         ctx.add_init_script(CLIENT_INIT_JS)
@@ -727,6 +744,8 @@ def _measure_report_open(browser, ultra_dir: pathlib.Path, shim_dir: pathlib.Pat
             const tbt = durs.reduce((a, d) => a + Math.max(0, d - 50), 0);
             const over100 = durs.filter(d => d > 100).length;
             const domNodes = document.getElementsByTagName('*').length;
+            const replayPoolSize = typeof replayPool === 'function' ? replayPool().length : null;
+            const sitePanels = document.querySelectorAll('#siteshotgrids .gspanel[data-host]').length;
             return {
                 longest_block_ms: longest,
                 tbt_ms: tbt,
@@ -740,6 +759,8 @@ def _measure_report_open(browser, ultra_dir: pathlib.Path, shim_dir: pathlib.Pat
                 sse_snapshot_ms: B.sseSnapshotAt ? Math.round(B.sseSnapshotAt) : null,
                 sse_first_batch_ms: B.sseFirstBatchAt ? Math.round(B.sseFirstBatchAt) : null,
                 dom_nodes: domNodes,
+                replay_pool_size: replayPoolSize,
+                site_panels: sitePanels,
             };
         }""")
 
@@ -759,6 +780,7 @@ def _measure_report_open(browser, ultra_dir: pathlib.Path, shim_dir: pathlib.Pat
                 page.screenshot(path=str(shot_path.with_name(shot_path.stem + "-report.png")))
 
         ctx.close()
+        ctx = None
         if non_loopback:
             raise RuntimeError(f"bench attempted non-loopback requests: {non_loopback[:5]}")
 
@@ -775,6 +797,8 @@ def _measure_report_open(browser, ultra_dir: pathlib.Path, shim_dir: pathlib.Pat
             "max_raf_gap_ms": diag["max_raf_gap_ms"],
             "cls": diag["cls"],
             "dom_nodes": diag["dom_nodes"],
+            "replay_pool_size": diag["replay_pool_size"],
+            "site_panels": diag["site_panels"],
             "sse_open_ms": diag["sse_open_ms"],
             "sse_snapshot_ms": diag["sse_snapshot_ms"],
             "sse_first_batch_ms": diag["sse_first_batch_ms"],
@@ -783,14 +807,36 @@ def _measure_report_open(browser, ultra_dir: pathlib.Path, shim_dir: pathlib.Pat
             "long_tasks_sample": diag["long_tasks"],
             "cls_entries_sample": diag["cls_entries"],
         }
+    except Exception as exc:
+        dom_info = ""
+        if page is not None:
+            try:
+                dom_info = page.evaluate("() => JSON.stringify({url: location.href, cls: document.body.className, h: document.getElementById('h_leaks')?.textContent, wall: document.querySelectorAll('#livewall .wtile').length, shots: document.querySelectorAll('#shotgrid .shot').length})")
+            except Exception:
+                pass
+        err_fh.flush()
+        srv_err = err_path.read_text(encoding="utf-8", errors="replace") if err_path.exists() else ""
+        log_path = ""
+        if diag_box is not None:
+            log_path = _write_fail_log(
+                diag_box, f"fail-report-{tag or vp_name}.log",
+                f"ERROR: {exc}\nDOM: {dom_info}\n\n=== SERVER.ERR ===\n{srv_err}\n",
+            )
+        suffix = f" | log={log_path}" if log_path else ""
+        raise RuntimeError(f"{exc} | DOM={dom_info} | srv_err_tail={srv_err[-400:]!r}{suffix}") from exc
     finally:
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
         stop_proc(proc, err_fh)
 
 
 def _measure_live_scan(browser, shim_dir: pathlib.Path,
                        stub_port: int, vp_name: str, vp_size: dict, throttle: bool,
                        wait_complete: bool = False, shot_dir: pathlib.Path = None,
-                       ultra_src: pathlib.Path = ULTRA_SRC, diag_dir: pathlib.Path = None,
+                       ultra_src: pathlib.Path = ULTRA_SRC, diag_box: list = None,
                        tag: str = ""):
     """Flow (b): Start tapped -> first progress line -> first count>0 -> first leak on the wall."""
     tmp = tempfile.TemporaryDirectory(prefix="ultra-live-")
@@ -883,6 +929,16 @@ def _measure_live_scan(browser, shim_dir: pathlib.Path,
         m = page.evaluate("() => window.__LIVE_DONE")
         slug = page.evaluate("() => (location.pathname.match(/^\\/s\\/([A-Za-z0-9_-]+)/) || [])[1] || ''")
 
+        # Read LongTasks and CLS BEFORE wait_complete and screenshots so golden waits never inflate CLS.
+        diag = page.evaluate("""() => {
+            const B = window.__UBENCH;
+            const durs = B.longTasks.map(x => x.dur);
+            return {
+                longest_block_ms: durs.length ? Math.max(...durs) : 0,
+                cls: Number(B.cls.toFixed(4)),
+            };
+        }""")
+
         if wait_complete:
             page.wait_for_function("() => document.body.classList.contains('scandone')", timeout=60000)
             st = None
@@ -902,16 +958,6 @@ def _measure_live_scan(browser, shim_dir: pathlib.Path,
                 "links_count": len(links),
                 "links": links,
             }
-
-        # Read LongTasks and CLS BEFORE taking screenshots.
-        diag = page.evaluate("""() => {
-            const B = window.__UBENCH;
-            const durs = B.longTasks.map(x => x.dur);
-            return {
-                longest_block_ms: durs.length ? Math.max(...durs) : 0,
-                cls: Number(B.cls.toFixed(4)),
-            };
-        }""")
 
         if shot_dir is not None:
             page.screenshot(path=str(shot_dir / f"live-{vp_name}-settled.png"))
@@ -946,14 +992,14 @@ def _measure_live_scan(browser, shim_dir: pathlib.Path,
                 pass
         err_fh.flush()
         srv_err = err_path.read_text(encoding="utf-8", errors="replace") if err_path.exists() else ""
-        if diag_dir is not None:
-            diag_dir.mkdir(parents=True, exist_ok=True)
-            fname = f"fail-live-{tag or vp_name}.log"
-            (diag_dir / fname).write_text(
+        log_path = ""
+        if diag_box is not None:
+            log_path = _write_fail_log(
+                diag_box, f"fail-live-{tag or vp_name}.log",
                 f"ERROR: {exc}\nDOM: {dom_info}\n\n=== SCANLOG ===\n{scanlog}\n\n=== SERVER.ERR ===\n{srv_err}\n",
-                encoding="utf-8",
             )
-        raise RuntimeError(f"{exc} | DOM={dom_info} | scanlog_tail={scanlog[-400:]!r} | srv_err_tail={srv_err[-400:]!r}") from exc
+        suffix = f" | log={log_path}" if log_path else ""
+        raise RuntimeError(f"{exc} | DOM={dom_info} | scanlog_tail={scanlog[-400:]!r} | srv_err_tail={srv_err[-400:]!r}{suffix}") from exc
     finally:
         if ctx is not None:
             try:
@@ -1155,7 +1201,7 @@ def run_benchmark(args):
         populate_demo_and_whale(d, asset_cache)
         dirs[side] = d
 
-    diag_dir = pathlib.Path(args.out) if args.out else None
+    diag_box = [pathlib.Path(args.out) if args.out else None]
     results = {
         "mode": args.mode,
         "compare": compare,
@@ -1180,10 +1226,7 @@ def run_benchmark(args):
                 results[side]["server_profile"] = _aggregate_server_profiles(srv_bucket[side])
 
         if args.mode in ("all", "report", "live"):
-            if args.mode in ("all", "live"):
-                stub_srv, stub_port = start_stub_server(asset_cache)
-            else:
-                stub_port = 0
+            stub_srv, stub_port = start_stub_server(asset_cache)
 
             launch_args = ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"]
             with sync_playwright() as pw:
@@ -1228,6 +1271,8 @@ def run_benchmark(args):
                                     bucket[side].append(_measure_report_open(
                                         browser, dirs[side], shim_dir, slug, expect,
                                         vp_name, vp_size, throttle, shot_path=shot, warm_server=is_warm,
+                                        stub_port=stub_port, diag_box=diag_box,
+                                        tag=f"{side}-{rname}-{vp_name}-{run_i}",
                                     ))
                                 except Exception as exc:
                                     had_failure = True
@@ -1237,6 +1282,7 @@ def run_benchmark(args):
                                 "fully_rendered_ms", "fully_rendered_with_reveal_ms",
                                 "longest_block_ms", "tbt_ms", "max_raf_gap_ms",
                                 "cls", "wire_bytes_total", "dom_nodes",
+                                "replay_pool_size", "site_panels",
                                 "sse_open_ms", "sse_snapshot_ms", "sse_first_batch_ms",
                             ]
                             for side in sides:
@@ -1265,7 +1311,7 @@ def run_benchmark(args):
                                 row, g_out = _measure_live_scan(
                                     browser, shim_dir, stub_port, vp_name, vp_size, throttle,
                                     wait_complete=want_complete, shot_dir=shot_d,
-                                    ultra_src=srcs[side], diag_dir=diag_dir, tag=f"{side}-{vp_name}-{run_i}",
+                                    ultra_src=srcs[side], diag_box=diag_box, tag=f"{side}-{vp_name}-{run_i}",
                                 )
                                 bucket[side].append(row)
                                 if g_out is not None:
@@ -1330,6 +1376,9 @@ def run_benchmark(args):
             else:
                 print(f"GOLDEN OK: {goldens['pr']['total']} links across {len(goldens['pr']['domains'])} sites match.")
 
+    if diag_box[0] is not None and had_failure:
+        results["diag_dir"] = str(diag_box[0])
+
     if args.json:
         jp = pathlib.Path(args.json)
         jp.parent.mkdir(parents=True, exist_ok=True)
@@ -1337,6 +1386,8 @@ def run_benchmark(args):
 
     print_report(results)
     if had_failure:
+        if diag_box[0] is not None:
+            print(f"Failure logs written to: {diag_box[0]}", file=sys.stderr)
         for err in results["errors"]:
             print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
@@ -1397,6 +1448,8 @@ def print_report(res):
                     ("max rAF gap          (ms)", "max_raf_gap_ms"),
                     ("layout shift (CLS)       ", "cls"),
                     ("wire bytes total         ", "wire_bytes_total"),
+                    ("replay pool size         ", "replay_pool_size"),
+                    ("site panels              ", "site_panels"),
                 ]
                 for label, key in rows:
                     if pd[key]["median"] is None and (not compare or bd[key]["median"] is None):
