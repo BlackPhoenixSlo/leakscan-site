@@ -94,6 +94,7 @@ IMGX = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
 
 _CACHE_LOCK = threading.Lock()
 _CSE_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_MEGA_CACHE: "collections.OrderedDict" = collections.OrderedDict()
 _CAT_CACHE: "collections.OrderedDict" = collections.OrderedDict()
 _REP_CACHE: "collections.OrderedDict" = collections.OrderedDict()
 _CRAWL_REP_CACHE: "collections.OrderedDict" = collections.OrderedDict()
@@ -330,6 +331,22 @@ def _mega_path(prefix: str) -> str:
     return os.path.join(HERE, f"{prefix}.mega.json")
 
 
+def _load_mega_cached(prefix: str) -> list:
+    if not prefix:
+        return []
+    path = _mega_path(prefix)
+    sig = _file_sig(path)
+    if sig is None:
+        return []
+    key = (path, sig)
+    hit = _lru_get(_MEGA_CACHE, key)
+    if hit is not None:
+        return list(hit)
+    packs = mega_packs.load(path)
+    _lru_put(_MEGA_CACHE, key, list(packs), cap=32)
+    return list(packs)
+
+
 def _find_mega(prefix: str, names, log=lambda line: None, wanted=lambda: True) -> None:
     """Search the Mega pack indexes and keep the result next to the scan's other files."""
     packs, failed = mega_packs.search(names)
@@ -352,7 +369,7 @@ def _augment_report(rep: dict, prefix: str) -> dict:
     """Fold the Google-CSE breakdown + derived headline stats into a report dict (used for both
     the final export report and the live-crawl report), so the deep 'Google search results' and
     'Also all over Google' sections + the takedown quote render from real data."""
-    mega_packs.fold(rep, mega_packs.load(_mega_path(prefix)))
+    mega_packs.fold(rep, _load_mega_cached(prefix))
     cse = _cse_json(prefix)
     rep["cse_sites"] = cse["cse_sites"]
     rep["top_leaks"] = cse["top_leaks"]
@@ -683,7 +700,7 @@ def build_report_live(assets_dir: str, prefix: str, scan=None) -> dict:
         rep["phase"] = "done"
         return rep
     rep = _empty_report(al)
-    if mega_packs.load(_mega_path(prefix)):      # the crawl found nothing, the pack indexes did
+    if _load_mega_cached(prefix):      # the crawl found nothing, the pack indexes did
         _augment_report(rep, prefix)
         rep["phase"] = "done"
     return rep
@@ -774,7 +791,7 @@ def full_links(prefix: str, bucket: str = "") -> list:
     """The detected leak URLs (_scan_links) + the Mega pack pages."""
     links = _scan_links(prefix, bucket)
     have = set(links)
-    return links + ([p["url"] for p in mega_packs.load(_mega_path(prefix)) if p["url"] not in have]
+    return links + ([p["url"] for p in _load_mega_cached(prefix) if p["url"] not in have]
                     if prefix and bucket != "POSSIBLE" else [])
 
 
@@ -1951,6 +1968,47 @@ def session_gc():
         del SESSIONS[s]
 
 
+def _catalog_roots_sig(assets_dir: str, prefix: str):
+    if not prefix:
+        return None
+    base = os.path.basename(prefix)
+    roots = []
+    for r in (assets_dir, HERE, os.path.join(HERE, "campaigns", base)):
+        if r and os.path.isdir(r) and r not in roots:
+            roots.append(r)
+    return (tuple(roots), _catalog_sig(roots, prefix)) if roots else ("empty", _file_sig(_p_cse(prefix)) if _p_cse(prefix) else None)
+
+
+def _session_disk_sig(assets_dir: str, prefix: str, scan):
+    running = bool(scan and scan.running and scan.prefix == prefix)
+    sc_tup = (
+        bool(scan and scan.running),
+        getattr(scan, "phase", "") if scan else "",
+        getattr(scan, "status", "") if scan else "",
+        getattr(scan, "handle", "") if scan else "",
+        tuple(getattr(scan, "aliases", ()) or ()) if scan else (),
+    )
+    if not prefix:
+        return (prefix, sc_tup)
+    adir = _assets_dir_for(prefix)
+    cp = _newest_crawl(prefix)
+    exdir = os.path.join(HERE, "exports", f"{prefix}_latest")
+    meta = os.path.join(exdir, "metadata.jsonl")
+    cse_p = _p_cse(prefix)
+    base = os.path.basename(prefix)
+    return (
+        prefix, adir, running, sc_tup,
+        cp, _file_sig(cp) if cp else None,
+        _file_sig(meta), _file_sig(exdir),
+        cse_p, _file_sig(cse_p) if cse_p else None,
+        _file_sig(_mega_path(prefix)),
+        _file_sig(_real_aliases_path(prefix)),
+        _file_sig(os.path.join(HERE, "campaigns", base, f"{base}.real_aliases.txt")),
+        _file_sig(os.path.join(adir, f"{prefix}-aliases.txt")),
+        _file_sig(os.path.join(exdir, f"{prefix}-aliases.txt")),
+    )
+
+
 def _hydrate_session(sess):
     """Populate a disk-rebuilt readonly session once before the first /api/state or SSE snapshot."""
     with sess._hydrate_lock:
@@ -1961,10 +2019,12 @@ def _hydrate_session(sess):
         hub.source = f"live crawl · {prefix}" if prefix else "(no scan yet)"
         if prefix:
             try:
+                sess._hydrated_cat_sig = _catalog_roots_sig(sess.assets_dir, prefix)
                 hub.set_assets(build_catalog(sess.assets_dir, prefix))
             except Exception:
                 pass
         try:
+            sess._hydrated_sig = _session_disk_sig(sess.assets_dir, prefix, sess.scan)
             rep = build_report_live(sess.assets_dir, prefix, sess.scan)
             hub.set_report(rep, _feed_sample(rep))
             if rep["total"]:
@@ -2385,7 +2445,7 @@ def _stream_new_media(hub: Hub, prefix: str, cap: int = 90, per_domain: int = 4)
           20-tile wall (the redwap/picazor dump problem)."""
     cp = _newest_crawl(prefix)
     if not cp:
-        return
+        return 0
     tokens = _handle_tokens(prefix)
     lanes = []
     for r in load_crawl(cp):
@@ -2415,6 +2475,7 @@ def _stream_new_media(hub: Hub, prefix: str, cap: int = 90, per_domain: int = 4)
             lanes.pop(i % len(lanes))
         else:
             i += 1
+    return n
 
 
 def producer_session(sess, poll: float = 1.5):
@@ -2430,45 +2491,63 @@ def producer_session(sess, poll: float = 1.5):
     last_asset_sig = (len(cur_a.get("gallery", ())), len(cur_a.get("cse", ())),
                       len(cur_a.get("grids", ())), len(cur_a.get("linkcards", ())),
                       len(cur_a.get("gimages", ()))) if any(cur_a.values()) else None
+    last_disk_sig = getattr(sess, "_hydrated_sig", None)
+    last_cat_sig = getattr(sess, "_hydrated_cat_sig", None)
+    last_rep = hub.report if last_disk_sig is not None else None
+    drained_cp_sig = None
+    has_more_media = False
     idle_rounds = 0
     while True:
         scan = sess.scan
-        rep = build_report_live(sess.assets_dir, prefix, scan)
-        hub.source = (f"live crawl · {prefix}" if prefix else "(no scan yet)")
-        hub.set_report(rep, _feed_sample(rep))
-        # stream freshly-found leak media to the wall the instant the crawler finds it — only while
-        # THIS session's scan is actively crawling (phase 2). Images in, oldest rotate out.
-        if prefix and scan.running and rep.get("phase") == "scanning":
-            _stream_new_media(hub, prefix, cap=200)
-        # keep the visual catalog fresh (screenshots + Google/CSE evidence) as steps produce it —
-        # for the scan's OWN prefix only. Signature guard avoids re-publishing an unchanged catalog.
+        disk_sig = _session_disk_sig(sess.assets_dir, prefix, scan)
+        if disk_sig != last_disk_sig or last_rep is None:
+            rep = build_report_live(sess.assets_dir, prefix, scan)
+            hub.source = (f"live crawl · {prefix}" if prefix else "(no scan yet)")
+            hub.set_report(rep, _feed_sample(rep))
+            last_disk_sig = disk_sig
+            last_rep = rep
+            if scan.running:
+                hub.set_status(f"scanning @{scan.handle} — {scan.status} · "
+                               f"{rep['total']:,} links / {len(rep['domains'])} sites so far")
+            elif rep["total"]:
+                hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
+                               f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
+            else:
+                hub.set_status("no scan yet — start a deep scan to begin")
+        # stream freshly-found leak media to the wall only when crawl changed or prior batch hit cap
+        if prefix and scan.running and last_rep.get("phase") == "scanning":
+            cp = _newest_crawl(prefix)
+            cp_sig = (cp, _file_sig(cp)) if cp else None
+            if cp_sig is not None and (cp_sig != drained_cp_sig or has_more_media):
+                emitted = _stream_new_media(hub, prefix, cap=200)
+                if emitted < 200:
+                    drained_cp_sig = cp_sig
+                    has_more_media = False
+                else:
+                    has_more_media = True
+        # keep the visual catalog fresh only when its stat signature changes (0 file opens when idle)
         if prefix:
             try:
-                cat = build_catalog(sess.assets_dir, prefix)
-                sig = (len(cat["gallery"]), len(cat["cse"]), len(cat["grids"]),
-                       len(cat["linkcards"]), len(cat["gimages"]))
-                if sig != last_asset_sig:
-                    hub.set_assets(cat)
-                    last_asset_sig = sig
+                cat_sig = _catalog_roots_sig(sess.assets_dir, prefix)
+                if cat_sig != last_cat_sig:
+                    last_cat_sig = cat_sig
+                    cat = build_catalog(sess.assets_dir, prefix)
+                    sig = (len(cat["gallery"]), len(cat["cse"]), len(cat["grids"]),
+                           len(cat["linkcards"]), len(cat["gimages"]))
+                    if sig != last_asset_sig:
+                        hub.set_assets(cat)
+                        last_asset_sig = sig
             except Exception:
                 pass
-        snap = scan.snapshot()
-        if snap["running"]:
-            hub.set_status(f"scanning @{snap['handle']} — {snap['status']} · "
-                           f"{rep['total']:,} links / {len(rep['domains'])} sites so far")
-        elif rep["total"]:
-            hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
-                           f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
-        else:
-            hub.set_status("no scan yet — start a deep scan to begin")
-        active = snap["running"] or sess.viewers > 0
+        running = bool(scan.running)
+        active = running or sess.viewers > 0
         idle_rounds = 0 if active else idle_rounds + 1
         if idle_rounds >= 2:                 # done + unwatched → settle and stop (relaunchable)
             return
-        if snap["running"]:
+        if running:
             sleep_s = 0.15 if hub.total == 0 else min(poll, 0.5)
         else:
-            sleep_s = min(poll * 2, 5.0)
+            sleep_s = min(poll * 3, 5.0)
         time.sleep(sleep_s)
 
 
@@ -2782,7 +2861,7 @@ _JS_MANGLE_SYMS = (
     "HERO_FACES", "SS_MAXPANELS", "REPLAY_MEDIA_CAP", "WALL_MAX",
     "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
-    "_byDom", "_doms", "_domSig", "_odoA", "_odoOn", "_odoRaf", "_odoStep", "_ldCSS", "_ldJS", "_need", "_get", "_auto", "_form", "_idleForm", "_reload", "_restore", "_KEEP", "_RETRY", "_svg", "_BL", "_ld", "_rl",
+    "_byDom", "_doms", "_domSig", "_odoA", "_odoOn", "_odoRaf", "_odoStep", "_wasScan", "_pollId", "_pollTick", "_stopPoll", "_armPoll", "_maybeStopPoll", "_ldCSS", "_ldJS", "_need", "_get", "_auto", "_form", "_idleForm", "_reload", "_restore", "_KEEP", "_RETRY", "_svg", "_BL", "_ld", "_rl",
     "PHASE", "REPLAY", "PREFIX", "optOn", "buildCard", "assetSig",
 )
 
@@ -4215,7 +4294,7 @@ const D=document,$=id=>D.getElementById(id),ce=t=>D.createElement(t),fmt=n=>Math
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
 function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);const qs=p.toString();return path+(qs?('?'+qs):'');}
-let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_cardAutoSaved='',_cardPopped=false,es=null;
+let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,es=null;
 const odo={},lastScan={running:false,handle:'',status:'',progress:''},_ld={},U=window.__U;
 let _rl=0;
 const _KEEP=['scanhandle','scanaliases','mailto','askinput','cin'],_RETRY='Could not load — check your connection and tap again';
@@ -4237,7 +4316,7 @@ function _idleForm(){const p=$('scanpanel');p.style.visibility='hidden';_form().
 function setPhase(p){if(p===PHASE)return;PHASE=p;
   const cl=D.body.classList;cl.remove('phase-idle','phase-scanning','phase-done');cl.add('phase-'+p);
   if(p!=='done')cl.remove('scanopen');
-  if(p==='scanning'){const w=$('livewall');
+  if(p==='scanning'){_wasScan=true;_armPoll();const w=$('livewall');
     if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){
       const d=ce('div');d.className='wallempty';d.textContent='◗ warming up — images appear here as the crawler pulls them…';w.appendChild(d);}}
 }
@@ -4865,14 +4944,18 @@ function pumpWall(){
   if(_wallPump||off())return;
   _wallPump=setTimeout(function step(){
     _wallPump=null;if(off())return;
-    const ev=_wallQ.shift();let delay=WALL_DRIP;
-    if(ev.imgsrc){const im=ce('img');im.decoding='async';im.src=ev.imgsrc;addWallImg(ev,im);delay=CSE_DRIP;}
-    else if(PHASE!=='scanning'&&!replayWants(ev)){const d=_replayDone[_replayNext++%_replayDone.length];addWallTile(buildWallTile(d.ev,d.im));}
-    else{const im=new Image();im.decoding='async';
-      im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning')_replayDone.push({ev,im});addWallImg(ev,im);}};
-      im.onerror=()=>{wallSeen.delete(wallKey(ev.url));};im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;}
-    if(_wallQ.length>40)delay=Math.min(delay,45);
-    _wallPump=setTimeout(step,delay);
+    const burst=PHASE!=='scanning'?Math.min(3,_wallQ.length):1;
+    let delay=PHASE!=='scanning'?20:WALL_DRIP;
+    for(let b=0;b<burst&&_wallQ.length;b++){
+      const ev=_wallQ.shift();
+      if(ev.imgsrc){const im=ce('img');im.decoding='async';im.src=ev.imgsrc;addWallImg(ev,im);if(PHASE==='scanning')delay=CSE_DRIP;}
+      else if(PHASE!=='scanning'&&!replayWants(ev)){const d=_replayDone[_replayNext++%_replayDone.length];addWallTile(buildWallTile(d.ev,d.im));}
+      else{const im=new Image();im.decoding='async';
+        im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning')_replayDone.push({ev,im});addWallImg(ev,im);}};
+        im.onerror=()=>{wallSeen.delete(wallKey(ev.url));};im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;}
+    }
+    if(PHASE==='scanning'&&_wallQ.length>40)delay=Math.min(delay,45);
+    if(!off())_wallPump=setTimeout(step,delay);
   },0);
 }
 if(typeof D!=='undefined'&&D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden)pumpWall();});
@@ -4935,7 +5018,7 @@ function maybeReplay(){
   const pool=replayPool();if(!pool.length)return;
   _replayed=k;REPLAY=true;D.body.classList.add('replaying');if(sub)sub.textContent='— replaying this scan';
   if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){const d=ce('div');d.className='wallempty';d.textContent='◗ replaying — the leaks this scan found, streaming back in…';w.appendChild(d);}
-  pool.forEach(pushWall);pumpWall();
+  pool.slice(0,REPLAY_MEDIA_CAP+80).forEach(pushWall);pumpWall();
 }
 
 let lastPulse=0;
@@ -4946,6 +5029,7 @@ function renderChips(rep){
 }
 let _domSig={};
 function applyReport(rep,byDomain){
+  if(rep&&rep.phase==='scanning')_wasScan=true;
   const pp=_lastRep?_lastRep.phase:'',pc=Boolean(pp&&pp!==rep.phase),sg={};
   _lastRep=rep;
   renderChips(rep);
@@ -4982,6 +5066,7 @@ function applyReport(rep,byDomain){
 }
 function setStatus(s){
   const sc=s.scan&&s.scan.running,tot=(s.report&&s.report.total)||0;
+  if(sc)_wasScan=true;
   setPhase(sc?'scanning':(tot>0?'done':'idle'));
   if(s.scan){lastScan.running=!!s.scan.running;lastScan.handle=s.scan.handle||lastScan.handle;lastScan.status=s.scan.status||'';
     if(typeof renderCmd==='function')renderCmd(s.scan);
@@ -5136,7 +5221,7 @@ function resetReportTiles(){
   if(_ssTimer){clearTimeout(_ssTimer);_ssTimer=null;}
   if(_odoOn&&_odoRaf&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(_odoRaf);_odoRaf=0;_odoOn=false;}
   for(const k in _odoA)delete _odoA[k];for(const k in odo)delete odo[k];
-  for(const k in _liveTiles)delete _liveTiles[k];_realShotDoms.clear();domCount={};_domSig={};_lastRep=null;lastPulse=0;
+  for(const k in _liveTiles)delete _liveTiles[k];_realShotDoms.clear();domCount={};_domSig={};_lastRep=null;lastPulse=0;_wasScan=false;
   renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayDone=[];_replayNext=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
   $('shotgrid').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();
@@ -5185,12 +5270,13 @@ function onSnapshot(e){
     $('subline').textContent="No scan yet — enter a handle below and hit Start.";
     $('livetx').textContent=s.mode==='report'?'LIVE REPORT':'LIVE';
     $('foot').textContent=`source: ${s.source||'—'} · mode: ${s.mode} · 0 screenshots · 0 CSE · seq ${fmt(s.seq)}`;
+    _maybeStopPoll();
     return;
   }
   renderChips(s.report);
   if(typeof MILES!=='undefined'){mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;}
   if(s.assets||s.assets_streamed)_assetSig=assetSig(s.asset_counts);
-  applyReport(s.report,s.by_domain);setStatus(s);
+  applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();
   if(PHASE==='idle'&&U&&U.sessions)_idleForm();
   if(s.assets)setTimeout(()=>applyAssets(s.assets),0);
   if(PHASE==='done'&&!D.body.classList.contains('scandone'))
@@ -5214,6 +5300,19 @@ function onBatch(e){
   setStatus(state);
   events.forEach(ev=>{if(typeof pushFeed==='function')pushFeed(ev,true);pushWall(ev);});
 }
+function _stopPoll(){if(_pollId){clearInterval(_pollId);_pollId=0;}}
+function _armPoll(){if(!_pollId)_pollId=setInterval(_pollTick,5000);}
+function _maybeStopPoll(){
+  if(!es||es.readyState!==1||lastScan.running)return;
+  if((!JOB&&PHASE==='idle')||(PHASE==='done'&&_lastRep&&_lastRep.phase==='done'&&(!_wasScan||_donePolls>=2)))_stopPoll();
+}
+function _pollTick(){
+  if(D.hidden&&PHASE==='done'&&!lastScan.running)return;
+  if(!JOB&&PHASE==='idle'&&!lastScan.running&&es&&es.readyState===1){_stopPoll();return;}
+  const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
+  if(settled){if(!_wasScan||_donePolls>=2){_stopPoll();return;}_donePolls++;}else{_donePolls=0;}
+  if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();}).catch(()=>{});
+}
 function openStream(skipSeq,skipVer){
   if(es){try{es.close()}catch(e){}}
   const p=(skipSeq!=null)?{skip_snap:'1',after:String(skipSeq),after_ver:String(skipVer||0)}:null;
@@ -5223,8 +5322,8 @@ function openStream(skipSeq,skipVer){
   es.addEventListener('batch',onBatch);
   es.addEventListener('done',()=>{$('livetx').textContent='DONE';});
   let badge='';
-  es.onerror=()=>{const b=$('statusbadge');if(b.textContent!=='● reconnecting…')badge=b.textContent;b.textContent='● reconnecting…';};
-  es.onopen=()=>{const b=$('statusbadge');if(badge&&b.textContent==='● reconnecting…')b.textContent=badge;};
+  es.onerror=()=>{const b=$('statusbadge');if(b.textContent!=='● reconnecting…')badge=b.textContent;b.textContent='● reconnecting…';_armPoll();};
+  es.onopen=()=>{const b=$('statusbadge');if(badge&&b.textContent==='● reconnecting…')b.textContent=badge;_maybeStopPoll();};
 }
 function __boot(){
   _restore();
@@ -5249,12 +5348,8 @@ function __boot(){
       openStream(_initSnap.seq,_initSnap._ver||0);
     }catch(e){openStream();}
   }else{openStream();}
-  setInterval(()=>{
-    if(!JOB&&PHASE==='idle'&&!lastScan.running&&es&&es.readyState===1)return;
-    const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
-    if(settled){if(_donePolls>=2)return;_donePolls++;}else{_donePolls=0;}
-    if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
-  },5000);
+  _armPoll();_maybeStopPoll();
+  if(D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden&&es&&es.readyState!==1){_armPoll();_pollTick();}});
   if(typeof loadSessions==='function'){
     loadSessions(true);if(!JOB)setInterval(()=>loadSessions(false),4000);
     if(!JOB&&D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden)loadSessions(true);});
