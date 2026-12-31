@@ -308,10 +308,12 @@ sessions (a second scan shows "queued"). The exact commands are printed in the s
 | `GET /`, `GET /s/<slug>` | the page (same shell; JS reads the slug from the path). A misread `/s…` link 302s to the right slug or `/` |
 | `GET /healthz` | `ok` (never gated) |
 | `GET /api/state` | snapshot: `seq total pages domain_count elapsed mode source status done domains recent asset_counts report by_domain dm chat_enabled scan_enabled scan{running status handle prefix seq rc cmd phase lines} prefix slug`; 404 unknown job |
-| `GET /api/stream` | SSE: `snapshot` (state + assets), then `batch` `{events:[{seq,t,domain,url,kind}], state}`, `: ping` every 10 s, `done` |
+| `GET /api/stream` | SSE: `snapshot` (lean state), `assets` (catalog), then `batch` `{events:[{seq,t,domain,url,kind}], state}`, `: ping` every 10 s, `done` |
 | `GET /api/scan/stream` | SSE of the scan console: `snapshot`, `lines` `{lines, scan}`, `end` (final scan snapshot) |
 | `GET /api/assets` | `{gallery, cse, grids, linkcards, …}` asset catalog |
 | `GET /api/links?bucket=LIKELY\|POSSIBLE&fmt=txt\|download&diff=1` | found URLs, one per line (`download` = attachment) |
+| `GET /api/domain-links?d=<domain>` | JSON `{domain, links}` (up to 800 URLs for one site, loaded on demand when expanding a group) |
+| `GET /api/replay-media` | gzipped JSON `{images:[[domain, url], ...]}` (up to 2,000 crawled image URLs for report-open wall/panel replay) |
 | `GET /api/sessions` | every scan on the server: `[{slug, handle, prefix, created, state: running\|queued\|done, status, total, viewers}]` |
 | `GET /asset?p=<path>&w=<px>` | an image under `ultra/` (downscaled with Pillow when `w`) |
 | `GET /media?u=<url>&w=<px>` | remote image proxy + thumbnail (refuses private / loopback hosts) |

@@ -25,7 +25,7 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
 from __future__ import annotations
-import argparse, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser
+import argparse, gzip, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import mega_packs
@@ -901,6 +901,75 @@ def load_crawl(path: str):
     return out
 
 
+def _preview_by_domain(by_domain: dict, domains: list, per_dom: int = 4) -> dict:
+    """Representative preview links for the top 50 domains in original order (always keeping
+    the first page, image, and non-page link) while /api/domain-links serves full lists."""
+    out = {}
+    for d in (domains or ())[:50]:
+        dom = d.get("domain")
+        if not dom:
+            continue
+        links = by_domain.get(dom) or ()
+        idx = [next((i for i, it in enumerate(links) if ok(it.get("kind"))), None)
+               for ok in (lambda k: k == "page", lambda k: k == "image", lambda k: k != "page")]
+        want = {i for i in idx if i is not None}
+        for i in range(len(links)):
+            if len(want) >= per_dom:
+                break
+            want.add(i)
+        out[dom] = [links[i] for i in sorted(want)]
+    return out
+
+
+_REPLAY_IMG_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|avif)(?:\?|$)", re.I)
+
+
+def _replay_media_items(by_domain: dict, domains: list, limit: int = 2000, batch: int = 12) -> list:
+    """Balanced up-to-limit [domain, url] crawled image list for report-open wall/panel replay.
+    Emits per-domain batches of `batch` (= SS_PER) so each site fills its panel before topping up."""
+    if not by_domain or limit <= 0:
+        return []
+    order = []
+    seen_dom = set()
+    for d in domains or ():
+        dom = d.get("domain") if isinstance(d, dict) else None
+        if dom and dom in by_domain and dom not in seen_dom:
+            seen_dom.add(dom)
+            order.append(dom)
+    for dom in by_domain:
+        if dom not in seen_dom:
+            seen_dom.add(dom)
+            order.append(dom)
+    queues = []
+    seen_u = set()
+    for dom in order:
+        imgs = []
+        for r in by_domain.get(dom) or ():
+            if not isinstance(r, dict):
+                continue
+            u = r.get("url")
+            if u and (r.get("kind") == "image" or _REPLAY_IMG_RE.search(u)):
+                k = _base_image_id(u)
+                if k not in seen_u:
+                    seen_u.add(k)
+                    imgs.append(u)
+        if imgs:
+            queues.append((dom, imgs, 0))
+    out = []
+    while len(out) < limit and queues:
+        nxt = []
+        for dom, imgs, idx in queues:
+            if len(out) >= limit:
+                break
+            take = min(batch, limit - len(out), len(imgs) - idx)
+            for u in imgs[idx:idx + take]:
+                out.append([dom, u])
+            if idx + take < len(imgs):
+                nxt.append((dom, imgs, idx + take))
+        queues = nxt
+    return out
+
+
 class Hub:
     """Shared, thread-safe stream state. Producer appends; SSE consumers wait on the cond."""
 
@@ -921,6 +990,8 @@ class Hub:
                        "domains": [], "by_domain": {}, "aliases": []}
         self._seen: set[str] = set()
         self._seen_norm: set[str] = set()   # normalized-URL dedup for the live wall (mirror/param dupes)
+        self._ver = 0
+        self._rep_sig = None
 
     def emit(self, domain: str, url: str, kind: str):
         with self.cv:
@@ -965,6 +1036,18 @@ class Hub:
                 self.recent.append(ev)
             if len(self.recent) > 200:
                 self.recent = self.recent[-200:]
+            sig = (rep.get("total"), rep.get("likely"), rep.get("possible"), rep.get("phase"),
+                   len(rep.get("domains") or ()), len(rep.get("cse_sites") or ()),
+                   len(rep.get("top_leaks") or ()), len(rep.get("mega") or ()))
+            if sig != self._rep_sig:
+                self._rep_sig = sig
+                self._ver += 1
+            self.cv.notify_all()
+
+    def set_assets(self, cat: dict):
+        with self.cv:
+            self.assets = cat
+            self._ver += 1
             self.cv.notify_all()
 
     def set_status(self, s: str):
@@ -978,10 +1061,14 @@ class Hub:
             self.status = "complete"
             self.cv.notify_all()
 
-    def snapshot(self, scan=None, prefix="", slug="", include_assets=False):
+    def snapshot(self, scan=None, prefix="", slug="", _ver_out=None, _assets_out=None):
         with self.cv:
+            if _ver_out is not None:
+                _ver_out.append(self._ver)
+            if _assets_out is not None:
+                _assets_out.append(self.assets)
             top = sorted(self.domains.items(), key=lambda kv: -kv[1])
-            snap = {
+            return {
                 "seq": self.seq, "total": self.total, "pages": self.pages,
                 "domain_count": len(self.domains),
                 "elapsed": round(time.time() - self.started, 1),
@@ -994,9 +1081,8 @@ class Hub:
                            ("likely", "possible", "total", "pages", "direct_media",
                             "domains", "aliases", "phase", "cse_sites", "top_leaks",
                             "google_total", "handle", "n_hosting", "n_sites", "quote", "mega")},
-                # capped grouped links so the "grouped by domain" section fills LIVE during a scan
-                "by_domain": {d["domain"]: (self.report.get("by_domain", {}).get(d["domain"], [])[:25])
-                              for d in self.report.get("domains", [])[:50]},
+                "by_domain": _preview_by_domain(self.report.get("by_domain", {}),
+                                                self.report.get("domains", [])),
                 "dm": DM,
                 "chat_enabled": _HAVE_CHAT,
                 "scan_enabled": SCAN_ENABLED,
@@ -1004,10 +1090,6 @@ class Hub:
                 "prefix": prefix,
                 "slug": slug,
             }
-            if include_assets:
-                snap["assets"] = self.assets
-                snap["by_domain"] = self.report.get("by_domain", {})
-            return snap
 
     def wait_after(self, seq: int, timeout: float):
         """Block until seq advances past `seq` or `timeout`. Return events after seq."""
@@ -1016,6 +1098,13 @@ class Hub:
                 self.cv.wait(timeout)
             new = [e for e in self.recent if e["seq"] > seq]
             return new, self.seq, self.done
+
+    def wait_after_state(self, seq: int, ver: int, timeout: float):
+        with self.cv:
+            if self.seq <= seq and self._ver <= ver and not self.done:
+                self.cv.wait(timeout)
+            new = [e for e in self.recent if e["seq"] > seq]
+            return new, self.seq, self._ver, self.done
 
 
 # ── real new scan (reuses pipeline_steps.py — same step FORMAT as public_app) ──
@@ -1479,10 +1568,12 @@ class LiveSession:
         self.viewers = 0
         self._producer = None
         self._prod_lock = threading.Lock()
+        self._hydrate_lock = threading.Lock()
+        self._hydrated = False
 
-    def snapshot(self, include_assets=False):
+    def snapshot(self, _ver_out=None, _assets_out=None):
         return self.hub.snapshot(scan=self.scan, prefix=self.prefix, slug=self.slug,
-                                 include_assets=include_assets)
+                                 _ver_out=_ver_out, _assets_out=_assets_out)
 
     def ensure_producer(self):
         if not self.auto:                   # a legacy replay/watch producer owns this hub instead
@@ -1623,6 +1714,32 @@ def session_gc():
         del SESSIONS[s]
 
 
+def _hydrate_session(sess):
+    """Populate a disk-rebuilt readonly session once before the first /api/state or SSE snapshot."""
+    with sess._hydrate_lock:
+        if sess._hydrated:
+            return
+        hub, prefix = sess.hub, sess.prefix
+        hub.mode = "report"
+        hub.source = f"live crawl · {prefix}" if prefix else "(no scan yet)"
+        if prefix:
+            try:
+                hub.set_assets(build_catalog(sess.assets_dir, prefix))
+            except Exception:
+                pass
+        try:
+            rep = build_report_live(sess.assets_dir, prefix, sess.scan)
+            hub.set_report(rep, _feed_sample(rep))
+            if rep["total"]:
+                hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
+                               f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
+            else:
+                hub.set_status("no scan yet — start a deep scan to begin")
+        except Exception:
+            pass
+        sess._hydrated = True
+
+
 def session_get(slug, create_readonly=True):
     """In-memory session for a slug, or lazily rebuild a read-only (done) one from the on-disk
     artifacts + sidecar so a /s/<slug> link keeps working after a restart / GC. None if unknown."""
@@ -1630,23 +1747,41 @@ def session_get(slug, create_readonly=True):
         return None
     with SESSIONS_LOCK:
         sess = SESSIONS.get(slug)
-    if sess or not create_readonly:
+    if sess:
+        if sess.readonly and not sess._hydrated:
+            _hydrate_session(sess)
+            with SESSIONS_LOCK:
+                if SESSIONS.get(slug) is not sess:
+                    return None
         return sess
+    if not create_readonly:
+        return None
     side = _load_session_sidecar(slug)
     prefix = (side or {}).get("prefix") or _prefix_for_slug(slug)
     if not _has_artifacts(prefix):
         return None                                     # unknown link — nothing on disk for it
-    sess = LiveSession(slug, handle=(side or {}).get("handle", ""),
+    cand = LiveSession(slug, handle=(side or {}).get("handle", ""),
                        aliases=(side or {}).get("aliases", []), prefix=prefix, readonly=True)
     # Seed the rebuilt scan so the report shows username chips even after a restart: prefer the
     # persisted clean real-username list, else the sidecar aliases, else the handle. Without this the
     # fresh ScanJob has an empty handle → build_report_live's chip source is empty → zero chips.
-    sess.scan.handle = sess.handle
-    sess.scan.aliases = (_real_aliases_for(prefix) or list(sess.aliases)
-                         or ([sess.handle] if sess.handle else []))
+    cand.scan.handle = cand.handle
+    cand.scan.aliases = (_real_aliases_for(prefix) or list(cand.aliases)
+                         or ([cand.handle] if cand.handle else []))
+    fresh = False
     with SESSIONS_LOCK:
-        fresh = SESSIONS.setdefault(slug, sess) is sess
-        sess = SESSIONS[slug]
+        sess = SESSIONS.get(slug)
+        if sess is None:
+            if not _has_artifacts(prefix):
+                return None
+            SESSIONS[slug] = cand
+            sess = cand
+            fresh = True
+    if sess.readonly and not sess._hydrated:
+        _hydrate_session(sess)
+        with SESSIONS_LOCK:
+            if SESSIONS.get(slug) is not sess:
+                return None
     # a report from before the Mega search gets it on its first opening
     if fresh and sess.scan.aliases and not os.path.exists(_mega_path(prefix)):
         threading.Thread(target=_find_mega, args=(prefix, sess.scan.aliases), daemon=True).start()
@@ -1705,7 +1840,7 @@ def _finalize_session(sess):
     """Clean finish — rebuild the visual catalog from the scan's own artifacts."""
     try:
         sess.assets_dir = _assets_dir_for(sess.prefix)
-        sess.hub.assets = build_catalog(sess.assets_dir, sess.prefix)
+        sess.hub.set_assets(build_catalog(sess.assets_dir, sess.prefix))
     except Exception:
         pass
 
@@ -1974,7 +2109,10 @@ def producer_session(sess, poll: float = 1.5):
     from disk via session_get → ensure_producer)."""
     hub, prefix = sess.hub, sess.prefix
     hub.mode = "report"
-    last_asset_sig = None
+    cur_a = hub.assets or {}
+    last_asset_sig = (len(cur_a.get("gallery", ())), len(cur_a.get("cse", ())),
+                      len(cur_a.get("grids", ())), len(cur_a.get("linkcards", ())),
+                      len(cur_a.get("gimages", ()))) if any(cur_a.values()) else None
     idle_rounds = 0
     while True:
         scan = sess.scan
@@ -1993,7 +2131,7 @@ def producer_session(sess, poll: float = 1.5):
                 sig = (len(cat["gallery"]), len(cat["cse"]), len(cat["grids"]),
                        len(cat["linkcards"]), len(cat["gimages"]))
                 if sig != last_asset_sig:
-                    hub.assets = cat
+                    hub.set_assets(cat)
                     last_asset_sig = sig
             except Exception:
                 pass
@@ -2084,6 +2222,8 @@ def make_handler(page_html: bytes):
         def log_message(self, *a):  # quiet
             pass
 
+        disable_nagle_algorithm = True
+
         def _send(self, code, ctype, body: bytes, extra=None):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -2093,6 +2233,14 @@ def make_handler(page_html: bytes):
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_json_gz(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            extra = None
+            if len(body) >= 256 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+                body = gzip.compress(body, compresslevel=5)
+                extra = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
+            self._send(code, "application/json", body, extra=extra)
 
         # ── per-request session resolution (?job=<slug>) ──────────────────────
         def _job(self):
@@ -2176,6 +2324,10 @@ def make_handler(page_html: bytes):
                 self._qr()
             elif path == "/api/links":
                 self._links()
+            elif path == "/api/domain-links":
+                self._domain_links()
+            elif path == "/api/replay-media":
+                self._replay_media()
             elif path == "/api/scan/stream":
                 self._scan_sse()
             elif path == "/api/sessions":
@@ -2257,6 +2409,33 @@ def make_handler(page_html: bytes):
             extra = {"Content-Disposition": f'attachment; filename="{fname}"'} \
                 if fmt == "download" else None
             self._send(200, "text/plain; charset=utf-8", body, extra=extra)
+
+        def _domain_links(self):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            dom = (q.get("d") or [""])[0].strip()
+            if not dom:
+                self._send(400, "application/json", b'{"error":"domain required"}')
+                return
+            sess = self._session()
+            if sess is None:
+                self._send(404, "application/json", b'{"error":"unknown job"}')
+                return
+            with sess.hub.cv:
+                by_dom = sess.hub.report.get("by_domain") or {}
+            links = (by_dom.get(dom) or [])[:800]
+            self._send_json_gz(200, {"domain": dom, "links": links})
+
+        def _replay_media(self):
+            sess = self._session()
+            if sess is None:
+                self._send(404, "application/json", b'{"error":"unknown job"}')
+                return
+            with sess.hub.cv:
+                rep = sess.hub.report
+                by_dom = rep.get("by_domain") or {}
+                domains = rep.get("domains") or []
+            self._send_json_gz(200, {"images": _replay_media_items(by_dom, domains, limit=2000)})
 
         def _chat(self):
             if not _HAVE_CHAT:
@@ -2424,39 +2603,58 @@ def make_handler(page_html: bytes):
             hub = sess.hub
             with SESSIONS_LOCK:                       # count this viewer (keeps the producer alive)
                 sess.viewers += 1
+            use_gz = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            comp = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gz else None
+
+            def send_sse(raw: bytes):
+                if comp is not None:
+                    self.wfile.write(comp.compress(raw) + comp.flush(zlib.Z_SYNC_FLUSH))
+                else:
+                    self.wfile.write(raw)
+                self.wfile.flush()
+
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "keep-alive")
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.end_headers()
             try:
-                # 1) hand the late joiner a full snapshot (+ asset catalog) so the UI can
-                #    build its evidence wall and jump counters to current
-                snap = sess.snapshot(include_assets=True)
-                self.wfile.write(b"event: snapshot\ndata: "
-                                 + json.dumps(snap).encode("utf-8") + b"\n\n")
-                self.wfile.flush()
+                # 1) hand the late joiner the lean count/report snapshot first so the UI paints
+                #    immediately, then stream the embedded asset catalog as a second event
+                ver_box = []
+                assets_box = []
+                snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
+                snap["assets_streamed"] = True
+                send_sse(b"event: snapshot\ndata: " + json.dumps(snap).encode("utf-8") + b"\n\n")
+                assets_init = assets_box[0] if assets_box else {}
+                has_assets = any(assets_init.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
+                send_sse(b"event: assets\ndata: "
+                         + (json.dumps(assets_init).encode("utf-8") if has_assets else b"{}")
+                         + b"\n\n")
                 last = snap["seq"]
+                last_ver = ver_box[0] if ver_box else 0
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
                 while True:
-                    new, cur, done = hub.wait_after(last, timeout=10)
-                    if new:
-                        if not done:
+                    new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=10)
+                    if new or cur_ver > last_ver:
+                        if not done and new:
                             # coalesce a burst into ONE frame — at 80 leaks/s this cuts SSE
                             # messages ~10x (fewer client reflows) without losing counts
                             time.sleep(0.12)
-                            new, cur, done = hub.wait_after(last, timeout=0)
+                            new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=0)
                         payload = {"events": new[-60:], "state": sess.snapshot()}
-                        self.wfile.write(b"event: batch\ndata: "
-                                         + json.dumps(payload).encode("utf-8") + b"\n\n")
-                        self.wfile.flush()
-                        last = cur
+                        send_sse(b"event: batch\ndata: " + json.dumps(payload).encode("utf-8") + b"\n\n")
+                        last, last_ver = cur, cur_ver
                     else:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
+                        send_sse(b": ping\n\n")
                     if done and last >= cur:
-                        self.wfile.write(b"event: done\ndata: {}\n\n")
-                        self.wfile.flush()
+                        send_sse(b"event: done\ndata: {}\n\n")
+                        if comp is not None:
+                            self.wfile.write(comp.flush(zlib.Z_FINISH))
+                            self.wfile.flush()
                         break
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -3210,7 +3408,7 @@ document.addEventListener('click',e=>{
 const odo={};
 function setNum(id,target){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur){el.textContent=fmt(target);return}
   odo[id]=target;const from=cur,t0=performance.now(),dur=800;
-  (function step(t){const k=Math.min(1,(t-t0)/dur);el.textContent=fmt(from+(target-from)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(performance.now());}
+  (function step(t){const k=Math.max(0,Math.min(1,(t-t0)/dur));el.textContent=fmt(from+(target-from)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(performance.now());}
 
 /* reveal + present + milestone */
 $('reveal').addEventListener('change',e=>document.body.classList.toggle('revealed',e.target.checked));
@@ -3228,6 +3426,8 @@ function renderBars(domains){
   // still reads ~70-80% instead of vanishing. Falls back to plain when everything is small/equal.
   const lmax=Math.log(max+1)||1;
   const barW=n=>Math.max(4,Math.round(Math.log(n+1)/lmax*100));
+  const keepD=new Set(domains.slice(0,22).map(d=>d.domain));
+  [...wrap.children].forEach(c=>{if(c.dataset&&c.dataset.d&&!keepD.has(c.dataset.d))c.remove();});
   const seen={};[...wrap.children].forEach(c=>seen[c.dataset.d]=c);
   domains.slice(0,22).forEach(d=>{
     let el=seen[d.domain];
@@ -3354,14 +3554,13 @@ function renderHeroFaces(){
   }else if(m){m.remove();}
 }
 /* apply a (possibly grown) visual catalog + reveal the sections once they have content */
-let _lastAssets=null;
+let _lastAssets=null,_assetsReady=false;
 function applyAssets(assets){
   if(!assets)return;
   _lastAssets=assets;
+  _assetsReady=true;
   seedWallFromCSE();                                    // CSE thumbs → live wall (reliable, always-load leak images)
   const gal=assets.gallery||[];
-  renderSiteShotGrids();                                // generated Google-Images screenshots LEAD the section
-  if(gal.length)renderShots(gal);
   renderGoogle();                                       // de-duped leak-image evidence (lazy-loaded)
   const shotsec=$('shotgrid').closest('.sec'),gsec=$('gcard').closest('.sec');
   // reveal the Site-screenshots section as soon as we have ANYTHING to show — including the real CSE
@@ -3369,9 +3568,16 @@ function applyAssets(assets){
   const hasGrids=evidenceTiles(1).length>0||wallSeen.size>0||cseTiles().length>0||!!$('siteshotgrids').querySelector('.gspanel');
   if(shotsec)shotsec.hidden=!(gal.length||hasGrids);    // show if tiles OR generated grids OR CSE captures
   if(gsec)gsec.hidden=!evidenceTiles(1).length;         // show only when we have REAL de-duped images
-  renderGoogleDeep();                                   // reconstructed 'Google search results' grids
   renderHeroFaces();                                    // overlapping thumbnail stack under the hero title
-  maybeReplay();                                        // opened a finished report → flood the wall + fill panels
+  if(gal.length)renderShots(gal);
+  setTimeout(()=>{
+    if(_lastAssets!==assets)return;
+    renderSiteShotGrids();                              // generated Google-Images screenshots LEAD the section
+    setTimeout(()=>{
+      if(_lastAssets!==assets)return;
+      maybeReplay();                                    // opened a finished report → flood the wall + fill panels
+    },0);
+  },0);
 }
 
 /* Generated Google-Images-style screenshots that LEAD the Site-screenshots section — built from a
@@ -3626,6 +3832,8 @@ function renderGoogleDeep(){
   enableDrag(strip);
   box.hidden=false;
 }
+let _gdeepT=null;
+function scheduleGoogleDeep(){if(_gdeepT)return;_gdeepT=setTimeout(()=>{_gdeepT=null;renderGoogleDeep();},0);}
 function renderGoogleAlso(rep){
   const box=$('galsosec');if(!box)return;
   const sites=rep.cse_sites||[],top=rep.top_leaks||[];
@@ -3640,9 +3848,10 @@ function renderGoogleAlso(rep){
   box.hidden=false;
 }
 let _assetSig='';
+function assetSig(c){return c?(c.gallery||0)+'/'+(c.cse||0)+'/'+(c.grids||0)+'/'+(c.linkcards||0)+'/'+(c.gimages||0):'';}
 function refreshAssetsIfGrew(counts){
   if(!counts)return;
-  const sig=(counts.gallery||0)+'/'+(counts.cse||0)+'/'+(counts.grids||0)+'/'+(counts.linkcards||0)+'/'+(counts.gimages||0);
+  const sig=assetSig(counts);
   if(sig===_assetSig)return;_assetSig=sig;
   if(counts.gallery||counts.cse||counts.grids||counts.linkcards||counts.gimages)   // gimages = CSE thumbs
     fetch(api('/api/assets')).then(r=>r.json()).then(applyAssets).catch(()=>{});
@@ -3655,25 +3864,87 @@ function enableDrag(el){
   el.addEventListener('mousemove',e=>{if(down){el.scrollLeft=sl-(e.pageX-sx)}});
 }
 
-/* link groups — full width, top domain first, ready for takedown (creatorm report style) */
+/* link groups — full width, top domain first, populated lazily when expanded */
 let _grpSig='';
+function _makeLinkLi(l){
+  const li=document.createElement('li');li.dataset.u=l.url;
+  const a=document.createElement('a');a.href=l.url;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);
+  li.appendChild(a);return li;
+}
+function renderDomainLinks(ul,links){
+  const list=(links||[]).slice(0,800);
+  ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
+  if(!list.length){
+    ul.innerHTML='<li class=mut data-status>…</li>';
+    return;
+  }
+  const existing=new Map();
+  [...ul.children].forEach(li=>{
+    const u=li.dataset.u||(li.querySelector('a')&&li.querySelector('a').getAttribute('href'));
+    if(u)existing.set(u,li);else li.remove();
+  });
+  const wanted=new Set(list.map(l=>l.url));
+  existing.forEach((li,u)=>{if(!wanted.has(u))li.remove();});
+  const frag=document.createDocumentFragment(),seen=new Set(existing.keys());
+  list.forEach(l=>{if(l&&l.url&&!seen.has(l.url)){seen.add(l.url);frag.appendChild(_makeLinkLi(l));}});
+  if(frag.childNodes.length)ul.appendChild(frag);
+}
+function loadDomainLinks(det){
+  const dom=det.getAttribute('data-dom'),ul=det.querySelector('[data-ul]');
+  if(!dom||!ul)return;
+  const want=+(det.dataset.want||0);
+  if(det.dataset.loaded===String(want)&&ul.querySelector('a'))return;
+  const preview=_byDom[dom]||[];
+  if(preview.length>=want&&preview.length){det.dataset.loaded=String(want);renderDomainLinks(ul,preview);return;}
+  if(det._fetching){det._dirty=true;return;}
+  clearTimeout(det._retryT);det._retryT=null;
+  if(!ul.querySelector('a'))ul.innerHTML='<li class=mut data-status>loading…</li>';
+  det._fetching=true;det._dirty=det._inv=false;
+  fetch(api('/api/domain-links',{d:dom})).then(r=>{
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    return r.json();
+  }).then(j=>{
+    if(!j||!Array.isArray(j.links))throw new Error('bad payload');
+    det._fetching=false;det._retryN=0;
+    clearTimeout(det._retryT);det._retryT=null;
+    det.dataset.loaded=det._inv?'':String(want);
+    renderDomainLinks(ul,j.links);
+    if(det._dirty){det._dirty=false;if(det.open&&det.dataset.loaded!==det.dataset.want)loadDomainLinks(det);}
+  }).catch(()=>{
+    det._fetching=false;
+    if(!ul.querySelector('a')&&preview.length)renderDomainLinks(ul,preview);
+    ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
+    const errLi=document.createElement('li');
+    errLi.className='mut';errLi.setAttribute('data-status','err');
+    errLi.textContent="couldn't load all, retrying";
+    ul.appendChild(errLi);
+    clearTimeout(det._retryT);
+    const n=(det._retryN||0)+1;det._retryN=n;
+    if(det.open&&n<=5){
+      det._retryT=setTimeout(()=>{det._retryT=null;if(det.open)loadDomainLinks(det);},Math.min(1000*n,4000));
+    }else if(det._dirty){det._dirty=false;}
+  });
+}
 function renderGroups(byDomain,domains){
   const wrap=$('groups');if(!wrap)return;
-  // INCREMENTAL: bump each domain's count/links IN PLACE and append only NEW domains — no innerHTML
-  // wipe, so existing (possibly expanded) groups never re-render. The full rebuild was the flashing.
+  [...wrap.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&domCount[dm]==null){clearTimeout(c._retryT);c._retryT=null;c.remove();}});
   domains.forEach((d,i)=>{
-    const links=byDomain[d.domain]||[];
-    const items=links.slice(0,800).map(l=>`<li><a href="${l.url}" target=_blank rel=noopener>${shortUrl(l.url)}</a></li>`).join('')||'<li class=mut>…</li>';
     let det=wrap.querySelector('details[data-dom="'+CSS.escape(d.domain)+'"]');
     if(!det){
       det=document.createElement('details');det.className='lg';det.setAttribute('data-dom',d.domain);
-      det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul>${items}</ul>`;
+      det.dataset.want=String(d.n);
+      det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
+      det.addEventListener('toggle',()=>{
+        if(det.open){det._retryN=0;loadDomainLinks(det);}
+        else{clearTimeout(det._retryT);det._retryT=null;}
+      });
       wrap.appendChild(det);
     }else{
+      det.dataset.want=String(d.n);
       const nEl=det.querySelector('[data-n]');if(nEl)nEl.textContent='· '+fmt(d.n);
-      const ul=det.querySelector('[data-ul]');if(ul&&!det.open)ul.innerHTML=items;   // refresh links only while collapsed
+      if(det.open&&det.dataset.loaded!==String(d.n))loadDomainLinks(det);
     }
-    det.style.order=i;   // most-to-least: grid honors `order` so ranking updates with NO DOM re-creation (no flash)
+    det.style.order=i;
   });
 }
 
@@ -3692,7 +3963,9 @@ function renderTop(byDomain,domains){
   const rows=topLinks(byDomain,domains);
   const ol=$('toplist');if(!ol)return;
   $('toppill').textContent=rows.length?fmt(rows.length)+' sites':'most-linked';
-  // INCREMENTAL: update each site's count IN PLACE and append only NEW sites — no innerHTML wipe, so
+  const keep=new Set(rows.map(r=>r.domain));
+  [...ol.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&!keep.has(dm))c.remove();});
+  // INCREMENTAL: update each site's link/count IN PLACE and append only NEW sites — no innerHTML wipe, so
   // the list never re-creates existing rows (that full rebuild every update was the flashing).
   rows.forEach(r=>{
     let li=ol.querySelector('li[data-dom="'+CSS.escape(r.domain)+'"]');
@@ -3702,7 +3975,15 @@ function renderTop(byDomain,domains){
         `<a class=tu href="${r.url}" target=_blank rel=noopener>${shortUrl(r.url)}</a>`+
         `<span class=mut style="flex:0 0 auto" data-n>${fmt(r.n)}</span>`;
       ol.appendChild(li);
-    }else{const nEl=li.querySelector('[data-n]');if(nEl&&nEl.textContent!==fmt(r.n))nEl.textContent=fmt(r.n);}
+    }else{
+      const kEl=li.querySelector('.tk');if(kEl&&kEl.textContent!==icon(r.kind))kEl.textContent=icon(r.kind);
+      const aEl=li.querySelector('a.tu');
+      if(aEl){
+        if(aEl.getAttribute('href')!==r.url){aEl.setAttribute('href',r.url);aEl.href=r.url;}
+        const su=shortUrl(r.url);if(aEl.textContent!==su)aEl.textContent=su;
+      }
+      const nEl=li.querySelector('[data-n]');if(nEl&&nEl.textContent!==fmt(r.n))nEl.textContent=fmt(r.n);
+    }
   });
 }
 
@@ -3952,15 +4233,42 @@ function seedWallFromCSE(){
    pool from the report's OWN data (every per-domain leak image URL + the CSE Google-Images thumbs +
    the vetted gallery) and stream it back through the normal wall pipeline, so opening a report shows
    the leaks flooding in ("brrr") AND fills every generated panel exactly like a live run. */
+let _replayMedia=null,_replayKey='',_replayFetching=false;
+function ensureReplayMedia(){
+  if(PHASE!=='done'||document.body.classList.contains('scandone'))return;
+  const key=JOB||PREFIX||'x';
+  if(_replayKey===key||_replayFetching)return;
+  if(!(_lastRep&&_lastRep.total>0))return;
+  _replayFetching=true;
+  fetch(api('/api/replay-media')).then(r=>{
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    return r.json();
+  }).then(j=>{
+    _replayFetching=false;
+    _replayMedia=Array.isArray(j&&j.images)?j.images:null;
+    _replayKey=key;
+    maybeReplay();
+  }).catch(()=>{
+    _replayFetching=false;
+    _replayMedia=null;
+    _replayKey=key;
+    maybeReplay();
+  });
+}
 function replayPool(){
   const out=[],seen=new Set();
   // CSE Google-Images thumbnails first — base64 data: URIs that always decode
   ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m&&m.src&&!seen.has(m.src)){seen.add(m.src);
     out.push({domain:(m.host||'').replace(/^www\./,''),url:m.host?('https://'+m.host):'',imgsrc:m.src,kind:'image'});}});
-  // every per-domain leak IMAGE url from the report (proxied via /media; hotlink-blocked ones self-drop)
-  Object.keys(_byDom||{}).forEach(dom=>{(_byDom[dom]||[]).forEach(r=>{
-    if(r&&r.url&&!seen.has(r.url)&&(r.kind==='image'||/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(r.url))){
-      seen.add(r.url);out.push({domain:(dom||'').replace(/^www\./,''),url:r.url,kind:'image'});}});});
+  // every per-domain leak IMAGE url from the report (fetched via /api/replay-media; fallback to _byDom)
+  if(Array.isArray(_replayMedia)){
+    _replayMedia.forEach(it=>{const dom=it&&it[0],u=it&&it[1];
+      if(u&&!seen.has(u)){seen.add(u);out.push({domain:(dom||'').replace(/^www\./,''),url:u,kind:'image'});}});
+  }else{
+    Object.keys(_byDom||{}).forEach(dom=>{(_byDom[dom]||[]).forEach(r=>{
+      if(r&&r.url&&!seen.has(r.url)&&(r.kind==='image'||/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(r.url))){
+        seen.add(r.url);out.push({domain:(dom||'').replace(/^www\./,''),url:r.url,kind:'image'});}});});
+  }
   // vetted gallery images last — same-origin /asset URLs that always load
   ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,360):'';
     if(s&&!seen.has(s)){seen.add(s);out.push({domain:(g.domain||'').replace(/^www\./,''),url:g.domain?('https://'+g.domain):'',imgsrc:s,kind:'image'});}});
@@ -3972,6 +4280,8 @@ function maybeReplay(){
   if(document.body.classList.contains('scandone'))return;  // a scan we just ran already streamed live
   const key=JOB||PREFIX||'x';
   if(_replayed===key)return;
+  if(!_assetsReady)return;                             // wait for initial assets event before starting replay
+  if(_replayKey!==key){ensureReplayMedia();return;}    // wait for /api/replay-media so wall+panels get full pool
   const pool=replayPool();
   if(!pool.length)return;
   _replayed=key;REPLAY=true;
@@ -3997,11 +4307,23 @@ function renderChips(rep){
   al.forEach(a=>{const c=document.createElement('span');c.className='chip2';c.textContent=a;el.appendChild(c)});
 }
 function applyReport(rep,byDomain){
+  const prevPhase=_lastRep?_lastRep.phase:'';
+  const prevTotal=_lastRep?_lastRep.total:-1;
+  const phaseChanged=Boolean(prevPhase&&prevPhase!==rep.phase);
+  const repChanged=Boolean(_lastRep&&(prevPhase!==rep.phase||prevTotal!==rep.total));
   _lastRep=rep;
+  if(repChanged){const w=$('groups');if(w)[...w.children].forEach(c=>{if(c.dataset){c.dataset.loaded='';c._inv=true;}});}
   renderChips(rep);
   domCount={};rep.domains.forEach(d=>domCount[d.domain]=d.n);
   repPages=rep.pages||0;                              // kept for the chat context (no Pages card now)
-  if(byDomain)_byDom=byDomain;_doms=rep.domains;      // kept for the downloadable results card
+  Object.keys(_byDom).forEach(k=>{if(domCount[k]==null)delete _byDom[k];});
+  if(byDomain){
+    Object.keys(byDomain).forEach(k=>{
+      if(domCount[k]==null)return;
+      const inc=byDomain[k]||[],cur=_byDom[k];
+      if(!cur||phaseChanged||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;
+    });
+  }_doms=rep.domains;      // merge without truncating fuller domain lists, while honoring shrink/removal/phase change
   setNum('h_leaks',rep.total);setNum('h_sites',rep.domains.length);
   setNum('s_total',rep.total);setNum('s_likely',rep.likely);setNum('s_sites',rep.domains.length);
   setNum('s_dm',rep.direct_media);
@@ -4023,13 +4345,13 @@ function applyReport(rep,byDomain){
     : (scanning ? "Scanning… results are filling in live below." : "No scan yet — enter a handle below and hit Start.");
   $('feed').hidden=!scanning;
   renderBars(rep.domains);
-  if(byDomain){renderGroups(byDomain,rep.domains);renderTop(byDomain,rep.domains);}
+  if(byDomain){renderGroups(_byDom,rep.domains);renderTop(_byDom,rep.domains);}
   renderMega(rep.mega);
   renderGoogle();                                     // de-duped leak-image evidence (fed by _byDom)
   renderLiveSiteTiles();                              // per-domain Site-screenshot tiles fill MID-SCAN
-  renderGoogleDeep();renderGoogleAlso(rep);           // Google search results + Also all over Google
+  scheduleGoogleDeep();renderGoogleAlso(rep);           // Google search results + Also all over Google
   checkMile(rep.total);
-  if(rep.total>lastPulse){lastPulse=rep.total;const st=$('s_total').closest('.stat');if(st){st.classList.remove('pulse');void st.offsetWidth;st.classList.add('pulse')}}
+  if(rep.total>lastPulse){lastPulse=rep.total;const st=$('s_total').closest('.stat');if(st){if(st.classList.contains('pulse')){st.classList.remove('pulse');void st.offsetWidth;}st.classList.add('pulse')}}
   maybeShowCardPopup(rep);                            // finished report → pop the results card once
 }
 function setStatus(s){
@@ -4237,7 +4559,7 @@ $('scancancel').onclick=()=>{$('scancancel').textContent='stopping…';fetch(api
 function resetReportTiles(){                            // clear a previous campaign's live-rendered content before a new scan
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearInterval(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
   renderedShots.clear();_evSeen.clear();_evQueue=[];if(_evObs){_evObs.disconnect();_evObs=null;}
-  _assetSig='';_grpSig='';
+  _assetSig='';_grpSig='';_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_assetsReady=false;
   $('shotgrid').innerHTML='';$('gmason').innerHTML='';$('grids').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();_cseSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
@@ -4309,10 +4631,19 @@ function onSnapshot(e){
   initFeatures(s);
   renderChips(s.report);                              // rebuild alias chips (applyReport also refreshes them)
   mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;
+  if(s.assets||s.assets_streamed)_assetSig=assetSig(s.asset_counts);
   applyReport(s.report,s.by_domain);setStatus(s);
-  applyAssets(s.assets);                             // render screenshots + Google evidence (live-growable)
+  if(s.assets)setTimeout(()=>applyAssets(s.assets),0); // yield before visual sections so count paints first
+  if(PHASE==='done'&&!document.body.classList.contains('scandone'))
+    requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
   const seed=(s.recent||[]).slice(-40);
   seed.forEach((ev,i)=>setTimeout(()=>{pushFeed(ev,true);pushWall(ev);},i*120));
+}
+function onAssets(e){
+  const a=JSON.parse(e.data);
+  _assetsReady=true;
+  if(a&&Object.keys(a).length)setTimeout(()=>applyAssets(a),0);
+  else maybeReplay();
 }
 function onBatch(e){
   const {events,state}=JSON.parse(e.data);
@@ -4324,6 +4655,7 @@ function openStream(){                                // (re)bind the live repor
   if(es){try{es.close()}catch(e){}}
   es=new EventSource(api('/api/stream'));
   es.addEventListener('snapshot',onSnapshot);
+  es.addEventListener('assets',onAssets);
   es.addEventListener('batch',onBatch);
   es.addEventListener('done',()=>{$('livetx').textContent='DONE';});
   es.onerror=()=>{$('statusbadge').textContent='● reconnecting…';};
@@ -4331,8 +4663,13 @@ function openStream(){                                // (re)bind the live repor
 if(JOB)showShare();
 wireExport();
 openStream();
-setInterval(()=>{fetch(api('/api/state')).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{})},5000);
-loadSessions();setInterval(loadSessions,4000);   // "Live scans on this server" panel — running/queued/history for everyone
+let _donePolls=0;
+setInterval(()=>{
+  const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
+  if(settled){if(_donePolls>=2)return;_donePolls++;}else{_donePolls=0;}
+  fetch(api('/api/state')).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
+},5000);
+loadSessions();if(!JOB)setInterval(loadSessions,4000);   // "Live scans on this server" panel — running/queued/history for everyone
 </script></body></html>
 """
 
