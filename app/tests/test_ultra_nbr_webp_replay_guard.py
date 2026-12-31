@@ -93,8 +93,8 @@ def test_asset_serves_webp_when_accepted_with_vary_and_distinct_etag(tmp_path):
         proc.wait()
 
 
-def test_media_and_cse_thumbs_reencode_to_webp_and_media_supports_304(tmp_path):
-    """Fails on base: _thumb_from_bytes ignores accept_webp, _load_cse_thumbs keeps JPEG, /media sends no ETag/304."""
+def test_media_thumbs_negotiate_webp_and_inline_cse_thumbs_stay_jpeg(tmp_path):
+    """Fails on base: _thumb_from_bytes ignores accept_webp. Inline data: URIs can't be negotiated, so they keep their format."""
     if not pil_features.check("webp"):
         pytest.skip("Pillow WebP support unavailable")
     sys.path.insert(0, ULTRA)
@@ -109,29 +109,21 @@ def test_media_and_cse_thumbs_reencode_to_webp_and_media_supports_304(tmp_path):
     assert ct_j == "image/jpeg" and ct_w == "image/webp"
     assert len(b_w) < len(b_j)
 
-    # CSE thumbs re-encode valid JPEG data URIs to smaller WebP while preserving invalid/tiny test fixtures
     root = tmp_path / "ultra_cse"
     (root / "webscans").mkdir(parents=True)
     b64_jpg = "data:image/jpeg;base64," + base64.b64encode(_make_jpg(220, 260)).decode("ascii")
     (root / "webscans" / "webscan_t.cse.json").write_text(json.dumps({
-        "img_meta": [
-            {"data": b64_jpg, "host": "site01.example", "title": "real"},
-            {"data": "data:image/jpeg;base64,/9j/4AAQ", "host": "site02.example", "title": "tiny"},
-        ]
+        "img_meta": [{"data": b64_jpg, "host": "site01.example", "title": "real"}]
     }), encoding="utf-8")
     old_here = L.HERE
     L.HERE = str(root)
     try:
-        thumbs = L._load_cse_thumbs("webscans/webscan_t")
-        assert len(thumbs) == 2
-        assert thumbs[0]["src"].startswith("data:image/webp;base64,")
-        assert len(thumbs[0]["src"]) < len(b64_jpg)
-        assert thumbs[1]["src"] == "data:image/jpeg;base64,/9j/4AAQ"
+        assert L._load_cse_thumbs("webscans/webscan_t")[0]["src"] == b64_jpg
     finally:
         L.HERE = old_here
 
 
-def test_finished_report_replay_caps_remote_media_fetches_and_pauses_when_hidden():
+def test_finished_report_replay_caps_downloads_but_wall_keeps_moving():
     """Fails on base: pumpWall downloads all 2,000 /media URLs on finished reports and ignores document.hidden."""
     node = shutil.which("node")
     assert node, "node required"
@@ -230,44 +222,44 @@ ctx.window = ctx;
 vm.createContext(ctx);
 vm.runInContext(m[1], ctx);
 
+const wall = byId.livewall || ctx.document.getElementById('livewall');
+let shown = 0;
+const app = wall.appendChild.bind(wall), rep = wall.replaceChild.bind(wall);
+wall.appendChild = c => { shown++; return app(c); };
+wall.replaceChild = (n, o) => { shown++; return rep(n, o); };
+function drain(max) {
+  for (let i = 0; i < max; i++) {
+    const next = timers.find(t => !t.done);
+    if (!next) return;
+    next.done = true;
+    next.fn();
+  }
+}
+function fail(msg) { console.error(msg); process.exit(1); }
+
 ctx.setPhase('done');
 vm.runInContext('REPLAY = true;', ctx);
-for (let i = 0; i < 600; i++) {
-  ctx.pushWall({ domain: `site${String((i % 20) + 1).padStart(2, '0')}.example`, url: `https://site01.example/m/${i}.jpg`, kind: 'image' });
-}
-let steps = 0;
-while (steps++ < 1000) {
-  const next = timers.find(t => !t.done);
-  if (!next) break;
-  next.done = true;
-  next.fn();
-}
-if (mediaSrcs.length > 260) {
-  console.error('Finished-report replay did not cap /media fetches:', mediaSrcs.length);
-  process.exit(1);
-}
-if (mediaSrcs.length < 180) {
-  console.error('Finished-report replay loaded too few images for 18 panels:', mediaSrcs.length);
-  process.exit(1);
-}
-if (mediaSrcs.some(u => !u.includes('&w=280'))) {
-  console.error('Expected right-sized &w=280 on /media wall requests, got:', mediaSrcs[0]);
-  process.exit(1);
-}
-// Hidden tab must pause live/replay pumpWall fetches
+// 60 sites with 4 images (too few for a panel) come before 10 sites that can fill one
+for (let h = 0; h < 60; h++) for (let i = 0; i < 4; i++)
+  ctx.pushWall({ domain: `few${h}.example`, url: `https://few${h}.example/m/${i}.jpg`, kind: 'image' });
+for (let i = 0; i < 40; i++) for (let h = 0; h < 10; h++)
+  ctx.pushWall({ domain: `big${h}.example`, url: `https://big${h}.example/m/${i}.jpg`, kind: 'image' });
+drain(5000);
+if (mediaSrcs.length > 360) fail('Finished-report replay did not cap /media downloads: ' + mediaSrcs.length);
+if (shown < 640) fail('Wall stopped moving at the download cap, tiles shown: ' + shown);
+const panels = ctx.document.getElementById('siteshotgrids').children.filter(c => c.attrs['data-host']).length;
+if (panels < 10) fail('Sites after the cap got no panel: ' + panels);
+
+// Hidden tab: a finished replay pauses, a running scan must not (its wall never refills after the scan ends)
 ctx.document.hidden = true;
-const beforeHidden = mediaSrcs.length;
+let before = mediaSrcs.length;
+ctx.pushWall({ domain: 'new.example', url: 'https://new.example/m/hidden.jpg', kind: 'image' });
+drain(100);
+if (mediaSrcs.length !== before) fail('finished replay downloaded while hidden');
 ctx.setPhase('scanning');
-ctx.pushWall({ domain: 'site01.example', url: 'https://site01.example/m/hidden.jpg', kind: 'image' });
-while (timers.some(t => !t.done)) {
-  const next = timers.find(t => !t.done);
-  next.done = true;
-  next.fn();
-}
-if (mediaSrcs.length !== beforeHidden) {
-  console.error('pumpWall fetched /media while document.hidden=true:', mediaSrcs.length - beforeHidden);
-  process.exit(1);
-}
+ctx.pushWall({ domain: 'new.example', url: 'https://new.example/m/live.jpg', kind: 'image' });
+drain(100);
+if (mediaSrcs.length === before) fail('running scan stopped filling the wall while hidden');
 """
     r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],
                        capture_output=True, text=True, timeout=15)

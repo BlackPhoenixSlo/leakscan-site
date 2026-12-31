@@ -149,28 +149,6 @@ def _load_cse_raw(prefix: str):
     return None
 
 
-def _reencode_data_uri_webp(data_uri: str) -> str:
-    if not _HAVE_WEBP or not data_uri.startswith(("data:image/jpeg;base64,", "data:image/png;base64,")):
-        return data_uri
-    try:
-        import base64
-        from io import BytesIO
-        raw = base64.b64decode(data_uri.split(",", 1)[1], validate=False)
-        if len(raw) < 256:
-            return data_uri
-        with _PILImage.open(BytesIO(raw)) as im:
-            if im.mode not in ("RGB", "L"):
-                im = im.convert("RGB")
-            buf = BytesIO()
-            im.save(buf, "WEBP", quality=68, method=2)
-            out = buf.getvalue()
-        if out and len(out) < len(raw):
-            return "data:image/webp;base64," + base64.b64encode(out).decode("ascii")
-    except Exception:
-        pass
-    return data_uri
-
-
 def _load_cse_thumbs(prefix: str, limit: int = 40) -> list:
     """CSE Google-Images thumbnails as base64 data: URIs from {prefix}.cse.json — REAL, Google-indexed
     leak images (encrypted-tbn0.gstatic.com), relevance-matched and self-contained (they load instantly
@@ -183,8 +161,7 @@ def _load_cse_thumbs(prefix: str, limit: int = 40) -> list:
     for m in (d.get("img_meta") or []):
         data = m.get("data")
         if data and isinstance(data, str) and data.startswith("data:"):
-            out.append({"src": _reencode_data_uri_webp(data), "host": m.get("host", ""),
-                        "title": (m.get("title") or "")[:90]})
+            out.append({"src": data, "host": m.get("host", ""), "title": (m.get("title") or "")[:90]})
         if len(out) >= limit:
             break
     return out
@@ -4788,17 +4765,22 @@ function addWallImg(ev,im){                             // build + place a wall 
 // Self-rescheduling pump (setTimeout, not setInterval): a single stalled tick can never kill the
 // stream permanently — any pushWall/seedWallFromCSE re-kicks it. CSE tiles drip FAST (140ms, they
 // always render); crawl media at the calm 500ms beat.
+// Finished-report replay downloads 216 images (18 panels × 12) plus what a site still needs for its own
+// panel; the rest of the queue re-shows loaded ones, so the wall keeps moving without new requests.
 const REPLAY_MEDIA_CAP=216;
-let _replayLoaded=0;
+let _replayDone=[],_replayNext=0;
+function replayWants(ev){
+  if(_replayDone.length<REPLAY_MEDIA_CAP)return true;
+  const p=[...$('siteshotgrids').querySelectorAll('.gspanel:not(.cseshot)')],h=(ev.domain||'').replace(/^www\./,'');
+  return p.length<SS_MAXPANELS&&!p.some(x=>x.getAttribute('data-host')===h)&&_replayDone.filter(d=>d.ev.domain===ev.domain).length<SS_PER;
+}
 function pumpWall(){
   if(_wallPump||(PHASE!=='scanning'&&!REPLAY)||!_wallQ.length)return;
-  if(typeof document!=='undefined'&&document.hidden)return;
-  if(PHASE!=='scanning'&&REPLAY&&_replayLoaded>=REPLAY_MEDIA_CAP){_wallQ.length=0;return;}
+  if(PHASE!=='scanning'&&document.hidden)return;
   _wallPump=setTimeout(function step(){
     _wallPump=null;
     if((PHASE!=='scanning'&&!REPLAY)||!_wallQ.length)return;
-    if(typeof document!=='undefined'&&document.hidden)return;
-    if(PHASE!=='scanning'&&REPLAY&&_replayLoaded>=REPLAY_MEDIA_CAP){_wallQ.length=0;return;}
+    if(PHASE!=='scanning'&&document.hidden)return;
     const ev=_wallQ.shift();
     let delay=WALL_DRIP;
     if(ev.imgsrc){
@@ -4806,13 +4788,15 @@ function pumpWall(){
       // <img>s). The old new-Image()/onload preload silently dropped these → wall stuck on 'warming up'.
       const im=document.createElement('img');im.decoding='async';im.src=ev.imgsrc;addWallImg(ev,im);
       delay=CSE_DRIP;
+    }else if(PHASE!=='scanning'&&!replayWants(ev)){
+      const d=_replayDone[_replayNext++%_replayDone.length];addWallTile(buildWallTile(d.ev,d.im));
     }else{
       // crawl media: PRELOAD via /media and add ONLY once it truly loads, so hotlink-blocked hosts
       // (thothd) never leave a black tile.
       const im=new Image();im.decoding='async';
-      im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning'&&REPLAY)_replayLoaded++;addWallImg(ev,im);}};
+      im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning')_replayDone.push({ev,im});addWallImg(ev,im);}};
       im.onerror=()=>{wallSeen.delete(wallKey(ev.url));};
-      im.src=`/media?u=${encodeURIComponent(ev.url)}&w=280`;
+      im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;
     }
     // Adaptive drain: when a burst has piled up (a wave just dumped its media), surface it FAST so the
     // wall catches up in seconds instead of trickling for minutes; fall back to the calm beat once drained.
@@ -5199,7 +5183,7 @@ $('scancancel').onclick=()=>{$('scancancel').textContent='stopping…';fetch(api
 function resetReportTiles(){                            // clear a previous campaign's live-rendered content before a new scan
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearInterval(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
   renderedShots.clear();_evSeen.clear();_evQueue=[];if(_evObs){_evObs.disconnect();_evObs=null;}
-  _assetSig='';_grpSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayLoaded=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
+  _assetSig='';_grpSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayDone=[];_replayNext=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
   $('shotgrid').innerHTML='';$('gmason').innerHTML='';$('grids').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();_cseSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
