@@ -143,13 +143,17 @@ def host_blocked(domain):
 SIBLING_REACH_ABOVE = 8      # probe <base>-(max+1) .. <base>-(max+8) — her newest re-uploads
 SIBLING_PROBE_CAP = 48       # hard cap on sibling fetches per domain (above-max + gap-fill)
 
+_REFUSALS = {}               # host -> consecutive 503-challenge count (guarded by _HOST_LOCK)
+_BLOCKED_GAP = 2.5           # hold confirmed-blocked hosts at <=1 req / 2.5s (<= main's rate & total)
+
 
 def _throttle(host):
     if MIN_INTERVAL <= 0:
         return
     with _HOST_LOCK:
+        gap = max(MIN_INTERVAL, _BLOCKED_GAP if _REFUSALS.get(host, 0) >= 3 else 0.0)
         start = max(time.monotonic(), _HOST_NEXT.get(host, 0.0))
-        _HOST_NEXT[host] = start + MIN_INTERVAL   # reserve the slot, then sleep unlocked
+        _HOST_NEXT[host] = start + gap   # reserve the slot, then sleep unlocked
     delay = start - time.monotonic()
     if delay > 0:
         time.sleep(delay)
@@ -168,7 +172,16 @@ def fetch(url, timeout=15, retries=2, hdrs=None):
         status, final_url, body = fetch_common.http_get(
             url, timeout, extra_headers=hdrs, max_bytes=900000)
         _note_blocked(url, status, body)
-        if status in (429, 503) and attempt < retries and not fetch_common.is_challenge_page(status, body):
+        chal503 = status == 503 and fetch_common.is_challenge_page(status, body)
+        with _HOST_LOCK:
+            if status:
+                cnt = _REFUSALS.get(host, 0) + 1 if chal503 else 0
+                _REFUSALS[host] = cnt
+                if cnt >= 3 and MIN_INTERVAL > 0:
+                    _HOST_NEXT[host] = max(_HOST_NEXT.get(host, 0.0), time.monotonic() + _BLOCKED_GAP)
+            else:
+                cnt = _REFUSALS.get(host, 0)
+        if status in (429, 503) and attempt < retries and not (chal503 and cnt >= 3):
             time.sleep(min(2.0 * (attempt + 1), 30))
             continue
         if status == 0 and attempt < retries:                 # timeout / reset — retry
@@ -233,6 +246,7 @@ def discover_slugs(domain, info, aliases, timeout, deadline=None):
     is_search = info.get("method") == "search"
     cracked = {stem(s) for s in slugs}         # stems we already have a slug for
 
+    answered = is_search
     for a in aliases[:MAX_DISCOVERY_ALIASES]:
         if deadline and time.time() > deadline:
             break
@@ -242,6 +256,7 @@ def discover_slugs(domain, info, aliases, timeout, deadline=None):
         enc = urllib.parse.quote(a, safe="._-")
         cu = info["check_url"].replace("{name}", enc).replace("{lang}", "en")
         status, fu, html = fetch(cu, timeout)
+        answered = answered or not fetch_common.is_challenge_page(status, html)
         if status != 200:
             continue
         # the alias itself is a slug when the check page genuinely shows it
@@ -265,7 +280,7 @@ def discover_slugs(domain, info, aliases, timeout, deadline=None):
                         cracked.add(stem(seg))
 
     # blind profile-variation probing — only for stems still uncracked, deduped + capped
-    if ptmpl and not (not cracked and host_blocked(domain)):
+    if ptmpl and answered:
         cands, seen = [], set(slugs) | set(aliases)
         for a in aliases:
             st_a = stem(a)
