@@ -598,6 +598,12 @@ def adapter_leakgallery(domain, info, aliases, args, skip_slugs=None):
 ADAPTERS = {"leakgallery.com": adapter_leakgallery}
 
 
+def _domain_prio(d, info, carry):
+    tier = 0 if d in carry else (1 if KNOWN_SLUGS.get(d) else 2)
+    heavy = 0 if (d in ADAPTERS or info.get("grid_url") or info.get("idx_type") == "seq") else 1
+    return (tier, heavy, d)
+
+
 def crawl_domain(domain, info, aliases, args, skip_slugs=None):
     if domain in ADAPTERS:
         out = ADAPTERS[domain](domain, info, aliases, args, skip_slugs=skip_slugs)
@@ -895,13 +901,7 @@ def main():
         # fapeza, thothd) even gets picked up. Priority: partial-pass floor (carry — already yielded
         # media) > domains with cached/seed slugs (likely to yield) > everything else. ORDERING ONLY:
         # every domain is still crawled at full depth; this just changes which a free worker grabs next.
-        def _prio(d):
-            if d in carry:
-                return 0
-            if KNOWN_SLUGS.get(d):
-                return 1
-            return 2
-        ordered = sorted(domains.items(), key=lambda kv: (_prio(kv[0]), kv[0]))
+        ordered = sorted(domains.items(), key=lambda kv: _domain_prio(kv[0], kv[1], carry))
         with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
             futs = {
                 ex.submit(

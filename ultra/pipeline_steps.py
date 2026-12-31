@@ -228,7 +228,7 @@ STEPS = [
          # domains would defeat the guard. A normal (non-web) run always crawls hits ∪ MAJOR_SITES.
          cmd=lambda c: None if (c.get("web") and not c.get("_scan_hits")) else
                        [PY, "leak_crawler.py", "--names-file", c["aliases_file"],
-                        "--out", f"{c['prefix']}.crawl", "--workers", "10", "--politeness", "0.4"]
+                        "--out", f"{c['prefix']}.crawl", "--workers", "28", "--politeness", "0.4"]
                        + _opt(c, "--seed-slugs", f"{c['prefix']}.seed_slugs.json") + [
                         # budget was 25s to stop dead hosts stalling the tail — but the crawl is
                         # already restricted to scan-hit (live) domains, so raise it so the deep
