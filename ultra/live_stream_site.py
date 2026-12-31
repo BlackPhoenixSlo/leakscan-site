@@ -25,8 +25,9 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
 from __future__ import annotations
-import argparse, gzip, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser, zlib
+import argparse, collections, gzip, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit as _urlsplit
 
 import mega_packs
 
@@ -91,30 +92,98 @@ def _rel(path: str) -> str:
 
 IMGX = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
 
+_CACHE_LOCK = threading.Lock()
+_CSE_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_CAT_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_REP_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_CRAWL_REP_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_LINKS_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+
+
+def _file_sig(path: str):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _lru_get(cache, key):
+    with _CACHE_LOCK:
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+        return val
+
+
+def _lru_put(cache, key, val, cap: int = 32):
+    with _CACHE_LOCK:
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > cap:
+            cache.popitem(last=False)
+
+
+def _load_cse_raw(prefix: str):
+    if not prefix:
+        return None
+    base = os.path.basename(prefix)
+    for cand in (os.path.join(HERE, f"{prefix}.cse.json"),
+                 os.path.join(HERE, "campaigns", base, f"{base}.cse.json")):
+        sig = _file_sig(cand)
+        if sig is None:
+            continue
+        key = (cand, sig)
+        hit = _lru_get(_CSE_CACHE, key)
+        if hit is not None:
+            return hit
+        try:
+            with open(cand, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        _lru_put(_CSE_CACHE, key, d, cap=16)
+        return d
+    return None
+
 
 def _load_cse_thumbs(prefix: str, limit: int = 40) -> list:
     """CSE Google-Images thumbnails as base64 data: URIs from {prefix}.cse.json — REAL, Google-indexed
     leak images (encrypted-tbn0.gstatic.com), relevance-matched and self-contained (they load instantly
     and can't be hotlink-blocked). The CORRECT source for the Google-evidence masonry — never the raw
     crawl chrome (picazor flags/mascots) that only survived because it happened to load."""
-    if not prefix:
+    d = _load_cse_raw(prefix)
+    if not d:
         return []
-    base = os.path.basename(prefix)
-    for cand in (os.path.join(HERE, f"{prefix}.cse.json"),
-                 os.path.join(HERE, "campaigns", base, f"{base}.cse.json")):
-        try:
-            d = json.load(open(cand, encoding="utf-8"))
-        except Exception:
-            continue
-        out = []
-        for m in (d.get("img_meta") or []):
-            data = m.get("data")
-            if data and isinstance(data, str) and data.startswith("data:"):
-                out.append({"src": data, "host": m.get("host", ""), "title": (m.get("title") or "")[:90]})
-            if len(out) >= limit:
-                break
-        return out
-    return []
+    out = []
+    for m in (d.get("img_meta") or []):
+        data = m.get("data")
+        if data and isinstance(data, str) and data.startswith("data:"):
+            out.append({"src": data, "host": m.get("host", ""), "title": (m.get("title") or "")[:90]})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _catalog_sig(roots, prefix: str):
+    cse_p = _p_cse(prefix)
+    parts = [cse_p, _file_sig(cse_p) if cse_p else None]
+    for r in roots:
+        parts.append(_file_sig(os.path.join(r, f"{prefix}_gallery.txt")))
+        parts.append(_file_sig(os.path.join(r, f"{prefix}_gallery_imgs")))
+        idir = os.path.join(r, f"{prefix}_images", "google")
+        isig = _file_sig(idir)
+        parts.append(isig)
+        if isig is not None:
+            try:
+                parts.append(tuple((q, _file_sig(os.path.join(idir, q))) for q in sorted(os.listdir(idir))))
+            except OSError:
+                pass
+        parts.append(_file_sig(os.path.join(r, f"{prefix}_images")))
+        parts.append(_file_sig(os.path.join(r, f"{prefix}_images_cse")))
+    return tuple(parts)
 
 
 def build_catalog(assets_dir: str, prefix: str) -> dict:
@@ -128,15 +197,20 @@ def build_catalog(assets_dir: str, prefix: str) -> dict:
     once that dir exists — which also flips _assets_dir_for() to the campaign dir. Indexing a single
     dir would then silently drop the grids + link cards from the live view, so scan BOTH roots and
     dedupe by filename."""
-    cat = {"gallery": [], "cse": [], "grids": [], "linkcards": [],
-           "gimages": _load_cse_thumbs(prefix)}
     base = os.path.basename(prefix)
     roots = []
     for r in (assets_dir, HERE, os.path.join(HERE, "campaigns", base)):
         if r and os.path.isdir(r) and r not in roots:
             roots.append(r)
     if not roots:
-        return cat
+        return {"gallery": [], "cse": [], "grids": [], "linkcards": [],
+                "gimages": _load_cse_thumbs(prefix)}
+    ckey = (tuple(roots), prefix, _catalog_sig(roots, prefix))
+    hit = _lru_get(_CAT_CACHE, ckey)
+    if hit is not None:
+        return hit
+    cat = {"gallery": [], "cse": [], "grids": [], "linkcards": [],
+           "gimages": _load_cse_thumbs(prefix)}
 
     # per-domain page screenshots — gallery.txt maps some to a host; rest via dash rule
     dommap = {}
@@ -186,6 +260,7 @@ def build_catalog(assets_dir: str, prefix: str) -> dict:
                     elif fn.startswith("linkcard") and fn not in seen_lc:
                         seen_lc.add(fn)
                         cat["linkcards"].append({"src": _rel(os.path.join(d, fn))})
+    _lru_put(_CAT_CACHE, ckey, cat, cap=32)
     return cat
 
 
@@ -238,25 +313,16 @@ def _cse_json(prefix: str) -> dict:
     campaigns/<base>/) → {cse_sites, top_leaks, google_total, img_meta, images}. This is what
     feeds the 'Google search results' grids + the 'Also all over Google' breakdown. Never raises."""
     out = {"cse_sites": [], "top_leaks": [], "google_total": 0, "img_meta": [], "images": []}
-    if not prefix:
+    d = _load_cse_raw(prefix)
+    if not d:
         return out
-    base = os.path.basename(prefix)
-    for cand in (os.path.join(HERE, f"{prefix}.cse.json"),
-                 os.path.join(HERE, "campaigns", base, f"{base}.cse.json")):
-        if not os.path.exists(cand):
-            continue
-        try:
-            d = json.load(open(cand, encoding="utf-8"))
-        except Exception:
-            break
-        out["cse_sites"] = [{"domain": s.get("domain"), "url": s.get("url", ""),
-                             "occ": s.get("occ", 0)}
-                            for s in (d.get("sites") or []) if s.get("domain")][:60]
-        out["top_leaks"] = [u for u in (d.get("top_leaks") or []) if u][:14]
-        out["google_total"] = d.get("google_total") or 0
-        out["img_meta"] = (d.get("img_meta") or [])[:14]
-        out["images"] = (d.get("images") or [])[:18]
-        break
+    out["cse_sites"] = [{"domain": s.get("domain"), "url": s.get("url", ""),
+                         "occ": s.get("occ", 0)}
+                        for s in (d.get("sites") or []) if s.get("domain")][:60]
+    out["top_leaks"] = [u for u in (d.get("top_leaks") or []) if u][:14]
+    out["google_total"] = d.get("google_total") or 0
+    out["img_meta"] = (d.get("img_meta") or [])[:14]
+    out["images"] = (d.get("images") or [])[:18]
     return out
 
 
@@ -302,51 +368,20 @@ def _augment_report(rep: dict, prefix: str) -> dict:
     return rep
 
 
+def _clone_rep(rep: dict) -> dict:
+    out = dict(rep)
+    out["domains"] = [dict(d) for d in (rep.get("domains") or ())]
+    out["by_domain"] = {k: list(v) for k, v in (rep.get("by_domain") or {}).items()}
+    return out
+
+
 def build_report(assets_dir: str, prefix: str) -> dict:
     """Load the REAL leak data into a report model (matches the make_report.py headline):
     the DMCA export metadata.jsonl (LIKELY/POSSIBLE buckets) is authoritative for counts and the
     grouped link list; the clean crawl adds page counts; direct_media_urls*.txt gives the media #.
     Returns totals + per-domain counts + links grouped by domain + the Google-CSE breakdown."""
-    rep = {"likely": 0, "possible": 0, "total": 0, "pages": 0, "direct_media": 0,
-           "domains": [], "by_domain": {}, "aliases": []}
     exdir = os.path.join(HERE, "exports", f"{prefix}_latest")
     meta = os.path.join(exdir, "metadata.jsonl")
-    dom_counts, dom_likely, by_domain = {}, {}, {}
-    by_dom_total = 0
-    if os.path.exists(meta):
-        for ln in open(meta, encoding="utf-8"):
-            try:
-                r = json.loads(ln)
-            except Exception:
-                continue
-            dom, url, bucket = r.get("domain", "?"), r.get("url", ""), r.get("bucket", "")
-            if not url:
-                continue
-            dom_counts[dom] = dom_counts.get(dom, 0) + 1
-            if bucket == "LIKELY":
-                rep["likely"] += 1
-                dom_likely[dom] = dom_likely.get(dom, 0) + 1
-            elif bucket == "POSSIBLE":
-                rep["possible"] += 1
-            lst = by_domain.setdefault(dom, [])
-            if (PER_DOMAIN_LINKS <= 0 or len(lst) < PER_DOMAIN_LINKS) and \
-               (LINKS_CAP <= 0 or by_dom_total < LINKS_CAP):
-                lst.append({"url": url, "kind": kind_of(url), "bucket": bucket})
-                by_dom_total += 1
-    rep["total"] = rep["likely"] + rep["possible"]
-    # direct media URL count (headline stat)
-    if os.path.isdir(exdir):
-        for fn in os.listdir(exdir):
-            if fn.startswith("direct_media_urls") and fn.endswith(".txt"):
-                try:
-                    rep["direct_media"] += sum(
-                        1 for l in open(os.path.join(exdir, fn), encoding="utf-8")
-                        if l.strip() and not l.startswith("#"))
-                except OSError:
-                    pass
-    # page counts from the clean crawl — search assets_dir first, then fall back to the newest
-    # checkpoint anywhere for this prefix (root / campaigns/), so a share rebuilt from disk still
-    # shows its page count instead of 0.
     cp = None
     for name in (f"{prefix}.crawl.clean.json", f"{prefix}.crawl.json"):
         cand = os.path.join(assets_dir, name)
@@ -354,6 +389,65 @@ def build_report(assets_dir: str, prefix: str) -> dict:
             cp = cand
             break
     cp = cp or _newest_crawl(prefix)
+    cse_p = _p_cse(prefix)
+    base = os.path.basename(prefix)
+    rkey = (
+        assets_dir, prefix, PER_DOMAIN_LINKS, LINKS_CAP,
+        _file_sig(meta), _file_sig(exdir), cp, _file_sig(cp) if cp else None,
+        cse_p, _file_sig(cse_p) if cse_p else None,
+        _file_sig(_mega_path(prefix)),
+        _file_sig(_real_aliases_path(prefix)),
+        _file_sig(os.path.join(HERE, "campaigns", base, f"{base}.real_aliases.txt")),
+        _file_sig(os.path.join(assets_dir, f"{prefix}-aliases.txt")),
+        _file_sig(os.path.join(exdir, f"{prefix}-aliases.txt")),
+    )
+    hit = _lru_get(_REP_CACHE, rkey)
+    if hit is not None:
+        return _clone_rep(hit)
+    rep = {"likely": 0, "possible": 0, "total": 0, "pages": 0, "direct_media": 0,
+           "domains": [], "by_domain": {}, "aliases": []}
+    dom_counts, dom_likely, by_domain = {}, {}, {}
+    by_dom_total = 0
+    per_dom_cap = PER_DOMAIN_LINKS
+    links_cap = LINKS_CAP
+    if os.path.exists(meta):
+        jloads = json.loads
+        kof = kind_of
+        with open(meta, encoding="utf-8") as fh:
+            for ln in fh:
+                try:
+                    r = jloads(ln)
+                except Exception:
+                    continue
+                dom = r.get("domain", "?")
+                url = r.get("url", "")
+                if not url:
+                    continue
+                bucket = r.get("bucket", "")
+                dom_counts[dom] = dom_counts.get(dom, 0) + 1
+                if bucket == "LIKELY":
+                    rep["likely"] += 1
+                    dom_likely[dom] = dom_likely.get(dom, 0) + 1
+                elif bucket == "POSSIBLE":
+                    rep["possible"] += 1
+                lst = by_domain.get(dom)
+                if lst is None:
+                    lst = []
+                    by_domain[dom] = lst
+                if (per_dom_cap <= 0 or len(lst) < per_dom_cap) and \
+                   (links_cap <= 0 or by_dom_total < links_cap):
+                    lst.append({"url": url, "kind": kof(url), "bucket": bucket})
+                    by_dom_total += 1
+    rep["total"] = rep["likely"] + rep["possible"]
+    # direct media URL count (headline stat)
+    if os.path.isdir(exdir):
+        for fn in os.listdir(exdir):
+            if fn.startswith("direct_media_urls") and fn.endswith(".txt"):
+                try:
+                    with open(os.path.join(exdir, fn), encoding="utf-8") as fh:
+                        rep["direct_media"] += sum(1 for l in fh if l.strip() and not l.startswith("#"))
+                except OSError:
+                    pass
     if cp and os.path.exists(cp):
         rep["pages"] = sum(len(r["pages"]) for r in load_crawl(cp))
     # aliases (hero chips): the CLEAN real-username list (all of it) is preferred; only fall back to
@@ -363,13 +457,15 @@ def build_report(assets_dir: str, prefix: str) -> dict:
         for cand in (os.path.join(assets_dir, f"{prefix}-aliases.txt"),
                      os.path.join(exdir, f"{prefix}-aliases.txt")):
             if os.path.exists(cand):
-                rep["aliases"] = [l.strip() for l in open(cand, encoding="utf-8") if l.strip()][:10]
+                with open(cand, encoding="utf-8") as fh:
+                    rep["aliases"] = [l.strip() for l in fh if l.strip()][:10]
                 break
     rep["domains"] = [{"domain": d, "n": dom_counts[d], "likely": dom_likely.get(d, 0)}
                       for d in sorted(dom_counts, key=lambda x: -dom_counts[x])]
     rep["by_domain"] = by_domain
     _augment_report(rep, prefix)
-    return rep
+    _lru_put(_REP_CACHE, rkey, rep, cap=16)
+    return _clone_rep(rep)
 
 
 def _empty_report(aliases=None) -> dict:
@@ -416,6 +512,10 @@ def _report_from_crawl(cp: str, aliases=None) -> dict:
     count once). Pages are counted ONLY on domains that survived that filter (confirmed hosting), so
     junk/tube domains inflate neither the media nor the page tally. That keeps the split honest: a big
     'infringing URLs' headline the client can defend, backed by a clean media subset and clean wall."""
+    ckey = (cp, _file_sig(cp), tuple(aliases or ()), PER_DOMAIN_LINKS)
+    hit = _lru_get(_CRAWL_REP_CACHE, ckey)
+    if hit is not None:
+        return _clone_rep(hit)
     rep = _empty_report(aliases)
     rep["phase"] = "scanning"
     tokens = {t for t in (_slug_tokens(a) for a in (aliases or [])) if len(t) >= 4}
@@ -435,41 +535,32 @@ def _report_from_crawl(cp: str, aliases=None) -> dict:
         if not m:
             continue                                   # page-only / junk / other-creator hit
         mn = len(m)
-        # count this domain's PAGES the way the export/download does: every CONFIRMED-host page (its
-        # media carries the handle) PLUS its locale mirrors (leakgallery.com/it/…, es.fapeza.com/…),
-        # each a distinct takedown URL. Non-mirror hosts add 1 per page; junk/other-creator hosts carry
-        # no handle → contribute 0. Per-domain n = media + its own pages, so the per-site bar counts SUM
-        # to the ~18k headline (they used to show media-only and under-counted mirror-heavy sites).
         pn = 0
-        pageurls = []                                  # this domain's own pages/mirrors, kept for the listing
-        if not _HAVE_CLEAN or any(_CLEAN.carries_handle(u, tokens) for u in m):
+        pageurls = []
+        if not _HAVE_CLEAN or any(_fast_carries_handle(u, tokens) for u in m):
+            has_loc = _dom_has_locales(r["domain"])
             for p in pg:
-                for v in [p] + _locale_variants(p):     # canonical page + its locale mirrors
-                    if v and v not in pseen:            # exact-URL dedup, same as the download set
+                vs = ([p] + _locale_variants(p)) if has_loc else (p,)
+                for v in vs:
+                    if v and v not in pseen:
                         pseen.add(v)
                         pn += 1
                         pageurls.append(v)
         n = mn + pn
         doms.append({"domain": r["domain"], "n": n, "likely": n})
-        total += mn                                    # direct_media = media-only subset across all sites
+        total += mn
         pages += pn
-        # LISTING order: the WEBPAGES that display the leak come FIRST (leakgallery.com/<handle>/… — the
-        # best takedown targets and what a human wants to open), then the raw media/CDN files. A pure-CDN
-        # host (cdn.leakgallery.com, fapeza media) has no page, so it correctly shows media — that's not
-        # luck, it's that only page-hosting domains HAVE a page to link. Capped so a 14k-mirror domain
-        # doesn't dump every row into one group (the UI shows the first ~800 anyway).
         cap = PER_DOMAIN_LINKS if PER_DOMAIN_LINKS > 0 else 800
-        ents = ([{"url": u, "kind": "page", "bucket": "LIKELY"} for u in pageurls]
-                + [{"url": u, "kind": kind_of(u), "bucket": "LIKELY"} for u in m])
-        by_domain[r["domain"]] = ents[:cap]
-    # HEADLINE = distinct infringing URLs = de-duped media files + pages on those confirmed sites.
-    # direct_media stays the media-only subset (the conservative figure). pages are already only from
-    # domains that passed _wall_keep_media (loop `continue`s on media-empty records), so no junk here.
+        ents = ([{"url": u, "kind": "page", "bucket": "LIKELY"} for u in pageurls[:cap]])
+        if len(ents) < cap:
+            ents.extend({"url": u, "kind": kind_of(u), "bucket": "LIKELY"} for u in m[:cap - len(ents)])
+        by_domain[r["domain"]] = ents
     combined = total + pages
-    doms.sort(key=lambda d: -d["n"])                    # most-to-least, so bars/groups/top all rank by size
+    doms.sort(key=lambda d: -d["n"])
     rep.update({"likely": combined, "total": combined, "pages": pages, "direct_media": total,
                 "domains": doms, "by_domain": by_domain})
-    return rep
+    _lru_put(_CRAWL_REP_CACHE, ckey, rep, cap=16)
+    return _clone_rep(rep)
 
 
 def _real_aliases_path(prefix: str) -> str:
@@ -641,20 +732,11 @@ def send_links_mail(to_addr: str, prefix: str, bucket: str = "LIKELY") -> str:
 
 
 def _crawl_media_links(cp: str, tokens: set = None, include_pages: bool = True) -> list:
-    """Every leak URL from a crawl checkpoint for the export/download/mail set.
-
-    MEDIA: run through _wall_keep_media (junk/block/catch-all) and de-duped on the base image id
-    (WordPress size variants collapse), so exported files match the on-screen leaks and carry no
-    chrome/other-creator junk. `tokens` = handle slugs for the catch-all pass.
-
-    PAGES (include_pages): for every record on a CONFIRMED-HOSTING site — one whose surviving media
-    includes a file whose URL carries the handle (export_dmca's own confirmation rule) — also emit its
-    gallery PAGE urls AND each page's locale-mirror variants (leakgallery.com/it/…, es.fapeza.com/…).
-    Every locale is a separately-indexed page and thus a distinct takedown URL, so pages/mirrors are
-    de-duped on the EXACT url only (never collapsed). Requiring a handle-bearing media file (not merely
-    non-empty media) keeps directory/chrome hosts — a few flag icons, no real leak — from contributing
-    pages, matching what the report counts."""
     tokens = tokens or set()
+    lkey = (cp, _file_sig(cp), frozenset(tokens), include_pages)
+    hit = _lru_get(_LINKS_CACHE, lkey)
+    if hit is not None:
+        return hit
     out, seen, pseen = [], set(), set()
     for r in load_crawl(cp):
         keep = _wall_keep_media(r, tokens)
@@ -663,15 +745,17 @@ def _crawl_media_links(cp: str, tokens: set = None, include_pages: bool = True) 
             if k and k not in seen:
                 seen.add(k)
                 out.append(u)
-        # confirmed host = surviving media carries the handle → keep its pages + locale mirrors
         confirmed = bool(keep) and (
-            not _HAVE_CLEAN or any(_CLEAN.carries_handle(u, tokens) for u in keep))
+            not _HAVE_CLEAN or any(_fast_carries_handle(u, tokens) for u in keep))
         if include_pages and confirmed:
+            has_loc = _dom_has_locales(r.get("domain", ""))
             for p in (r.get("pages") or []):
-                for v in [p] + _locale_variants(p):
+                vs = ([p] + _locale_variants(p)) if has_loc else (p,)
+                for v in vs:
                     if v and v not in pseen:
                         pseen.add(v)
                         out.append(v)
+    _lru_put(_LINKS_CACHE, lkey, out, cap=16)
     return out
 
 
@@ -746,8 +830,9 @@ try:
 except Exception:
     _HAVE_PIL = False
 
-_thumb_cache: dict = {}
+_thumb_cache: "collections.OrderedDict" = collections.OrderedDict()
 _thumb_lock = threading.Lock()
+_THUMB_CACHE_CAP = 512
 
 
 def asset_bytes(full: str, ext: str, width: int):
@@ -757,27 +842,35 @@ def asset_bytes(full: str, ext: str, width: int):
     if not width or not _HAVE_PIL:
         with open(full, "rb") as fh:
             return CTYPE.get(ext, "application/octet-stream"), fh.read()
-    key = (full, width)
+    sig = _file_sig(full)
+    key = (full, width, sig)
     with _thumb_lock:
         hit = _thumb_cache.get(key)
-    if hit:
-        return hit
+        if hit is not None:
+            _thumb_cache.move_to_end(key)
+            return hit
     try:
         from io import BytesIO
-        im = _PILImage.open(full)
-        if im.mode not in ("RGB", "L"):
-            im = im.convert("RGB")
-        w, h = im.size
-        if w > width:
-            im = im.resize((width, max(1, round(h * width / w))), _PILImage.LANCZOS)
-        buf = BytesIO()
-        im.save(buf, "JPEG", quality=78, optimize=True)
-        res = ("image/jpeg", buf.getvalue())
+        with _PILImage.open(full) as im:
+            w0, h0 = im.size
+            if im.format == "JPEG" and w0 > width:
+                im.draft("RGB", (width, max(1, round(h0 * width / w0))))
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            w, h = im.size
+            if w > width:
+                im = im.resize((width, max(1, round(h * width / w))), _PILImage.BILINEAR)
+            buf = BytesIO()
+            im.save(buf, "JPEG", quality=72)
+            res = ("image/jpeg", buf.getvalue())
     except Exception:
         with open(full, "rb") as fh:
             return CTYPE.get(ext, "application/octet-stream"), fh.read()
     with _thumb_lock:
         _thumb_cache[key] = res
+        _thumb_cache.move_to_end(key)
+        while len(_thumb_cache) > _THUMB_CACHE_CAP:
+            _thumb_cache.popitem(last=False)
     return res
 
 
@@ -800,17 +893,20 @@ def _thumb_from_bytes(data: bytes, ctype: str, width: int):
         return ctype or "application/octet-stream", data
     try:
         from io import BytesIO
-        im = _PILImage.open(BytesIO(data))
-        if getattr(im, "is_animated", False):
-            im.seek(0)
-        if im.mode not in ("RGB", "L"):
-            im = im.convert("RGB")
-        w, h = im.size
-        if w > width:
-            im = im.resize((width, max(1, round(h * width / w))), _PILImage.LANCZOS)
-        buf = BytesIO()
-        im.save(buf, "JPEG", quality=78, optimize=True)
-        return "image/jpeg", buf.getvalue()
+        with _PILImage.open(BytesIO(data)) as im:
+            if getattr(im, "is_animated", False):
+                im.seek(0)
+            w0, h0 = im.size
+            if im.format == "JPEG" and w0 > width:
+                im.draft("RGB", (width, max(1, round(h0 * width / w0))))
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            w, h = im.size
+            if w > width:
+                im = im.resize((width, max(1, round(h * width / w))), _PILImage.BILINEAR)
+            buf = BytesIO()
+            im.save(buf, "JPEG", quality=72)
+            return "image/jpeg", buf.getvalue()
     except Exception:
         return ctype or "application/octet-stream", data
 
@@ -1994,10 +2090,67 @@ except Exception:
 # each a separately-indexed page and thus a separate takedown URL. No-op for any host not in the map
 # (incl. cdn/media subdomains). Guarded so a missing module never breaks the live site.
 try:
-    from export_dmca import locale_variants as _locale_variants
+    from export_dmca import (locale_variants as _locale_variants,
+                             LOCALE_PATH_HOSTS as _LOC_PATH_H,
+                             LOCALE_SUB_HOSTS as _LOC_SUB_H)
+    _LOCALE_HOSTS = set(_LOC_PATH_H) | set(_LOC_SUB_H)
 except Exception:
+    _LOCALE_HOSTS = set()
+
     def _locale_variants(_u):
         return []
+
+
+def _dom_has_locales(dom: str) -> bool:
+    if not _LOCALE_HOSTS or not dom:
+        return False
+    d = dom.lower()
+    if d.startswith("www."):
+        d = d[4:]
+    if d in _LOCALE_HOSTS:
+        return True
+    parts = d.split(".")
+    return len(parts) >= 3 and ".".join(parts[1:]) in _LOCALE_HOSTS
+
+
+_NONALNUM_RE = re.compile(r"[^a-z0-9]")
+
+
+def _fast_bad_url(u: str) -> bool:
+    if not u:
+        return True
+    p = _urlsplit(u).path
+    pl = p.lower()
+    if "/search/" in pl or "/tags/" in pl or "/tag/" in pl:
+        return True
+    for t in _CLEAN.THEME_DIRS:
+        if t in pl:
+            return True
+    fn = pl.rsplit("/", 1)[-1]
+    for t in _CLEAN.THEME_FILES:
+        if t in fn:
+            return True
+    seen_nums = None
+    for s in p.split("/"):
+        if s and s.isascii() and s.isdigit():
+            if seen_nums is None:
+                seen_nums = {s}
+            elif s in seen_nums:
+                return True
+            else:
+                seen_nums.add(s)
+    return False
+
+
+def _fast_carries_handle(u: str, tokens: set) -> bool:
+    if not tokens:
+        return False
+    pl = _urlsplit(u).path.lower()
+    for t in tokens:
+        if t and t in pl:
+            return True
+    np = _NONALNUM_RE.sub("", pl)
+    return any(t and t in np for t in tokens)
 
 # Chrome / icon / thumbnail junk that even clean_crawl keeps (it only names a few theme files), but is
 # obviously NOT a leaked photo: favicons, app icons, flag icons, sprites, og-images, and tiny NNpx
@@ -2045,14 +2198,17 @@ def _base_image_id(u: str) -> str:
     '…-150x150.png', '…-603x600.png' all reduce to the same id, so the same leaked photo served in
     4 thumbnail sizes counts (and shows) ONCE. Normalized (no scheme/query/host-case)."""
     s = _norm_media(u)
-    return _SIZE_SUFFIX_RE.sub(r"\1", s)
+    return _SIZE_SUFFIX_RE.sub(r"\1", s) if ("-" in s and "x" in s) else s
 
 
 def _dedup_size_variants(urls: list) -> list:
     """Collapse size variants of the same image, keeping the LARGEST (so the wall shows the full
     photo, not the 100x100 thumbnail). Order-stable on first appearance of each base id."""
     def area(u):
-        m = _SIZE_SUFFIX_RE.search(u.split("?", 1)[0])
+        q0 = u.split("?", 1)[0]
+        if "-" not in q0 or "x" not in q0:
+            return 1 << 30
+        m = _SIZE_SUFFIX_RE.search(q0)
         if not m:
             return 1 << 30                                   # no size suffix = assume full-size
         w, h = re.findall(r"\d{2,4}", m.group(0))[:2]
@@ -2062,7 +2218,8 @@ def _dedup_size_variants(urls: list) -> list:
         b = _base_image_id(u)
         if b not in best:
             order.append(b)
-        if b not in best or area(u) > area(best[b]):
+            best[b] = u
+        elif area(u) > area(best[b]):
             best[b] = u
     return [best[b] for b in order]
 
@@ -2084,15 +2241,11 @@ def _wall_keep_media(r: dict, tokens: set) -> list:
         reg = dom
     if dom in _WALL_BLOCK or reg in _WALL_BLOCK:
         return []
-    media = [u for u in media if not _CLEAN.bad(u) and not _is_junk_media(u)]
+    media = [u for u in media if not _fast_bad_url(u) and not _is_junk_media(u)]
     if not media:
         return []
-    # catch-all: a domain serving mostly non-handle media is an other-creator / junk aggregator. The
-    # wall uses a LOWER min-count than the offline clean pass (12 vs 25) so junk domains are caught
-    # while they're still small and don't flood the wall before the real leaks arrive. Real leak
-    # domains carry the handle well above 15%, so they survive; hashed-CDN re-upload hosts are exempt.
     if dom not in _CLEAN.HASHED_HOSTS and reg not in _CLEAN.HASHED_HOSTS and len(media) >= 12:
-        hits = [u for u in media if _CLEAN.carries_handle(u, tokens)]
+        hits = [u for u in media if _fast_carries_handle(u, tokens)]
         if len(hits) / len(media) < 0.15:                          # catch-all: other-creator / junk domain
             return []
     return _dedup_size_variants(media)                             # 4 thumbnail sizes of one leak → 1 (largest)
@@ -2188,7 +2341,11 @@ def producer_session(sess, poll: float = 1.5):
         idle_rounds = 0 if active else idle_rounds + 1
         if idle_rounds >= 2:                 # done + unwatched → settle and stop (relaunchable)
             return
-        time.sleep(poll if active else min(poll * 2, 5.0))
+        if snap["running"]:
+            sleep_s = 0.15 if hub.total == 0 else min(poll, 0.5)
+        else:
+            sleep_s = min(poll * 2, 5.0)
+        time.sleep(sleep_s)
 
 
 def producer_watch(hub: Hub, paths, poll: float, replay_fallback: str, rate: float,
@@ -2255,6 +2412,9 @@ def producer_watch(hub: Hub, paths, poll: float, replay_fallback: str, rate: flo
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 def make_handler(page_html: bytes):
+    page_html_gz = gzip.compress(page_html, compresslevel=6)
+    _assets_ser_lock = threading.Lock()
+    _assets_ser_cache = [None, b"{}", None]   # [id(assets), raw_bytes, gz_bytes]
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2264,15 +2424,27 @@ def make_handler(page_html: bytes):
 
         disable_nagle_algorithm = True
 
-        def _send(self, code, ctype, body: bytes, extra=None):
+        def _accepts_gzip(self) -> bool:
+            return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+        def _send(self, code, ctype, body: bytes, extra=None, pre_gz: bytes = None):
+            extra_d = dict(extra) if extra else {}
+            if (code == 200 and len(body) >= 1024 and self._accepts_gzip()
+                    and (ctype.startswith("text/") or ctype.startswith("application/json"))
+                    and "Content-Encoding" not in extra_d):
+                body = pre_gz if pre_gz is not None else gzip.compress(body, compresslevel=5)
+                extra_d["Content-Encoding"] = "gzip"
+                extra_d["Vary"] = "Accept-Encoding"
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            for k, v in (extra or {}).items():
+            if not any(k.lower() == "cache-control" for k in extra_d):
+                self.send_header("Cache-Control", "no-store")
+            for k, v in extra_d.items():
                 self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            if body:
+                self.wfile.write(body)
 
         def _send_json_gz(self, code, obj):
             body = json.dumps(obj).encode("utf-8")
@@ -2328,7 +2500,7 @@ def make_handler(page_html: bytes):
             # the slug from location.pathname and binds all its API calls to ?job=<slug>.
             is_share = path.startswith("/s/") and bool(SLUG_RE.match(path[3:]))
             if path in ("/", "/index.html") or (is_share and _slug_known(path[3:])):
-                self._send(200, "text/html; charset=utf-8", page_html, extra=set_cookie)
+                self._send(200, "text/html; charset=utf-8", page_html, extra=set_cookie, pre_gz=page_html_gz)
             elif path.startswith("/s"):
                 # forgive a MISREAD /s/<slug> link — the thin second slash reads as l/1/I or drops
                 # out, so '.../s/zAbc…' arrives as '.../slzAbc…' or '.../szAbc…'. If it resolves to a
@@ -2352,8 +2524,14 @@ def make_handler(page_html: bytes):
                            json.dumps(sess.snapshot()).encode("utf-8"))
             elif path == "/api/assets":
                 sess = self._session()
-                self._send(200, "application/json",
-                           json.dumps(sess.hub.assets if sess else {}).encode("utf-8"))
+                obj = sess.hub.assets if sess else {}
+                oid = id(obj)
+                with _assets_ser_lock:
+                    if _assets_ser_cache[0] != oid:
+                        raw = json.dumps(obj).encode("utf-8")
+                        _assets_ser_cache[:] = [oid, raw, gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None]
+                    raw, gz = _assets_ser_cache[1], _assets_ser_cache[2]
+                self._send(200, "application/json", raw, pre_gz=gz)
             elif path == "/api/stream":
                 self._sse()
             elif path == "/asset":
@@ -2583,12 +2761,21 @@ def make_handler(page_html: bytes):
                     or ext not in CTYPE):
                 self._send(404, "text/plain", b"not found")
                 return
+            sig = _file_sig(full)
+            etag = f'"{sig[0]:x}-{sig[1]:x}-{width}"' if sig else None
+            if etag and self.headers.get("If-None-Match") == etag:
+                self._send(304, CTYPE.get(ext, "application/octet-stream"), b"",
+                           extra={"Cache-Control": "public, max-age=3600", "ETag": etag})
+                return
             try:
                 ctype, body = asset_bytes(full, ext, width)
             except OSError:
                 self._send(404, "text/plain", b"not found")
                 return
-            self._send(200, ctype, body)
+            hdrs = {"Cache-Control": "public, max-age=3600"}
+            if etag:
+                hdrs["ETag"] = etag
+            self._send(200, ctype, body, extra=hdrs)
 
         def _qr(self):
             """PNG QR code of a report link, for the downloadable card (scan instead of typing the
