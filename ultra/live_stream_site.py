@@ -902,32 +902,22 @@ def load_crawl(path: str):
 
 
 def _preview_by_domain(by_domain: dict, domains: list, per_dom: int = 4) -> dict:
-    """Representative preview links per domain (first page + first image + fill up to per_dom)
-    so SSE snapshots stay lean while /api/domain-links serves full domain lists on demand."""
+    """Representative preview links for the top 50 domains in original order (always keeping
+    the first page, image, and non-page link) while /api/domain-links serves full lists."""
     out = {}
-    for d in domains or ():
+    for d in (domains or ())[:50]:
         dom = d.get("domain")
         if not dom:
             continue
         links = by_domain.get(dom) or ()
-        if len(links) <= per_dom:
-            out[dom] = list(links)
-            continue
-        picks = []
-        seen_u = set()
-        for want_kind in ("page", "image"):
-            for it in links:
-                if it.get("kind") == want_kind and it.get("url") not in seen_u:
-                    picks.append(it)
-                    seen_u.add(it.get("url"))
-                    break
-        for it in links:
-            if len(picks) >= per_dom:
+        idx = [next((i for i, it in enumerate(links) if ok(it.get("kind"))), None)
+               for ok in (lambda k: k == "page", lambda k: k == "image", lambda k: k != "page")]
+        want = {i for i in idx if i is not None}
+        for i in range(len(links)):
+            if len(want) >= per_dom:
                 break
-            if it.get("url") not in seen_u:
-                picks.append(it)
-                seen_u.add(it.get("url"))
-        out[dom] = picks
+            want.add(i)
+        out[dom] = [links[i] for i in sorted(want)]
     return out
 
 
@@ -958,11 +948,11 @@ def _replay_media_items(by_domain: dict, domains: list, limit: int = 2000, batch
             if not isinstance(r, dict):
                 continue
             u = r.get("url")
-            if not u or u in seen_u:
-                continue
-            if r.get("kind") == "image" or _REPLAY_IMG_RE.search(u):
-                seen_u.add(u)
-                imgs.append(u)
+            if u and (r.get("kind") == "image" or _REPLAY_IMG_RE.search(u)):
+                k = _base_image_id(u)
+                if k not in seen_u:
+                    seen_u.add(k)
+                    imgs.append(u)
         if imgs:
             queues.append((dom, imgs, 0))
     out = []
@@ -1071,14 +1061,14 @@ class Hub:
             self.status = "complete"
             self.cv.notify_all()
 
-    def snapshot(self, scan=None, prefix="", slug="", include_assets=False, _ver_out=None, _assets_out=None):
+    def snapshot(self, scan=None, prefix="", slug="", _ver_out=None, _assets_out=None):
         with self.cv:
             if _ver_out is not None:
                 _ver_out.append(self._ver)
             if _assets_out is not None:
                 _assets_out.append(self.assets)
             top = sorted(self.domains.items(), key=lambda kv: -kv[1])
-            snap = {
+            return {
                 "seq": self.seq, "total": self.total, "pages": self.pages,
                 "domain_count": len(self.domains),
                 "elapsed": round(time.time() - self.started, 1),
@@ -1100,9 +1090,6 @@ class Hub:
                 "prefix": prefix,
                 "slug": slug,
             }
-            if include_assets:
-                snap["assets"] = self.assets
-            return snap
 
     def wait_after(self, seq: int, timeout: float):
         """Block until seq advances past `seq` or `timeout`. Return events after seq."""
@@ -1584,9 +1571,9 @@ class LiveSession:
         self._hydrate_lock = threading.Lock()
         self._hydrated = False
 
-    def snapshot(self, include_assets=False, _ver_out=None, _assets_out=None):
+    def snapshot(self, _ver_out=None, _assets_out=None):
         return self.hub.snapshot(scan=self.scan, prefix=self.prefix, slug=self.slug,
-                                 include_assets=include_assets, _ver_out=_ver_out, _assets_out=_assets_out)
+                                 _ver_out=_ver_out, _assets_out=_assets_out)
 
     def ensure_producer(self):
         if not self.auto:                   # a legacy replay/watch producer owns this hub instead
@@ -2436,8 +2423,6 @@ def make_handler(page_html: bytes):
                 return
             with sess.hub.cv:
                 by_dom = sess.hub.report.get("by_domain") or {}
-            if not by_dom and sess.prefix:
-                by_dom = build_report_live(sess.assets_dir, sess.prefix, sess.scan).get("by_domain") or {}
             links = (by_dom.get(dom) or [])[:800]
             self._send_json_gz(200, {"domain": dom, "links": links})
 
@@ -2448,10 +2433,6 @@ def make_handler(page_html: bytes):
                 return
             with sess.hub.cv:
                 rep = sess.hub.report
-                by_dom = rep.get("by_domain") or {}
-                domains = rep.get("domains") or []
-            if not by_dom and sess.prefix:
-                rep = build_report_live(sess.assets_dir, sess.prefix, sess.scan)
                 by_dom = rep.get("by_domain") or {}
                 domains = rep.get("domains") or []
             self._send_json_gz(200, {"images": _replay_media_items(by_dom, domains, limit=2000)})
@@ -2645,7 +2626,7 @@ def make_handler(page_html: bytes):
                 #    immediately, then stream the embedded asset catalog as a second event
                 ver_box = []
                 assets_box = []
-                snap = sess.snapshot(include_assets=False, _ver_out=ver_box, _assets_out=assets_box)
+                snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
                 snap["assets_streamed"] = True
                 send_sse(b"event: snapshot\ndata: " + json.dumps(snap).encode("utf-8") + b"\n\n")
                 assets_init = assets_box[0] if assets_box else {}

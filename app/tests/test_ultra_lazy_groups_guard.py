@@ -23,33 +23,136 @@ def _load_ultra():
 
 
 def test_hub_snapshot_caps_by_domain_preview_on_large_report():
-    """Fails on main: Hub.snapshot(include_assets=True) dumps all 10,000 links into SSE snapshot."""
+    """Fails on main: Hub.snapshot() dumps up to 25 links per top-50 domain (and SSE dumped all 10k links)."""
     L = _load_ultra()
     hub = L.Hub()
     domains = []
     by_dom = {}
-    for i in range(60):
+    for i in range(80):
         dom = f"site{i + 1:02d}.example"
         links = [{"url": f"https://{dom}/p/{k}", "kind": "page" if k == 0 else "image", "bucket": "LIKELY"}
                  for k in range(200)]
         domains.append({"domain": dom, "n": len(links), "likely": len(links)})
         by_dom[dom] = links
     hub.set_report({
-        "likely": 12000, "possible": 0, "total": 12000, "pages": 60, "direct_media": 11940,
+        "likely": 16000, "possible": 0, "total": 16000, "pages": 80, "direct_media": 15920,
         "domains": domains, "by_domain": by_dom, "aliases": ["janedoee"], "phase": "done",
         "cse_sites": [], "top_leaks": [], "google_total": 0, "handle": "janedoee",
-        "n_hosting": 60, "n_sites": 60, "quote": 500,
+        "n_hosting": 80, "n_sites": 80, "quote": 500,
     }, [])
 
-    snap = hub.snapshot(include_assets=True)
+    snap = hub.snapshot()
+    assert "assets" not in snap
+    assert len(snap["by_domain"]) == 50, f"expected top-50 domain cap, got {len(snap['by_domain'])}"
+    assert "site51.example" not in snap["by_domain"]
     total_preview_links = sum(len(v) for v in snap["by_domain"].values())
-    assert total_preview_links <= 60 * 6, (
-        f"SSE snapshot by_domain dumped {total_preview_links} links (expected lean per-domain preview <= 360)"
+    assert total_preview_links <= 50 * 4, (
+        f"snapshot by_domain dumped {total_preview_links} links (expected <= 200)"
     )
-    # Every domain (including #51-60) still gets representative page + image preview links
-    assert len(snap["by_domain"]) == 60
-    assert any(x["kind"] == "page" for x in snap["by_domain"]["site60.example"])
-    assert any(x["kind"] == "image" for x in snap["by_domain"]["site60.example"])
+    assert any(x["kind"] == "page" for x in snap["by_domain"]["site50.example"])
+    assert any(x["kind"] == "image" for x in snap["by_domain"]["site50.example"])
+
+
+def test_replay_media_dedupes_size_variants_on_base_image_id():
+    """Size variants (-150x150, -300x300, -600x600) must dedupe on _base_image_id so all 2,000 slots hold unique photos."""
+    L = _load_ultra()
+    domains = []
+    by_dom = {}
+    for i in range(1, 61):
+        dom = f"site{i:02d}.example"
+        links = []
+        for p in range(40):
+            for suf in ("-150x150.jpg", "-300x300.jpg", "-600x600.jpg", ".jpg"):
+                links.append({"url": f"https://{dom}/media/photo-{p:03d}{suf}", "kind": "image", "bucket": "LIKELY"})
+        domains.append({"domain": dom, "n": len(links), "likely": len(links)})
+        by_dom[dom] = links
+
+    items = L._replay_media_items(by_dom, domains, limit=2000)
+    assert len(items) == 2000, f"expected 2000 items, got {len(items)}"
+    base_ids = {L._base_image_id(u) for _, u in items}
+    assert len(base_ids) == 2000, f"size variants collapsed to {len(base_ids)} unique base images (want 2000)"
+    per_dom = {}
+    for dom, _ in items:
+        per_dom[dom] = per_dom.get(dom, 0) + 1
+    assert len(per_dom) == 60 and min(per_dom.values()) >= 12
+
+
+def test_preview_by_domain_preserves_order_and_first_non_page_link():
+    """_preview_by_domain must keep original order and include the first non-page link (e.g. video before image)."""
+    L = _load_ultra()
+    by_dom = {
+        "vidfirst.example": [
+            {"url": "https://vidfirst.example/page/0", "kind": "page", "bucket": "LIKELY"},
+            {"url": "https://vidfirst.example/page/1", "kind": "page", "bucket": "LIKELY"},
+            {"url": "https://vidfirst.example/page/2", "kind": "page", "bucket": "LIKELY"},
+            {"url": "https://vidfirst.example/v/clip.mp4", "kind": "video", "bucket": "LIKELY"},
+            {"url": "https://vidfirst.example/m/pic.jpg", "kind": "image", "bucket": "LIKELY"},
+            {"url": "https://vidfirst.example/m/pic2.jpg", "kind": "image", "bucket": "LIKELY"},
+        ],
+        "pagesonly.example": [
+            {"url": f"https://pagesonly.example/p/{k}", "kind": "page", "bucket": "LIKELY"} for k in range(6)
+        ],
+    }
+    domains = [
+        {"domain": "vidfirst.example", "n": 6, "likely": 6},
+        {"domain": "pagesonly.example", "n": 6, "likely": 6},
+    ]
+    prev = L._preview_by_domain(by_dom, domains)
+    vf = prev["vidfirst.example"]
+    assert [x["url"] for x in vf] == [
+        "https://vidfirst.example/page/0",
+        "https://vidfirst.example/page/1",
+        "https://vidfirst.example/v/clip.mp4",
+        "https://vidfirst.example/m/pic.jpg",
+    ], f"wrong preview order/selection: {vf}"
+    # topLinks picks first kind != 'page' -> must be the video, matching main
+    first_non_page = next((x for x in vf if x["kind"] != "page"), vf[0])
+    assert first_non_page["url"] == "https://vidfirst.example/v/clip.mp4"
+    assert [x["url"] for x in prev["pagesonly.example"]] == [
+        f"https://pagesonly.example/p/{k}" for k in range(4)
+    ]
+
+
+def test_domain_links_and_replay_media_survive_malformed_export(tmp_path):
+    """Malformed metadata.jsonl must not crash /api/domain-links or /api/replay-media."""
+    root = tmp_path / "ultra"
+    shutil.copytree(ULTRA, root, ignore=shutil.ignore_patterns("webscans", ".live_sessions", ".env*", "exports", "campaigns"))
+    (root / "webscans").mkdir(parents=True, exist_ok=True)
+    (root / ".live_sessions").mkdir(parents=True, exist_ok=True)
+    exdir = root / "exports" / "webscans" / "webscan_bad_latest"
+    exdir.mkdir(parents=True, exist_ok=True)
+    (exdir / "metadata.jsonl").write_text("[1, 2, 3]\n", encoding="utf-8")
+    (root / "webscans" / "webscan_bad.mega.json").write_text("[]", encoding="utf-8")
+    (root / ".live_sessions" / "badRep00001.json").write_text(
+        json.dumps({"slug": "badRep00001", "handle": "janedoee", "prefix": "webscans/webscan_bad"}),
+        encoding="utf-8",
+    )
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "HOST": "127.0.0.1", "PORT": str(port), "SCAN_ENABLED": "0"}
+    proc = subprocess.Popen(
+        [sys.executable, "live_stream_site.py", "--no-open"],
+        cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(base + "/healthz", timeout=1)
+                break
+            except OSError:
+                time.sleep(0.05)
+        with urllib.request.urlopen(f"{base}/api/domain-links?job=badRep00001&d=site01.example", timeout=5) as r:
+            assert r.status == 200
+            assert json.loads(r.read())["links"] == []
+        with urllib.request.urlopen(f"{base}/api/replay-media?job=badRep00001", timeout=5) as r:
+            assert r.status == 200
+            assert json.loads(r.read())["images"] == []
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 def test_domain_links_endpoint_and_gzip_sse(tmp_path):
@@ -59,6 +162,12 @@ def test_domain_links_endpoint_and_gzip_sse(tmp_path):
     (root / "webscans").mkdir(parents=True, exist_ok=True)
     (root / ".live_sessions").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(root / "fixtures" / "demo.crawl.json", root / "webscans" / "webscan_demo.crawl.json")
+    (root / "webscans" / "webscan_demo.mega.json").write_text(
+        json.dumps([{"url": "https://leakshaven.example/?id=pack-1", "title": "democreator pack",
+                     "size": 1_500_000_000, "videos": 3, "images": 12, "posted": "2026-12-01",
+                     "site": "leakshaven.example"}]),
+        encoding="utf-8",
+    )
     (root / ".live_sessions" / "demoReport01.json").write_text(
         json.dumps({"slug": "demoReport01", "handle": "democreator", "prefix": "webscans/webscan_demo"}),
         encoding="utf-8",
@@ -128,9 +237,17 @@ def test_domain_links_endpoint_and_gzip_sse(tmp_path):
             snap_payload = json.loads(frames[0].split("data: ", 1)[1])
             assert "assets" not in snap_payload, "first SSE snapshot must stay lean (no embedded assets)"
             assert snap_payload.get("assets_streamed") is True
+            assert len(snap_payload["report"].get("mega") or []) == 1
+            assert snap_payload["report"]["mega"][0]["url"] == "https://leakshaven.example/?id=pack-1"
             assert frames[1].startswith("event: assets"), f"unexpected 2nd frame: {frames[1][:120]!r}"
         finally:
             s.close()
+
+        # 3) /api/domain-links serves Mega pack links on demand too
+        mdata = json.loads(urllib.request.urlopen(
+            f"{base}/api/domain-links?job=demoReport01&d=leakshaven.example", timeout=5,
+        ).read())
+        assert [x["url"] for x in mdata["links"]] == ["https://leakshaven.example/?id=pack-1"]
     finally:
         proc.kill()
         proc.wait()
@@ -151,6 +268,7 @@ def test_replay_media_endpoint_and_two_event_sse_with_assets(tmp_path):
         for i in range(1, 61)
     ]
     (root / "webscans" / "webscan_whale.crawl.json").write_text(json.dumps(rec), encoding="utf-8")
+    (root / "webscans" / "webscan_whale.mega.json").write_text("[]", encoding="utf-8")
     (root / "webscans" / "webscan_whale.cse.json").write_text(
         json.dumps({"img_meta": [{"src": "data:image/png;base64," + ("A" * 2000), "host": "site01.example"}]}),
         encoding="utf-8",
@@ -337,7 +455,8 @@ function boot(pathname, fetchImpl) {
     'exportpill', 'cmdcopy', 'scancmdpre', 'scancmd', 'csend', 'cin', 'askform', 'askinput',
     'askans', 'newscanbtn', 'scanhandle', 'scanaliases', 'optnocse', 'optnovar', 'scancancel',
     'scango', 'sessionssec', 'sesslist', 'sesspill', 'progwrap', 'progsteps', 'progtx',
-    'statusbadge', 'live', 'livetx', 'foot', 'dmrow', 'clog', 'qr', 'toast', 'wallsub', 'gcard', 'chatsec', 'askbar'];
+    'statusbadge', 'live', 'livetx', 'foot', 'dmrow', 'clog', 'qr', 'toast', 'wallsub', 'gcard', 'chatsec', 'askbar',
+    'megasec', 'megapill', 'megalist'];
   ids.forEach(id => { byId[id] = makeEl('div'); });
   const timers = [];
   let esInst = null;
@@ -631,4 +750,31 @@ Promise.resolve().then(() => Promise.resolve()).then(() => {
     });
   });
 }).catch(err => { console.error(err); process.exit(1); });
+""")
+
+
+def test_mega_section_renders_in_running_and_finished_reports():
+    """Mega folders render in both running (scanning) and finished (done) reports through lean snapshots."""
+    _run_node(r"""
+const pack = { url: 'https://leakshaven.example/?id=p1', title: 'janedoee pack', size: 2e9, videos: 5, images: 10, posted: '2026-12-01', site: 'leakshaven.example' };
+const { ctx, byId } = boot('/s/megaRep00001', () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }));
+const mkRep = (phase) => ({
+  total: 1, likely: 1, possible: 0, pages: 1, direct_media: 0,
+  domains: [{ domain: 'leakshaven.example', n: 1, likely: 1 }],
+  aliases: ['janedoee'], phase, cse_sites: [], top_leaks: [], google_total: 0, handle: 'janedoee', quote: 250,
+  mega: [pack],
+});
+const prev = { 'leakshaven.example': [{ url: pack.url, kind: 'page', bucket: 'LIKELY' }] };
+
+ctx.applyReport(mkRep('scanning'), prev);
+if (byId.megasec.hidden !== false || !byId.megalist.innerHTML.includes(pack.url) || byId.megapill.textContent !== '1 folder') {
+  console.error('mega section failed during scanning:', byId.megasec.hidden, byId.megapill.textContent, byId.megalist.innerHTML);
+  process.exit(1);
+}
+
+ctx.applyReport(mkRep('done'), prev);
+if (byId.megasec.hidden !== false || !byId.megalist.innerHTML.includes(pack.url)) {
+  console.error('mega section failed on done report:', byId.megasec.hidden, byId.megalist.innerHTML);
+  process.exit(1);
+}
 """)
