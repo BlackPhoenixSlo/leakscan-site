@@ -558,3 +558,93 @@ def test_a_restarted_producer_compares_with_what_the_hub_holds(tmp_path, monkeyp
     os.utime(meta, ns=(st.st_atime_ns, st.st_mtime_ns))
     os.utime(meta.parent, ns=(dst.st_atime_ns, dst.st_mtime_ns))
     watch(5)
+
+
+def test_finished_report_replay_fills_missing_panels_from_rest_at_main_rate():
+    """Fails on fix.patch alone: when 80% of images fail and early hosts consume the first 296 slots, _replayRest still holds
+    unpaneled hosts; draining wanted items from _replayRest matches main's panel count at <= 23 req/s (<= 6/0.25s per host)."""
+    node = shutil.which("node")
+    assert node, "node required"
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const m = src.match(/<script>\n([\s\S]*?)\n<\/script>/);
+if (!m) process.exit(2);
+function makeEl(tag) {
+  const cls = new Set();
+  return {
+    tagName: (tag || 'div').toUpperCase(), dataset: {}, attrs: {}, style: {}, children: [], childNodes: [], open: false, hidden: false, _html: '', _text: '',
+    get className() { return [...cls].join(' '); }, set className(v) { cls.clear(); String(v||'').split(/\s+/).filter(Boolean).forEach(c=>cls.add(c)); },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] || null; },
+    appendChild(c) { this.children.push(c); return c; }, insertBefore(c) { this.children.unshift(c); return c; },
+    replaceChild(n, o) { const i = this.children.indexOf(o); if (i >= 0) this.children[i] = n; return o; },
+    insertAdjacentHTML() {}, removeChild() {}, remove() {}, addEventListener() {}, closest() { return null; },
+    classList: { add(...a){a.forEach(x=>cls.add(x));}, remove(...a){a.forEach(x=>cls.delete(x));}, toggle(){}, contains(x){return cls.has(x);} },
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    get innerHTML() { return this._html; }, set innerHTML(v) { this._html = String(v); },
+    get textContent() { return this._text; }, set textContent(v) { this._text = String(v); },
+  };
+}
+function hashOk(u, failPct) {
+  let h = 2166136261;
+  for (let i = 0; i < u.length; i++) { h ^= u.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % 100 >= failPct;
+}
+const byId = {};
+let now = 0, seq = 0, timers = [], loads = [];
+const ctx = {
+  URL, URLSearchParams, Set, Map, Math, Date, JSON, Object, Array, String, Number, RegExp, Error, Promise,
+  encodeURIComponent, decodeURIComponent, CSS: { escape: s => s },
+  performance: { now: () => now }, requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  setTimeout: (fn, ms) => { timers.push({ at: now + (ms || 0), id: ++seq, fn }); return seq; },
+  clearTimeout: id => { timers = timers.filter(t => t.id !== id); },
+  setInterval: () => 0, clearInterval: () => {}, addEventListener: () => {},
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }),
+  EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; this.readyState = 1; },
+  location: { pathname: '/s/whaleRep0001', search: '', origin: 'http://127.0.0.1:8090', host: '127.0.0.1:8090' },
+  history: { pushState: () => {} },
+  document: { hidden: false, body: makeEl('body'), getElementById: id => byId[id] || (byId[id] = makeEl('div')), createElement: makeEl, createDocumentFragment: () => makeEl('f'), addEventListener: () => {}, querySelectorAll: () => [] },
+};
+ctx.window = ctx;
+vm.createContext(ctx);
+vm.runInContext(m[1], ctx);
+
+const imgs = [];
+for (let h = 1; h <= 11; h++) for (let k = 0; k < 100; k++) imgs.push([`site${String(h).padStart(2,'0')}.example`, `https://site${String(h).padStart(2,'0')}.example/m/${k}.jpg`]);
+for (let h = 12; h <= 25; h++) for (let k = 0; k < 50; k++) imgs.push([`site${String(h).padStart(2,'0')}.example`, `https://site${String(h).padStart(2,'0')}.example/m/${k}.jpg`]);
+
+ctx.Image = class {
+  getAttribute() { return this._s; }
+  set src(u) {
+    this._s = u; loads.push({ at: now, u });
+    timers.push({ at: now + 2, id: ++seq, fn: () => { if (!hashOk(u, 80)) this.onerror(); else this.onload(); } });
+  }
+};
+ctx.setPhase('done');
+const perHost = {}, strip = ctx.document.getElementById('siteshotgrids');
+strip.querySelectorAll = () => Object.keys(perHost).filter(h => perHost[h] >= 5).slice(0, 18).map(h => ({ getAttribute: () => h }));
+ctx.addWallImg = ev => { perHost[ev.domain] = (perHost[ev.domain] || 0) + 1; };
+ctx.addWallTile = () => {};
+vm.runInContext(`_assetsReady=true; _replayKey=JOB; _replayMedia=${JSON.stringify(imgs)};`, ctx);
+ctx.maybeReplay();
+while (timers.length && now < 250000) {
+  timers.sort((a, b) => a.at - b.at || a.id - b.id);
+  const t = timers.shift(); now = t.at; t.fn();
+}
+let peak = 0, maxHost250 = 0;
+loads.forEach((l, i) => {
+  peak = Math.max(peak, loads.slice(i).filter(x => x.at < l.at + 1000).length);
+  const h = l.u.split('/')[2];
+  maxHost250 = Math.max(maxHost250, loads.slice(i).filter(x => x.at < l.at + 250 && x.u.split('/')[2] === h).length);
+});
+const panels = Object.keys(perHost).filter(h => perHost[h] >= 5).slice(0, 18).length;
+console.log(JSON.stringify({ panels, peak, maxHost250, left: vm.runInContext('_wallQ.length', ctx) }));
+"""
+    r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],
+                       capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, r.stderr or r.stdout
+    out = json.loads(r.stdout)
+    assert out["panels"] == 18, f"lost site panels under 80% failure: {out}"
+    assert out["peak"] <= 23 and out["maxHost250"] <= 6, f"exceeded main request rate: {out}"
+    assert out["left"] == 0, out
