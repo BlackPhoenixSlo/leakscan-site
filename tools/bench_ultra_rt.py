@@ -771,6 +771,7 @@ RT_CLIENT_INIT_JS = r"""
 
   let cur = freshEpoch('init');
   let rafMonitorArmed = false;
+  let lastRafTs = -1;
 
   function closeFrame() {
     rafMonitorArmed = false;
@@ -862,6 +863,11 @@ RT_CLIENT_INIT_JS = r"""
   window.requestAnimationFrame = function(cb) {
     if (typeof cb !== 'function') return nativeRAF(cb);
     const wrapped = (ts) => {
+      if (ts !== lastRafTs) {
+        noteMutationRecords(mo.takeRecords());
+        closeFrame();
+        lastRafTs = ts;
+      }
       const t0 = performance.now();
       cur.rafCallbackCount++;
       try { return cb(ts); }
@@ -1051,10 +1057,7 @@ def _extract_page_state(page, expand_dom: str = "site01.example") -> dict:
         if det.count() > 0:
             is_open = det.first.evaluate("el => el.open")
             if not is_open:
-                if page.locator("#cardpop.show").count() > 0:
-                    page.click("#cardclose")
-                    page.wait_for_timeout(120)
-                det.first.locator("summary").click()
+                det.first.locator("summary").evaluate("el => el.click()")
             page.wait_for_function(
                 f"""() => {{
                     const d = document.querySelector('#groups details[data-dom="{expand_dom}"]');
