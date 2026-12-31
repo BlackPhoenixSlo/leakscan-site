@@ -1334,6 +1334,7 @@ class ScanJob:
         self.cmd = ""
         self.events: list = []
         self.seq = 0
+        self.run_id = secrets.token_hex(4)   # event ids are only valid within one run
         self.rc = None
         self._step_idx = -1
         self._prog = None
@@ -1412,6 +1413,7 @@ class ScanJob:
                 os.makedirs(os.path.join(HERE, _d), exist_ok=True)
             self.events = []
             self.seq = 0
+            self.run_id = secrets.token_hex(4)
             self.rc = None
             self._step_idx = -1
             self._prog = None
@@ -3503,11 +3505,22 @@ def make_handler(page_html: bytes):
                 self.send_header("Vary", "Accept-Encoding")
             self.end_headers()
             try:
-                snap0 = scan.snapshot()
-                send_sse(b"event: snapshot\ndata: "
-                         + json.dumps(snap0, separators=(",", ":")).encode("utf-8") + b"\n\n")
-                last = snap0["seq"]
-                last_cmd = snap0["cmd"]
+                run = scan.run_id
+                m = re.fullmatch(run + r":([0-9]{1,9})", (self.headers.get("Last-Event-ID") or "").strip())
+                if m and int(m[1]) <= scan.seq:
+                    # everything newer that is still in the ring, plus a status/command that changed meanwhile
+                    new, last, _ = scan.wait_after(int(m[1]), timeout=0)
+                    meta = scan.meta_snapshot()
+                    last_cmd = meta["cmd"]
+                    send_sse(f"id: {run}:{last}\nevent: lines\ndata: ".encode("ascii")
+                             + json.dumps({"lines": [e["line"] for e in new], "scan": meta},
+                                          separators=(",", ":")).encode("utf-8") + b"\n\n")
+                else:
+                    snap0 = scan.snapshot()
+                    send_sse(f"id: {run}:{snap0['seq']}\nevent: snapshot\ndata: ".encode("ascii")
+                             + json.dumps(snap0, separators=(",", ":")).encode("utf-8") + b"\n\n")
+                    last = snap0["seq"]
+                    last_cmd = snap0["cmd"]
                 while True:
                     new, cur, running = scan.wait_after(last, timeout=10)
                     if new:
@@ -3518,7 +3531,7 @@ def make_handler(page_html: bytes):
                         inc_cmd = cur_cmd != last_cmd
                         if inc_cmd:
                             last_cmd = cur_cmd
-                        send_sse(b"event: lines\ndata: "
+                        send_sse(f"id: {run}:{cur}\nevent: lines\ndata: ".encode("ascii")
                                  + json.dumps({"lines": [e["line"] for e in new],
                                                "scan": scan.meta_snapshot(include_cmd=inc_cmd)},
                                               separators=(",", ":")).encode("utf-8") + b"\n\n")
@@ -3527,7 +3540,7 @@ def make_handler(page_html: bytes):
                         send_sse(b": ping\n\n")
                     if not running and last >= cur:
                         cur_cmd = scan.cmd
-                        send_sse(b"event: end\ndata: "
+                        send_sse(f"id: {run}:{cur}\nevent: end\ndata: ".encode("ascii")
                                  + json.dumps(scan.meta_snapshot(include_cmd=(cur_cmd != last_cmd)),
                                               separators=(",", ":")).encode("utf-8") + b"\n\n")
                         if comp is not None:
@@ -5109,8 +5122,8 @@ function streamScan(){
   if(streamScan._es){try{streamScan._es.close()}catch(e){}}
   const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;const log=$('scanlog');
   const setp=t=>{$('scanpill').textContent=t;const p2=$('scanpill2');if(p2)p2.textContent=t;};
-  const append=ls=>{ls.forEach(l=>log.textContent+=l+'\n');log.scrollTop=1e9};
-  se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);append(s.lines);setp(s.status);renderCmd(s)});
+  const append=ls=>{if(ls&&ls.length){log.textContent+=ls.join('\n')+'\n';log.scrollTop=1e9}};
+  se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);if(s.lines&&s.lines.length){log.textContent='';append(s.lines)}setp(s.status);renderCmd(s)});
   se.addEventListener('lines',e=>{const d=JSON.parse(e.data);append(d.lines);setp(d.scan.status);renderCmd(d.scan)});
   se.addEventListener('end',e=>{const s=JSON.parse(e.data);setp(s.status);lastScan.running=false;se.close();
     _need('actions',()=>loadExport(),1);
