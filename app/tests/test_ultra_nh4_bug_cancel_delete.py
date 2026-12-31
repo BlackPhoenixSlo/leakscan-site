@@ -227,3 +227,78 @@ finally:
         env={"PATH": os.environ["PATH"], "HOME": str(root), "SCAN_ENABLED": "0"},
     )
     assert r.returncode == 0, r.stderr or r.stdout
+
+
+def test_queued_scans_start_in_the_order_they_came(monkeypatch):
+    L, _ = _load_ultra()
+    for f in ("_wipe_webscan_scratch", "_write_real_aliases", "_find_mega", "_cleanup_scan_tmps"):
+        monkeypatch.setattr(L, f, lambda *a, **k: None)
+    ran = []
+    monkeypatch.setattr(L.ScanJob, "_run_pipeline", lambda self, argv, line_cb=None: ran.append(self.handle) or 0)
+    monkeypatch.setattr(L, "_BIG_SCAN_BUSY", True)
+    jobs = [L.ScanJob() for _ in range(12)]
+    for i, j in enumerate(jobs):
+        j.start(f"janedoee{i:02d}", [], f"webscan_q{i:02d}", no_cse=True, no_variations=True)
+        t0 = time.monotonic()
+        while j.phase != "queued" and time.monotonic() - t0 < 5:
+            time.sleep(0.005)
+    jobs[3].cancel()
+    assert jobs[3].wait_stopped(5)
+    with L._BIG_SCAN_CV:
+        L._BIG_SCAN_BUSY = False
+        L._BIG_SCAN_CV.notify_all()
+    assert all(j.wait_stopped(10) for j in jobs)
+    assert list(dict.fromkeys(ran)) == [f"janedoee{i:02d}" for i in range(12) if i != 3]
+    assert L._BIG_SCAN_QUEUE == [] and L._BIG_SCAN_BUSY is False
+
+
+def test_viewer_coming_back_during_delete_does_not_revive_the_session(tmp_path, monkeypatch):
+    L, _ = _load_ultra()
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    monkeypatch.setattr(L, "SESS_DIR", str(tmp_path / ".live_sessions"))
+    monkeypatch.setattr(L, "SESSIONS", {})
+    monkeypatch.setattr(L, "_find_mega", lambda *a, **k: None)
+    sess = L.LiveSession("reviveTest01", handle="janedoee")
+    (tmp_path / f"{sess.prefix}.crawl.json").write_text(json.dumps(
+        [{"domain": "host.example", "pages": [], "media": ["https://host.example/janedoee/1.jpg"]}]))
+    L._persist_session(sess)
+    L.SESSIONS[sess.slug] = sess
+    sess.scan.running = True
+    seen = []
+
+    def dying_scan():
+        seen.append((L.session_get(sess.slug), [x["slug"] for x in L._sessions_list()]))
+        sess.scan.running = False
+
+    monkeypatch.setattr(sess.scan, "cancel", dying_scan)
+    assert L._delete_session(sess.slug) == (True, "")
+    assert seen == [(None, [])]
+    assert L.SESSIONS == {} and L._DELETING == [] and L._sessions_list() == []
+
+
+def test_kill_never_hits_a_reused_pid_but_still_reaches_orphans():
+    L, _ = _load_ultra()
+    import signal
+    stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+
+    class Reaped:
+        pid, returncode = stranger.pid, 0
+
+    try:
+        L.ScanJob._kill_proc_group(Reaped, signal.SIGKILL)
+        time.sleep(0.2)
+        assert stranger.poll() is None, "killed another scan's process group"
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
+def test_cleanup_keeps_finished_images_with_tmp_in_their_name(tmp_path, monkeypatch):
+    L, _ = _load_ultra()
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    d = tmp_path / "webscans" / "webscan_aabbccdd11223344_images"
+    d.mkdir(parents=True)
+    for n in ("site.tmpfan.png", "a.png.tmp.7", "b.tmp"):
+        (d / n).write_text("x")
+    L._cleanup_scan_tmps("webscans/webscan_aabbccdd11223344")
+    assert [p.name for p in d.iterdir()] == ["site.tmpfan.png"]

@@ -1704,6 +1704,12 @@ class ScanJob:
         import signal
         try:
             # start_new_session=True guarantees pgid == proc.pid even if the leader already exited
+            if proc.returncode is not None:
+                try:
+                    os.kill(proc.pid, 0)
+                    return      # reaped, yet the pid is alive: it was reused by a stranger, our group is gone
+                except ProcessLookupError:
+                    pass        # no such process, but its children may still hold the group
             os.killpg(proc.pid, sig)
             return
         except ProcessLookupError:
@@ -1887,14 +1893,19 @@ class ScanJob:
             # not lock-safe. A queued scan wakes immediately if cancelled instead of blocking its slot.
             got_big = False
             with _BIG_SCAN_CV:
-                if _BIG_SCAN_BUSY and not self._cancelled:
-                    self._set(phase="queued", status="queued — another scan is running; you'll pick up shortly…")
-                    self._log("… queued — another deep scan is crawling; waiting for it to finish …")
-                    while _BIG_SCAN_BUSY and not self._cancelled:
-                        _BIG_SCAN_CV.wait()
-                if not self._cancelled:
-                    _BIG_SCAN_BUSY = True
-                    got_big = True
+                _BIG_SCAN_QUEUE.append(self)        # first come, first served
+                try:
+                    if (_BIG_SCAN_BUSY or _BIG_SCAN_QUEUE[0] is not self) and not self._cancelled:
+                        self._set(phase="queued", status="queued — another scan is running; you'll pick up shortly…")
+                        self._log("… queued — another deep scan is crawling; waiting for it to finish …")
+                        while (_BIG_SCAN_BUSY or _BIG_SCAN_QUEUE[0] is not self) and not self._cancelled:
+                            _BIG_SCAN_CV.wait()
+                    if not self._cancelled:
+                        _BIG_SCAN_BUSY = True
+                        got_big = True
+                finally:
+                    _BIG_SCAN_QUEUE.remove(self)
+                    _BIG_SCAN_CV.notify_all()
             rc1 = rc2 = None
             found, found_set = [], set()
             found_lock = threading.Lock()
@@ -2031,6 +2042,7 @@ SESSION_TTL = float(os.environ.get("SESSION_TTL", "21600"))    # 6h idle → GC 
 _SCAN_SLOTS = threading.BoundedSemaphore(MAX_LIVE_SCANS)
 _BIG_SCAN_CV = threading.Condition()
 _BIG_SCAN_BUSY = False
+_BIG_SCAN_QUEUE: list = []
 SESS_DIR = os.path.join(HERE, ".live_sessions")                # tiny per-slug sidecars survive restart
 
 
@@ -2089,6 +2101,7 @@ class LiveSession:
 
 SESSIONS: dict = {}
 SESSIONS_LOCK = threading.Lock()
+_DELETING: list = []         # slugs being deleted: a viewer coming back must not rebuild them from disk
 
 
 def _persist_session(sess):
@@ -2187,6 +2200,8 @@ def _sessions_list() -> list:
                        "created": d.get("created") or 0.0,
                        "state": "done", "status": "", "total": None, "viewers": 0}
     with SESSIONS_LOCK:
+        for slug in _DELETING:
+            items.pop(slug, None)
         for slug, sess in list(SESSIONS.items()):
             sc = sess.scan
             running = bool(sc and sc.running)
@@ -2205,6 +2220,16 @@ def _sessions_list() -> list:
 
 
 def _delete_session(slug: str):
+    with SESSIONS_LOCK:
+        _DELETING.append(slug)
+    try:
+        return _delete_session_now(slug)
+    finally:
+        with SESSIONS_LOCK:
+            _DELETING.remove(slug)
+
+
+def _delete_session_now(slug: str):
     """Forget a scan: cancel it if running, drop it from memory, delete its sidecar, and wipe the
     webscan_ scratch (crawl/cse/export/images). GUARDED to the webscan_ namespace so it can never
     touch a real campaign. Returns (ok, error)."""
@@ -2359,7 +2384,7 @@ def session_get(slug, create_readonly=True):
     with SESSIONS_LOCK:
         sess = SESSIONS.get(slug)
         if sess is None:
-            if not _has_artifacts(prefix):
+            if slug in _DELETING or not _has_artifacts(prefix):
                 return None
             SESSIONS[slug] = cand
             sess = cand
@@ -2496,14 +2521,22 @@ def _cleanup_scan_tmps(prefix: str):
     patterns = (
         os.path.join(HERE, f"{prefix}*.tmp.*"),
         os.path.join(HERE, f"{prefix}*.tmp"),
-        os.path.join(HERE, f"{prefix}_gallery_imgs", "*.tmp*"),
-        os.path.join(HERE, f"{prefix}_images", "*.tmp*"),
-        os.path.join(HERE, f"{prefix}_images_cse", "*.tmp*"),
-        os.path.join(HERE, "exports", f"{prefix}_latest", "*.tmp*"),
-        os.path.join(HERE, "campaigns", base, "*.tmp*"),
-        os.path.join(HERE, "campaigns", base, "triage", "*.tmp*"),
-        os.path.join(HERE, "campaigns", base, f"{base}_gallery_imgs", "*.tmp*"),
-        os.path.join(HERE, "campaigns", base, f"{base}_images", "*.tmp*"),
+        os.path.join(HERE, f"{prefix}_gallery_imgs", "*.tmp"),
+        os.path.join(HERE, f"{prefix}_gallery_imgs", "*.tmp.*"),
+        os.path.join(HERE, f"{prefix}_images", "*.tmp"),
+        os.path.join(HERE, f"{prefix}_images", "*.tmp.*"),
+        os.path.join(HERE, f"{prefix}_images_cse", "*.tmp"),
+        os.path.join(HERE, f"{prefix}_images_cse", "*.tmp.*"),
+        os.path.join(HERE, "exports", f"{prefix}_latest", "*.tmp"),
+        os.path.join(HERE, "exports", f"{prefix}_latest", "*.tmp.*"),
+        os.path.join(HERE, "campaigns", base, "*.tmp"),
+        os.path.join(HERE, "campaigns", base, "*.tmp.*"),
+        os.path.join(HERE, "campaigns", base, "triage", "*.tmp"),
+        os.path.join(HERE, "campaigns", base, "triage", "*.tmp.*"),
+        os.path.join(HERE, "campaigns", base, f"{base}_gallery_imgs", "*.tmp"),
+        os.path.join(HERE, "campaigns", base, f"{base}_gallery_imgs", "*.tmp.*"),
+        os.path.join(HERE, "campaigns", base, f"{base}_images", "*.tmp"),
+        os.path.join(HERE, "campaigns", base, f"{base}_images", "*.tmp.*"),
     )
     for pat in patterns:
         for p in _glob.glob(pat):
