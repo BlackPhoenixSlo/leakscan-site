@@ -214,3 +214,86 @@ def test_slim_snapshot_drops_duplicate_domains_recent_and_scan_lines():
     full = hub.snapshot(scan=scan, prefix="webscans/x", slug="abc12345")
     assert "lines" in full["scan"] and len(full["scan"]["lines"]) == 61
     assert "domains" in full and "prefix" in full
+
+
+def test_state_cache_never_answers_with_an_older_report(tmp_path):
+    """Fails when cache keys use id(report): a freed report's id is reused by the next one."""
+    root = _setup_demo_root(tmp_path)
+    script = r"""
+import json, threading, urllib.request
+import live_stream_site as L
+
+sess = L.LiveSession("staleTest001", handle="janedoee")
+sess.auto = False
+sess.ensure_producer = lambda: None
+L.SESSIONS["staleTest001"] = sess
+srv = L.ThreadingHTTPServer(("127.0.0.1", 0), L.make_handler(L.PAGE.encode()))
+srv.daemon_threads = True
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+def get(p):
+    return urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}{p}", timeout=5).read().decode()
+
+stale = 0
+for i in range(200):
+    for j in range(3):
+        url = f"https://a.example/m/{i}-{j}.jpg"
+        sess.hub.set_report({
+            "likely": 1, "possible": 0, "total": 1, "pages": 0, "direct_media": 1, "phase": "scanning",
+            "domains": [{"domain": "a.example", "n": 1, "likely": 1}], "aliases": ["janedoee"],
+            "by_domain": {"a.example": [{"url": url, "kind": "image", "bucket": "LIKELY"}]},
+        }, [])
+    for p in ("/api/state?slim=1&", "/api/replay-media?", "/api/domain-links?d=a.example&"):
+        stale += url not in get(p + "job=staleTest001")
+assert stale == 0, f"{stale} of 600 answers came from an older report"
+"""
+    r = subprocess.run(
+        [sys.executable, "-c", script], cwd=root, capture_output=True, text=True, timeout=30,
+        env={"PATH": os.environ["PATH"], "HOME": str(root), "SCAN_ENABLED": "0"},
+    )
+    assert r.returncode == 0, r.stderr or r.stdout
+
+
+def test_lobby_polls_every_4s_when_visible_and_pauses_when_hidden():
+    """Visible idle lobby polls /api/sessions on every 4s tick (for ~4s scan discovery via 304); hidden tab skips."""
+    node = shutil.which("node")
+    assert node, "node required"
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const m = src.match(/<script>\n([\s\S]*?)\n<\/script>/);
+if (!m) process.exit(2);
+const byId = {};
+const mk = () => ({ style: {}, dataset: {}, hidden: false, innerHTML: '', textContent: '', children: [],
+  classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+  addEventListener(){}, querySelector(){ return null; }, querySelectorAll(){ return []; }, appendChild(){} });
+let calls = 0;
+const intervals = [];
+const ctx = {
+  URL, URLSearchParams, Set, Map, Math, Date, JSON, Object, Array, String, Number, RegExp, Error, Promise,
+  encodeURIComponent, decodeURIComponent, CSS: { escape: s => s }, performance: { now: () => 0 },
+  requestAnimationFrame: () => 0, setTimeout: () => 0, clearTimeout: () => {}, clearInterval: () => {},
+  setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+  addEventListener: () => {},
+  EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; this.readyState = 1; },
+  fetch: (u) => { if (String(u).startsWith('/api/sessions')) calls++; return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('[]'), json: () => Promise.resolve([]) }); },
+  location: { pathname: '/', search: '', origin: 'http://127.0.0.1:8090', host: '127.0.0.1:8090' },
+  history: { pushState: () => {} },
+  document: { hidden: false, body: mk(), getElementById: id => byId[id] || (byId[id] = mk()), createElement: mk, addEventListener: () => {}, querySelectorAll: () => [] },
+};
+ctx.window = ctx;
+vm.createContext(ctx);
+vm.runInContext(m[1], ctx);
+const poll = intervals.find(x => x.ms === 4000);
+if (!poll) { console.error('4000ms lobby poll missing'); process.exit(1); }
+const initCalls = calls;
+poll.fn(); poll.fn(); poll.fn();
+if (calls !== initCalls + 3) { console.error('visible lobby skipped ticks:', calls - initCalls); process.exit(1); }
+ctx.document.hidden = true;
+poll.fn(); poll.fn();
+if (calls !== initCalls + 3) { console.error('hidden lobby did not pause:', calls - initCalls); process.exit(1); }
+"""
+    r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],
+                       capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, r.stderr or r.stdout

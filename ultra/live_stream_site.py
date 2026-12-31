@@ -25,7 +25,7 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
 from __future__ import annotations
-import argparse, collections, gzip, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser, zlib
+import argparse, collections, gzip, hashlib, html, itertools, json, os, random, re, secrets, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit as _urlsplit
 
@@ -1074,6 +1074,9 @@ def _replay_media_items(by_domain: dict, domains: list, limit: int = 2000, batch
     return out
 
 
+_REP_IDS = itertools.count(1)           # id() of a freed report is reused, so caches key on this
+
+
 class Hub:
     """Shared, thread-safe stream state. Producer appends; SSE consumers wait on the cond."""
 
@@ -1096,6 +1099,7 @@ class Hub:
         self._seen_norm: set[str] = set()   # normalized-URL dedup for the live wall (mirror/param dupes)
         self._ver = 0
         self._rep_sig = None
+        self._rep_id = next(_REP_IDS)
 
     def emit(self, domain: str, url: str, kind: str):
         with self.cv:
@@ -1126,6 +1130,8 @@ class Hub:
         """Publish the full report state (real leak data) and refresh the live link feed. Only
         genuinely-new links flash; the rest are seeded so re-polling doesn't re-flash everything."""
         with self.cv:
+            if rep != self.report:
+                self._rep_id = next(_REP_IDS)
             self.report = rep
             self.total = rep["total"]
             self.pages = rep["pages"]
@@ -2696,10 +2702,10 @@ def make_handler(page_html: bytes):
                     return
                 sess.ensure_producer()
                 with sess.hub.cv:
-                    h_sig = (sess.hub.seq, sess.hub._ver, sess.hub.status, sess.hub.done, id(sess.hub.report))
+                    h_sig = (sess.hub.seq, sess.hub._ver, sess.hub.status, sess.hub.done, sess.hub._rep_id)
                 sc = sess.scan
                 with sc.cv:
-                    sc_sig = (sc.seq, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
+                    sc_sig = (sc.seq, sc.handle, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
                 ckey = (sess.slug, slim, h_sig, sc_sig)
                 with _json_cache_lock:
                     hit = _state_cache.get(ckey)
@@ -2844,8 +2850,7 @@ def make_handler(page_html: bytes):
             with sess.hub.cv:
                 by_dom = sess.hub.report.get("by_domain") or {}
                 links = (by_dom.get(dom) or [])[:800]
-                ckey = (sess.slug, dom, id(by_dom), len(links),
-                        links[0].get("url") if links else "", links[-1].get("url") if links else "")
+                ckey = (dom, sess.hub._rep_id)
             with _json_cache_lock:
                 hit = _domlinks_cache.get(ckey)
                 if hit is not None:
@@ -2868,7 +2873,7 @@ def make_handler(page_html: bytes):
                 rep = sess.hub.report
                 by_dom = rep.get("by_domain") or {}
                 domains = rep.get("domains") or []
-                ckey = (sess.slug, id(rep), id(by_dom), len(by_dom))
+                ckey = sess.hub._rep_id
             with _json_cache_lock:
                 hit = _replay_cache.get(ckey)
                 if hit is not None:
@@ -3889,7 +3894,7 @@ function renderSessions(list){
   });
   box.innerHTML=html||'<div class=mut2>No scans yet — start one above.</div>';
 }
-let _sessBusy=false,_sessTick=0;
+let _sessSig='';
 function loadSessions(force){
   const sec=$('sessionssec');
   // LOBBY: the directory only makes sense on the home page. Inside a specific report — a /s/<slug>
@@ -3897,13 +3902,10 @@ function loadSessions(force){
   // watching that one report.
   if(JOB){if(sec)sec.hidden=true;return;}
   if(sec)sec.hidden=false;
-  if(!force){
-    if(typeof document!=='undefined'&&document.hidden)return;
-    if(!_sessBusy&&(++_sessTick%3)!==0)return;
-  }
-  fetch(api('/api/sessions')).then(r=>r.json()).then(list=>{
-    _sessBusy=Array.isArray(list)&&list.some(s=>s&&(s.state==='running'||s.state==='queued'));
-    renderSessions(list);
+  if(!force&&typeof document!=='undefined'&&document.hidden)return;
+  fetch(api('/api/sessions')).then(r=>r.ok?r.text():'').then(t=>{
+    if(!t||(!force&&t===_sessSig))return;_sessSig=t;
+    renderSessions(JSON.parse(t));
   }).catch(()=>{});
 }
 document.addEventListener('click',e=>{
