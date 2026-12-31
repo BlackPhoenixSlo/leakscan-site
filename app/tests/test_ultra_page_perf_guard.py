@@ -123,7 +123,7 @@ const ctx = {
   clearInterval: () => {},
   addEventListener: () => {},
   fetch: () => Promise.resolve({ json: () => Promise.resolve({}) }),
-  EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; this.readyState = 1; },
+  EventSource: function() { ctx.__es = this; this.addEventListener = () => {}; this.close = () => {}; this.readyState = 1; },
   location: { pathname: '/s/whaleRep0001', search: '', origin: 'http://127.0.0.1:8090', host: '127.0.0.1:8090' },
   history: { pushState: () => {} },
   document: {
@@ -171,6 +171,25 @@ for (let i = 1; i < 20; i++) {
     console.error('Tile shifted at index', i);
     process.exit(1);
   }
+}
+// Phone: only the first 6 tiles are on screen, so every new tile must land there
+ctx.matchMedia = () => ({ matches: true });
+for (let i = 0; i < 20; i++) {
+  const t = makeEl('div'); t.className = 'wtile';
+  ctx.addWallTile(t);
+  const tiles = byId.livewall.querySelectorAll('.wtile');
+  if (tiles.indexOf(t) >= 6 || tiles.indexOf(t) < 0 || new Set(tiles).size !== 20) {
+    console.error('Phone tile landed off screen or a tile was duplicated, slot', tiles.indexOf(t));
+    process.exit(1);
+  }
+}
+// A reconnect that resends no snapshot must still clear the "reconnecting" badge
+const es = ctx.__es;
+byId.statusbadge.textContent = '● 10 likely';
+es.onerror(); es.onerror(); es.onopen();
+if (byId.statusbadge.textContent !== '● 10 likely') {
+  console.error('Badge stuck after reconnect:', byId.statusbadge.textContent);
+  process.exit(1);
 }
 """
     r = subprocess.run([node, "-e", script, os.path.join(ULTRA, "live_stream_site.py")],

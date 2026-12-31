@@ -1150,13 +1150,9 @@ class Hub:
 
     def set_assets(self, cat: dict):
         with self.cv:
-            old = self.assets or {}
-            sig_old = (len(old.get("gallery", ())), len(old.get("cse", ())), len(old.get("grids", ())),
-                       len(old.get("linkcards", ())), len(old.get("gimages", ())))
-            sig_new = (len(cat.get("gallery", ())), len(cat.get("cse", ())), len(cat.get("grids", ())),
-                       len(cat.get("linkcards", ())), len(cat.get("gimages", ())))
+            changed = cat != self.assets
             self.assets = cat
-            if sig_new != sig_old:
+            if changed:
                 self._ver += 1
                 self.cv.notify_all()
 
@@ -2204,7 +2200,7 @@ def _base_image_id(u: str) -> str:
     '…-150x150.png', '…-603x600.png' all reduce to the same id, so the same leaked photo served in
     4 thumbnail sizes counts (and shows) ONCE. Normalized (no scheme/query/host-case)."""
     s = _norm_media(u)
-    return _SIZE_SUFFIX_RE.sub(r"\1", s) if ("-" in s and "x" in s) else s
+    return _SIZE_SUFFIX_RE.sub(r"\1", s) if "-" in s else s
 
 
 def _dedup_size_variants(urls: list) -> list:
@@ -2212,7 +2208,7 @@ def _dedup_size_variants(urls: list) -> list:
     photo, not the 100x100 thumbnail). Order-stable on first appearance of each base id."""
     def area(u):
         q0 = u.split("?", 1)[0]
-        if "-" not in q0 or "x" not in q0:
+        if "-" not in q0:
             return 1 << 30
         m = _SIZE_SUFFIX_RE.search(q0)
         if not m:
@@ -2434,9 +2430,9 @@ def make_handler(page_html: bytes):
     boot_assets_pre = b'<script id="__assets" type="application/json">'
     boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
     _assets_ser_lock = threading.Lock()
-    _assets_ser_cache = [None, b"{}", None]   # [id(assets), raw_bytes, gz_bytes]
+    _assets_ser_cache = [None, b"{}", None]   # [assets, raw_bytes, gz_bytes]
     _boot_lock = threading.Lock()
-    _boot_cache = {}   # (slug, seq, ver) -> (raw_bytes, gz_bytes)
+    _boot_cache = {}   # slug -> (init_json, assets, raw_bytes, gz_bytes)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2530,28 +2526,31 @@ def make_handler(page_html: bytes):
                     ver_box, assets_box = [], []
                     snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box)
                     ver = ver_box[0] if ver_box else 0
-                    key = (slug, snap["seq"], ver)
+                    snap["_ver"] = ver
+                    snap["elapsed"] = 0      # unread by the page; would defeat the cache
+                    assets_full = assets_box[0] if assets_box else {}
+                    has_assets = any(assets_full.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
+                    if has_assets:
+                        snap["assets_streamed"] = True
+                    else:
+                        snap["assets"] = {}
+                    init = _safe_inline_json(snap)
                     with _boot_lock:
-                        hit = _boot_cache.get(key)
-                    if hit is None:
-                        snap["_ver"] = ver
-                        assets_full = assets_box[0] if assets_box else {}
-                        has_assets = any(assets_full.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
+                        hit = _boot_cache.get(slug)
+                    if hit is None or hit[0] != init or hit[1] is not assets_full:
                         if has_assets:
                             # Stream lean snapshot before main <script> so counts/layout paint immediately,
                             # then stream heavy assets (incl. base64 gimages) right after in the same response.
-                            snap["assets_streamed"] = True
-                            raw = (boot_pre + _safe_inline_json(snap) + boot_mid
+                            raw = (boot_pre + init + boot_mid
                                    + boot_assets_pre + _safe_inline_json(assets_full) + boot_assets_post)
                         else:
-                            snap["assets"] = {}
-                            raw = boot_pre + _safe_inline_json(snap) + boot_mid + boot_tail_plain
-                        hit = (raw, gzip.compress(raw, compresslevel=5))
+                            raw = boot_pre + init + boot_mid + boot_tail_plain
+                        hit = (init, assets_full, raw, gzip.compress(raw, compresslevel=5))
                         with _boot_lock:
-                            if len(_boot_cache) >= 8:
+                            if slug not in _boot_cache and len(_boot_cache) >= 8:
                                 _boot_cache.clear()
-                            _boot_cache[key] = hit
-                    self._send(200, "text/html; charset=utf-8", hit[0], extra=set_cookie, pre_gz=hit[1])
+                            _boot_cache[slug] = hit
+                    self._send(200, "text/html; charset=utf-8", hit[2], extra=set_cookie, pre_gz=hit[3])
                 else:
                     self._send(200, "text/html; charset=utf-8", page_html, extra=set_cookie, pre_gz=page_html_gz)
             elif path.startswith("/s"):
@@ -2578,11 +2577,10 @@ def make_handler(page_html: bytes):
             elif path == "/api/assets":
                 sess = self._session()
                 obj = sess.hub.assets if sess else {}
-                oid = id(obj)
                 with _assets_ser_lock:
-                    if _assets_ser_cache[0] != oid:
+                    if _assets_ser_cache[0] is not obj:
                         raw = json.dumps(obj).encode("utf-8")
-                        _assets_ser_cache[:] = [oid, raw, gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None]
+                        _assets_ser_cache[:] = [obj, raw, gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None]
                     raw, gz = _assets_ser_cache[1], _assets_ser_cache[2]
                 self._send(200, "application/json", raw, pre_gz=gz)
             elif path == "/api/stream":
@@ -4469,8 +4467,11 @@ function addWallTile(t){
   t.onclick=()=>t.classList.toggle('show');
   const tiles=wall.querySelectorAll('.wtile');
   if(tiles.length>=WALL_MAX){
-    wall.replaceChild(t,tiles[_wallSlot%tiles.length]);
-    _wallSlot=(_wallSlot+1)%WALL_MAX;
+    // phone: the first 6 tiles fill the screen, so new ones land there and push the old one below the fold
+    const top=typeof matchMedia==='function'&&matchMedia('(max-width:720px)').matches?6:tiles.length,old=tiles[_wallSlot%top];
+    wall.replaceChild(t,old);
+    if(top<tiles.length)wall.replaceChild(old,tiles[top+_wallSlot%(tiles.length-top)]);
+    _wallSlot++;
   }else{
     wall.appendChild(t);
   }
@@ -5022,7 +5023,9 @@ function openStream(skipSeq,skipVer){                 // (re)bind the live repor
   es.addEventListener('assets',onAssets);
   es.addEventListener('batch',onBatch);
   es.addEventListener('done',()=>{$('livetx').textContent='DONE';});
-  es.onerror=()=>{$('statusbadge').textContent='● reconnecting…';};
+  let badge='';
+  es.onerror=()=>{const b=$('statusbadge');if(b.textContent!=='● reconnecting…')badge=b.textContent;b.textContent='● reconnecting…';};
+  es.onopen=()=>{const b=$('statusbadge');if(badge&&b.textContent==='● reconnecting…')b.textContent=badge;};
 }
 if(JOB)showShare();
 wireExport();

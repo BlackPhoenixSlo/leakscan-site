@@ -168,3 +168,35 @@ def test_report_html_streams_assets_tag_after_main_script(tmp_path):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_reopened_report_page_is_never_an_older_version(tmp_path):
+    """seq caps at the feed sample and ver restarts after eviction, so the boot page must be keyed on content."""
+    root = _setup_demo_root(tmp_path)
+    media = [f"https://site01.example/media/democreator-{i:04d}.jpg" for i in range(400)]
+    (root / "webscans" / "webscan_demo.crawl.json").write_text(
+        json.dumps([{"domain": "site01.example", "media": media, "pages": []}]), encoding="utf-8")
+    script = r"""
+import json, re, threading, urllib.request
+import live_stream_site as L
+srv = L.ThreadingHTTPServer(("127.0.0.1", 0), L.make_handler(L.PAGE.encode()))
+srv.daemon_threads = True
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{srv.server_port}"
+def packs():
+    html = urllib.request.urlopen(base + "/s/demoReport01", timeout=10).read().decode()
+    snap = json.loads(re.search(r'<script id="__init" type="application/json">(.*?)</script>', html, re.S).group(1))
+    return snap["seq"], len(snap["report"]["mega"])
+mega = "webscans/webscan_demo.mega.json"
+pack = open(mega).read()
+open(mega, "w").write("[]")
+first = packs()
+open(mega, "w").write(pack)
+with L.SESSIONS_LOCK:
+    L.SESSIONS.clear()
+second = packs()
+assert first == (240, 0) and second == (240, 1), (first, second)
+"""
+    r = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "HOME": str(root), "SCAN_ENABLED": "0"})
+    assert r.returncode == 0, r.stderr
