@@ -1132,6 +1132,7 @@ class Hub:
                        "domains": [], "by_domain": {}, "aliases": []}
         self._seen: set[str] = set()
         self._seen_norm: set[str] = set()   # normalized-URL dedup for the live wall (mirror/param dupes)
+        self._wall_keep_cache: dict = {}    # (dom, nth) -> [tokens, media_tuple, keep_list, start_idx]
         self._ver = 0
         self._asset_ver = 0
         self._rep_sig = None
@@ -2465,28 +2466,62 @@ def _stream_new_media(hub: Hub, prefix: str, cap: int = 90, per_domain: int = 4)
     cp = _newest_crawl(prefix)
     if not cp:
         return 0
-    tokens = _handle_tokens(prefix)
+    tokens = frozenset(_handle_tokens(prefix))
+    old, wcache = hub._wall_keep_cache, {}              # rebuilt each call: entries gone from the crawl are dropped
+    hub._wall_keep_cache = wcache
+    nth: dict = {}
     lanes = []
     for r in load_crawl(cp):
-        keep = _wall_keep_media(r, tokens)              # clean-parity: real leaks only, junk domains out
-        if not keep:
+        media = r.get("media") or ()
+        if not media:
+            continue
+        dom = r["domain"]
+        # not the list position: the crawler re-sorts its checkpoint by size every time a site finishes
+        ckey = (dom, nth.get(dom, 0))
+        nth[dom] = ckey[1] + 1
+        m_tup = tuple(media)
+        ent = old.get(ckey)
+        if ent is not None and ent[0] == tokens and ent[1] == m_tup:
+            keep, start_i = ent[2], ent[3]
+            wcache[ckey] = ent
+        else:
+            keep = _wall_keep_media(r, tokens)          # clean-parity: real leaks only, junk domains out
+            start_i = 0
+            wcache[ckey] = [tokens, m_tup, keep, 0]
+        if not keep or start_i >= len(keep):
             continue
         q = []
-        for u in keep:
+        seen_nk = set()
+        scan_i = start_i
+        while scan_i < len(keep):
+            u = keep[scan_i]
+            if u in hub._seen:
+                if not q:
+                    start_i = scan_i + 1
+                scan_i += 1
+                continue
             nk = _base_image_id(u)
-            if nk and nk not in hub._seen_norm and u not in hub._seen:
-                q.append(u)
+            if not nk or nk in hub._seen_norm or nk in seen_nk:
+                if not q:
+                    start_i = scan_i + 1
+                scan_i += 1
+                continue
+            seen_nk.add(nk)
+            q.append((u, nk))
+            scan_i += 1
+            if len(q) >= per_domain:
+                break
+        wcache[ckey][3] = start_i
         if q:
-            lanes.append([r["domain"], q, 0])           # [domain, queue, emitted-this-call]
+            lanes.append([dom, q, 0])                   # [domain, queue, emitted-this-call]
     batch = []
     seen_batch = set()
     n = i = 0
     while lanes and n < cap:
         lane = lanes[i % len(lanes)]
         dom, q = lane[0], lane[1]
-        u = q.pop(0)
-        nk = _base_image_id(u)
-        if nk and nk not in hub._seen_norm and u not in hub._seen and u not in seen_batch:
+        u, nk = q.pop(0)
+        if nk not in hub._seen_norm and u not in hub._seen and u not in seen_batch:
             hub._seen_norm.add(nk)
             seen_batch.add(u)
             batch.append((dom, u, kind_of(u)))
