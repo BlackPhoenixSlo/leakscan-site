@@ -239,8 +239,18 @@ def main():
         raise
     raw_out = args.raw or (args.out[:-len(".cse.json")] + ".cse.raw.json"
                            if args.out.endswith(".cse.json") else args.out + ".raw.json")
-    json.dump({"query": cse["query"], "google_total": cse["google_total"], "results": results},
-              open(raw_out, "w", encoding="utf-8"), ensure_ascii=False)
+    tmp_raw = f"{raw_out}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_raw, "w", encoding="utf-8") as fh:
+            json.dump({"query": cse["query"], "google_total": cse["google_total"], "results": results},
+                      fh, ensure_ascii=False)
+        os.replace(tmp_raw, raw_out)
+    except Exception:
+        try:
+            os.remove(tmp_raw)
+        except OSError:
+            pass
+        raise
     print(f"{args.out}: google_total={cse['google_total']} | {cse['n_sites']} sites | "
           f"{len(cse['images'])} thumbs | {len(cse['top_leaks'])} top results "
           f"({len(drop)} verified-empties honored) (+raw -> {raw_out})")

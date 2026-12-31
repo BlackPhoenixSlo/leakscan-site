@@ -241,11 +241,17 @@ def main():
                     scored[d] = (sc, u, raw)
         for d, (sc, u, raw) in scored.items():
             p = os.path.join(a.cache, re.sub(r"[^a-z0-9]+", "-", d)[:40] + ".jpg")
+            tmp_p = f"{p}.tmp.{os.getpid()}"
             try:
-                Image.open(io.BytesIO(raw)).convert("RGB").save(p, "JPEG", quality=82)
+                with open(tmp_p, "wb") as fh:
+                    Image.open(io.BytesIO(raw)).convert("RGB").save(fh, "JPEG", quality=82)
+                os.replace(tmp_p, p)
                 items.append((sc, p, d))
             except Exception:
-                pass
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
         print(f"crawl: kept 1 nudest image for {len(items)} sites")
 
     # 2) Google-collected — a hand-vetted keep-list wins; else auto-pick by skin fraction.

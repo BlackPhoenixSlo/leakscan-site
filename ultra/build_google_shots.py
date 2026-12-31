@@ -239,7 +239,18 @@ def web_page(query, total, rows):
 def shoot(pw_page, html_str, path, clip_h, clip_w=1040):
     pw_page.set_content(html_str, wait_until="networkidle")
     pw_page.wait_for_timeout(400)
-    pw_page.screenshot(path=path, clip={"x": 0, "y": 0, "width": clip_w, "height": clip_h})
+    png = pw_page.screenshot(clip={"x": 0, "y": 0, "width": clip_w, "height": clip_h}, type="png")
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(png)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def tiles_from_images_dir(images_dir, hosts=None, limit=15, min_bytes=15000, max_bytes=250000):
@@ -603,7 +614,17 @@ def main():
                          if str(r.get("local_path", "")).startswith("shots/")]
         except Exception:
             real_prev = []
-    json.dump(real_prev + shots, open(sj, "w"), ensure_ascii=False)
+    sj_tmp = f"{sj}.tmp.{os.getpid()}"
+    try:
+        with open(sj_tmp, "w", encoding="utf-8") as fh:
+            json.dump(real_prev + shots, fh, ensure_ascii=False)
+        os.replace(sj_tmp, sj)
+    except Exception:
+        try:
+            os.remove(sj_tmp)
+        except OSError:
+            pass
+        raise
     merged = f", merged with {len(real_prev)} real captures" if real_prev else ""
     pd_note = f", {pd_grids} per-domain" if pd_grids else ""
     print(f"wrote {len(shots)} google screenshot(s) -> {a.out_dir}/ (shots.json{merged}) "
