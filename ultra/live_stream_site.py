@@ -3408,7 +3408,7 @@ document.addEventListener('click',e=>{
 const odo={};
 function setNum(id,target){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur){el.textContent=fmt(target);return}
   odo[id]=target;const from=cur,t0=performance.now(),dur=800;
-  (function step(t){const k=Math.min(1,(t-t0)/dur);el.textContent=fmt(from+(target-from)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(performance.now());}
+  (function step(t){const k=Math.max(0,Math.min(1,(t-t0)/dur));el.textContent=fmt(from+(target-from)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(performance.now());}
 
 /* reveal + present + milestone */
 $('reveal').addEventListener('change',e=>document.body.classList.toggle('revealed',e.target.checked));
@@ -3899,7 +3899,7 @@ function loadDomainLinks(det){
   if(det._fetching){det._dirty=true;return;}
   clearTimeout(det._retryT);det._retryT=null;
   if(!ul.querySelector('a'))ul.innerHTML='<li class=mut data-status>loading…</li>';
-  det._fetching=true;det._dirty=false;
+  det._fetching=true;det._dirty=det._inv=false;
   fetch(api('/api/domain-links',{d:dom})).then(r=>{
     if(!r.ok)throw new Error('HTTP '+r.status);
     return r.json();
@@ -3907,7 +3907,7 @@ function loadDomainLinks(det){
     if(!j||!Array.isArray(j.links))throw new Error('bad payload');
     det._fetching=false;det._retryN=0;
     clearTimeout(det._retryT);det._retryT=null;
-    det.dataset.loaded=String(want);
+    det.dataset.loaded=det._inv?'':String(want);
     renderDomainLinks(ul,j.links);
     if(det._dirty){det._dirty=false;if(det.open&&det.dataset.loaded!==det.dataset.want)loadDomainLinks(det);}
   }).catch(()=>{
@@ -4312,7 +4312,7 @@ function applyReport(rep,byDomain){
   const phaseChanged=Boolean(prevPhase&&prevPhase!==rep.phase);
   const repChanged=Boolean(_lastRep&&(prevPhase!==rep.phase||prevTotal!==rep.total));
   _lastRep=rep;
-  if(repChanged){const w=$('groups');if(w)[...w.children].forEach(c=>{if(c.dataset)c.dataset.loaded='';});}
+  if(repChanged){const w=$('groups');if(w)[...w.children].forEach(c=>{if(c.dataset){c.dataset.loaded='';c._inv=true;}});}
   renderChips(rep);
   domCount={};rep.domains.forEach(d=>domCount[d.domain]=d.n);
   repPages=rep.pages||0;                              // kept for the chat context (no Pages card now)

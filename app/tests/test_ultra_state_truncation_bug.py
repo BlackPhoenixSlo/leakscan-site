@@ -383,3 +383,50 @@ if (!home.fetches.some(u => u.startsWith('/api/sessions'))) {
   process.exit(1);
 }
 """)
+
+
+def test_counter_never_goes_negative_when_first_frame_predates_start():
+    """rAF can hand step() a frame time older than performance.now(); the count must stay between old and new."""
+    _run_node(r"""
+const { ctx, byId } = boot('/s/whaleRep0001');
+const frames = [], shown = [];
+ctx.performance.now = () => 1000;
+ctx.requestAnimationFrame = fn => { frames.push(fn); return 0; };
+Object.defineProperty(byId.h_leaks, 'textContent', { set: v => shown.push(String(v)), get: () => shown[shown.length - 1] });
+ctx.setNum('h_leaks', 3000);
+[900, 990, 1400, 1800].forEach(t => { const f = frames.shift(); if (f) f(t); });
+if (shown.length < 5) { console.error('counter did not animate:', shown); process.exit(1); }
+if (shown.some(s => s.includes('-'))) { console.error('negative count painted:', shown); process.exit(1); }
+if (shown[shown.length - 1].replace(/\D/g, '') !== '3000') { console.error('wrong final count:', shown); process.exit(1); }
+""")
+
+
+def test_open_group_refetches_when_report_changes_during_request():
+    """A link answer requested before the final report must not stay in an open group (same count, other links)."""
+    _run_node(r"""
+const { ctx, byId } = boot('/s/whaleRep0001');
+const mk = pfx => Array.from({ length: 24 }, (_, k) => ({ url: `https://site02.example/${pfx}/${k}`, kind: 'image', bucket: 'LIKELY' }));
+const pending = [];
+ctx._fetchImpl = url => url.startsWith('/api/domain-links')
+  ? new Promise(res => pending.push(links => res({ ok: true, status: 200, json: () => Promise.resolve({ links }) })))
+  : Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+const rep = {
+  total: 24, likely: 24, possible: 0, pages: 0, direct_media: 24, domains: [{ domain: 'site02.example', n: 24 }],
+  aliases: ['janedoee'], phase: 'scanning', cse_sites: [], top_leaks: [], google_total: 0, handle: 'janedoee', quote: 250,
+};
+const settle = () => new Promise(r => setImmediate(r));
+let verified = false;
+process.on('beforeExit', () => { if (!verified) { console.error('async verification did not complete'); process.exit(1); } });
+(async () => {
+  ctx.applyReport(rep, { 'site02.example': mk('mid').slice(0, 4) });
+  const det = byId.groups.querySelector('details[data-dom="site02.example"]');
+  det.open = true; det.fire('toggle');
+  ctx.applyReport(Object.assign({}, rep, { phase: 'done' }), { 'site02.example': mk('final').slice(0, 4) });
+  pending.shift()(mk('mid')); await settle();
+  if (!pending.length) { console.error('no second request after the report changed'); process.exit(1); }
+  pending.shift()(mk('final')); await settle();
+  const hrefs = det._ulEl.querySelectorAll('a').map(a => a.href);
+  if (hrefs.length !== 24 || hrefs.some(u => !u.includes('/final/'))) { console.error('stale links kept:', hrefs.slice(0, 3)); process.exit(1); }
+  verified = true;
+})().catch(err => { console.error(err); process.exit(1); });
+""")
