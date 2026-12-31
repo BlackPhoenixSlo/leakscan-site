@@ -1112,13 +1112,16 @@ _REP_IDS = itertools.count(1)           # id() of a freed report is reused, so c
 class Hub:
     """Shared, thread-safe stream state. Producer appends; SSE consumers wait on the cond."""
 
+    _RECENT_CAP = 2000
+
     def __init__(self):
         self.cv = threading.Condition()
+        self.run_id = secrets.token_hex(4)  # per-hub token so restart / foreign Last-Event-IDs resend snapshot
         self.seq = 0
         self.total = 0                      # media leaks emitted
         self.pages = 0                      # page leaks emitted
         self.domains: dict[str, int] = {}   # domain -> media count
-        self.recent: list[dict] = []        # last N events for late joiners' feed
+        self.recent: list[dict] = []        # last N events for late joiners & Last-Event-ID resume
         self.started = time.time()
         self.mode = "?"
         self.source = ""
@@ -1130,28 +1133,39 @@ class Hub:
         self._seen: set[str] = set()
         self._seen_norm: set[str] = set()   # normalized-URL dedup for the live wall (mirror/param dupes)
         self._ver = 0
+        self._asset_ver = 0
         self._rep_sig = None
         self._rep_id = next(_REP_IDS)
 
     def emit(self, domain: str, url: str, kind: str, count: bool = True):
+        self.emit_many(((domain, url, kind),), count=count)
+
+    def emit_many(self, items, count: bool = True) -> int:
+        if not items:
+            return 0
+        emitted = 0
+        t_rel = round(time.time() - self.started, 2)
         with self.cv:
-            if url in self._seen:
-                return
-            self._seen.add(url)
-            self.seq += 1
-            if not count:                   # the published report already counts it
-                pass
-            elif kind == "page":
-                self.pages += 1
-            else:
-                self.total += 1
-                self.domains[domain] = self.domains.get(domain, 0) + 1
-            ev = {"seq": self.seq, "t": round(time.time() - self.started, 2),
-                  "domain": domain, "url": url, "kind": kind}
-            self.recent.append(ev)
-            if len(self.recent) > 200:
-                self.recent = self.recent[-200:]
-            self.cv.notify_all()
+            for domain, url, kind in items:
+                if url in self._seen:
+                    continue
+                self._seen.add(url)
+                self.seq += 1
+                if not count:                   # the published report already counts it
+                    pass
+                elif kind == "page":
+                    self.pages += 1
+                else:
+                    self.total += 1
+                    self.domains[domain] = self.domains.get(domain, 0) + 1
+                self.recent.append({"seq": self.seq, "t": t_rel,
+                                    "domain": domain, "url": url, "kind": kind})
+                emitted += 1
+            if emitted:
+                if len(self.recent) > self._RECENT_CAP:
+                    self.recent = self.recent[-self._RECENT_CAP:]
+                self.cv.notify_all()
+        return emitted
 
     def seed_seen(self, urls):
         """Mark URLs as already-seen WITHOUT emitting — used to baseline a file that already
@@ -1182,8 +1196,8 @@ class Hub:
                 ev = {"seq": self.seq, "domain": it["domain"], "url": it["url"],
                       "kind": it["kind"], "bucket": it.get("bucket", "")}
                 self.recent.append(ev)
-            if len(self.recent) > 200:
-                self.recent = self.recent[-200:]
+            if len(self.recent) > self._RECENT_CAP:
+                self.recent = self.recent[-self._RECENT_CAP:]
             sig = (rep.get("total"), rep.get("likely"), rep.get("possible"), rep.get("phase"),
                    len(rep.get("domains") or ()), len(rep.get("cse_sites") or ()),
                    len(rep.get("top_leaks") or ()), len(rep.get("mega") or ()))
@@ -1201,6 +1215,7 @@ class Hub:
             self.assets = cat
             if changed:
                 self._ver += 1
+                self._asset_ver += 1
                 self.cv.notify_all()
 
     def set_status(self, s: str):
@@ -2463,15 +2478,18 @@ def _stream_new_media(hub: Hub, prefix: str, cap: int = 90, per_domain: int = 4)
                 q.append(u)
         if q:
             lanes.append([r["domain"], q, 0])           # [domain, queue, emitted-this-call]
+    batch = []
+    seen_batch = set()
     n = i = 0
     while lanes and n < cap:
         lane = lanes[i % len(lanes)]
         dom, q = lane[0], lane[1]
         u = q.pop(0)
         nk = _base_image_id(u)
-        if nk and nk not in hub._seen_norm and u not in hub._seen:
+        if nk and nk not in hub._seen_norm and u not in hub._seen and u not in seen_batch:
             hub._seen_norm.add(nk)
-            hub.emit(dom, u, kind_of(u), count=False)
+            seen_batch.add(u)
+            batch.append((dom, u, kind_of(u)))
             n += 1
             lane[2] += 1
         # drop the lane when its queue is empty OR it has hit the per-domain cap for this call
@@ -2479,7 +2497,7 @@ def _stream_new_media(hub: Hub, prefix: str, cap: int = 90, per_domain: int = 4)
             lanes.pop(i % len(lanes))
         else:
             i += 1
-    return n
+    return hub.emit_many(batch, count=False) if batch else 0
 
 
 def producer_session(sess, poll: float = 1.5):
@@ -3143,6 +3161,159 @@ def make_handler(page_html: bytes):
     _domlinks_cache: "collections.OrderedDict" = collections.OrderedDict()
     _boot_lock = threading.Lock()
     _boot_cache = {}   # slug -> (init_json, assets, raw_bytes, gz_bytes)
+    _sse_cache_lock = threading.Lock()
+    _sse_state_cache: "collections.OrderedDict" = collections.OrderedDict()
+    _sse_batch_cache: "collections.OrderedDict" = collections.OrderedDict()
+    _sse_snap_cache: "collections.OrderedDict" = collections.OrderedDict()
+    _sse_slug_locks: "collections.OrderedDict" = collections.OrderedDict()
+
+    def _slug_lock(slug: str) -> threading.Lock:
+        with _sse_cache_lock:
+            lk = _sse_slug_locks.get(slug)
+            if lk is None:
+                lk = threading.Lock()
+                _sse_slug_locks[slug] = lk
+                while len(_sse_slug_locks) > 64:
+                    _sse_slug_locks.popitem(last=False)
+            else:
+                _sse_slug_locks.move_to_end(slug)
+            return lk
+
+    def _sse_sigs(sess):
+        hub, sc = sess.hub, sess.scan
+        with hub.cv:
+            h_sig = (hub.seq, hub._ver, hub._asset_ver, hub.status, hub.done, hub._rep_id)
+        with sc.cv:
+            sc_sig = (sc.seq, sc.handle, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
+        return h_sig, sc_sig, sc_sig[6]
+
+    def _get_sse_state_bytes(sess, inc_cmd: bool) -> bytes:
+        h_sig, sc_sig, _ = _sse_sigs(sess)
+        ckey = (sess.slug, sess.hub.run_id, h_sig, sc_sig, inc_cmd)
+        with _sse_cache_lock:
+            hit = _sse_state_cache.get(ckey)
+            if hit is not None:
+                _sse_state_cache.move_to_end(ckey)
+                return hit
+        with _slug_lock(sess.slug):
+            h_sig, sc_sig, _ = _sse_sigs(sess)
+            ckey = (sess.slug, sess.hub.run_id, h_sig, sc_sig, inc_cmd)
+            with _sse_cache_lock:
+                hit = _sse_state_cache.get(ckey)
+                if hit is not None:
+                    _sse_state_cache.move_to_end(ckey)
+                    return hit
+            raw = json.dumps(
+                sess.snapshot(slim=True, for_batch=True, include_cmd=inc_cmd),
+                separators=(",", ":"),
+            ).encode("utf-8")
+            with _sse_cache_lock:
+                _sse_state_cache[ckey] = raw
+                _sse_state_cache.move_to_end(ckey)
+                while len(_sse_state_cache) > 32:
+                    _sse_state_cache.popitem(last=False)
+            return raw
+
+    def _get_sse_snap_bundle(sess):
+        h_sig, sc_sig, _ = _sse_sigs(sess)
+        run = sess.hub.run_id
+        ckey = (sess.slug, run, h_sig, sc_sig)
+        with _sse_cache_lock:
+            hit = _sse_snap_cache.get(ckey)
+            if hit is not None:
+                _sse_snap_cache.move_to_end(ckey)
+                return hit
+        with _slug_lock(sess.slug):
+            h_sig, sc_sig, _ = _sse_sigs(sess)
+            ckey = (sess.slug, run, h_sig, sc_sig)
+            with _sse_cache_lock:
+                hit = _sse_snap_cache.get(ckey)
+                if hit is not None:
+                    _sse_snap_cache.move_to_end(ckey)
+                    return hit
+            ver_box, assets_box = [], []
+            snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box, slim=True)
+            snap["assets_streamed"] = True
+            s_seq = snap["seq"]
+            s_ver = ver_box[0] if ver_box else 0
+            ev_id = f"{run}:{s_seq}:{s_ver}".encode("ascii")
+            snap_frame = (
+                b"event: snapshot\nid: " + ev_id + b"\ndata: "
+                + json.dumps(snap, separators=(",", ":")).encode("utf-8") + b"\n\n"
+            )
+            assets_init = assets_box[0] if assets_box else {}
+            has_assets = any(assets_init.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
+            assets_frame = (
+                b"event: assets\nid: " + ev_id + b"\ndata: "
+                + (json.dumps(assets_init, separators=(",", ":")).encode("utf-8") if has_assets else b"{}")
+                + b"\n\n"
+            )
+            bundle = (snap_frame, assets_frame, s_seq, s_ver, (snap.get("scan") or {}).get("cmd", ""))
+            with _sse_cache_lock:
+                _sse_snap_cache[ckey] = bundle
+                _sse_snap_cache.move_to_end(ckey)
+                while len(_sse_snap_cache) > 8:
+                    _sse_snap_cache.popitem(last=False)
+            return bundle
+
+    def _get_sse_batch_frame(sess, start_seq: int, evs: list, cur_seq: int, cur_ver: int, inc_cmd: bool) -> bytes:
+        h_sig, sc_sig, _ = _sse_sigs(sess)
+        run = sess.hub.run_id
+        ckey = (sess.slug, run, start_seq, cur_seq, cur_ver, h_sig, sc_sig, inc_cmd)
+        with _sse_cache_lock:
+            hit = _sse_batch_cache.get(ckey)
+            if hit is not None:
+                _sse_batch_cache.move_to_end(ckey)
+                return hit
+        with _slug_lock(sess.slug):
+            h_sig, sc_sig, _ = _sse_sigs(sess)
+            ckey = (sess.slug, run, start_seq, cur_seq, cur_ver, h_sig, sc_sig, inc_cmd)
+            with _sse_cache_lock:
+                hit = _sse_batch_cache.get(ckey)
+                if hit is not None:
+                    _sse_batch_cache.move_to_end(ckey)
+                    return hit
+            st_key = (sess.slug, run, h_sig, sc_sig, inc_cmd)
+            with _sse_cache_lock:
+                st_raw = _sse_state_cache.get(st_key)
+                if st_raw is not None:
+                    _sse_state_cache.move_to_end(st_key)
+            if st_raw is None:
+                st_raw = json.dumps(
+                    sess.snapshot(slim=True, for_batch=True, include_cmd=inc_cmd),
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                with _sse_cache_lock:
+                    _sse_state_cache[st_key] = st_raw
+                    _sse_state_cache.move_to_end(st_key)
+                    while len(_sse_state_cache) > 32:
+                        _sse_state_cache.popitem(last=False)
+            evs_raw = json.dumps(evs, separators=(",", ":")).encode("utf-8")
+            frame = (
+                f"event: batch\nid: {run}:{cur_seq}:{cur_ver}\ndata: ".encode("ascii")
+                + b'{"events":' + evs_raw + b',"state":' + st_raw + b"}\n\n"
+            )
+            with _sse_cache_lock:
+                _sse_batch_cache[ckey] = frame
+                _sse_batch_cache.move_to_end(ckey)
+                while len(_sse_batch_cache) > 32:
+                    _sse_batch_cache.popitem(last=False)
+            return frame
+
+    def _send_batch_chunks(send_sse, sess, start_seq: int, evs: list, cur_seq: int, cur_ver: int, inc_cmd: bool):
+        if len(evs) <= 200:
+            send_sse(_get_sse_batch_frame(sess, start_seq, evs, cur_seq, cur_ver, inc_cmd))
+            return
+        run = sess.hub.run_id
+        st_raw = _get_sse_state_bytes(sess, inc_cmd)
+        for off in range(0, len(evs), 200):
+            chunk = evs[off:off + 200]
+            end_seq = cur_seq if (off + 200 >= len(evs)) else chunk[-1]["seq"]
+            evs_raw = json.dumps(chunk, separators=(",", ":")).encode("utf-8")
+            send_sse(
+                f"event: batch\nid: {run}:{end_seq}:{cur_ver}\ndata: ".encode("ascii")
+                + b'{"events":' + evs_raw + b',"state":' + st_raw + b"}\n\n"
+            )
 
     def _pack_json_cached(obj):
         raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -3757,30 +3928,40 @@ def make_handler(page_html: bytes):
                     after_ver = int((q.get("after_ver") or ["-1"])[0])
                 except ValueError:
                     after_seq = after_ver = -1
-                with hub.cv:
-                    cur_seq, cur_ver = hub.seq, hub._ver
+                run = hub.run_id
+                leid = (self.headers.get("Last-Event-ID") or "").strip()
+                resumed = False
                 last_cmd = ""
-                if skip_snap and cur_seq == after_seq and cur_ver == after_ver:
-                    send_sse(b": ok\n\n")
-                    last, last_ver = cur_seq, cur_ver
-                    last_cmd = sess.scan.cmd
-                else:
-                    # 1) hand the late joiner the lean count/report snapshot first so the UI paints
-                    #    immediately, then stream the embedded asset catalog as a second event
-                    ver_box = []
-                    assets_box = []
-                    snap = sess.snapshot(_ver_out=ver_box, _assets_out=assets_box, slim=True)
-                    snap["assets_streamed"] = True
-                    send_sse(b"event: snapshot\ndata: "
-                             + json.dumps(snap, separators=(",", ":")).encode("utf-8") + b"\n\n")
-                    assets_init = assets_box[0] if assets_box else {}
-                    has_assets = any(assets_init.get(k) for k in ("gallery", "cse", "grids", "linkcards", "gimages"))
-                    send_sse(b"event: assets\ndata: "
-                             + (json.dumps(assets_init, separators=(",", ":")).encode("utf-8") if has_assets else b"{}")
-                             + b"\n\n")
-                    last = snap["seq"]
-                    last_ver = ver_box[0] if ver_box else 0
-                    last_cmd = (snap.get("scan") or {}).get("cmd", "")
+                if leid:
+                    # Check Last-Event-ID before skip_snap so a server restart always resends snapshot
+                    m = re.fullmatch(run + r":([0-9]{1,9}):([0-9]{1,9})", leid)
+                    if m:
+                        req_seq, req_ver = int(m[1]), int(m[2])
+                        with hub.cv:
+                            cur_seq, cur_ver = hub.seq, hub._ver
+                            in_ring = (
+                                req_seq <= cur_seq and req_ver <= cur_ver
+                                and (req_seq == cur_seq or (hub.recent and hub.recent[0]["seq"] <= req_seq + 1))
+                            )
+                            missed = [e for e in hub.recent if e["seq"] > req_seq] if in_ring else None
+                        if in_ring:
+                            last_cmd = sess.scan.cmd
+                            _send_batch_chunks(send_sse, sess, req_seq, missed, cur_seq, cur_ver, inc_cmd=True)
+                            last, last_ver = cur_seq, cur_ver
+                            resumed = True
+                elif skip_snap:
+                    with hub.cv:
+                        cur_seq, cur_ver = hub.seq, hub._ver
+                    if cur_seq == after_seq and cur_ver == after_ver:
+                        send_sse(b": ok\n\n" + f"event: sync\nid: {run}:{cur_seq}:{cur_ver}\ndata: {{}}\n\n".encode("ascii"))
+                        last, last_ver = cur_seq, cur_ver
+                        last_cmd = sess.scan.cmd
+                        resumed = True
+                if not resumed:
+                    # 1) hand the late joiner / restarted client the lean snapshot + assets once (cached across joiners)
+                    snap_frame, assets_frame, last, last_ver, last_cmd = _get_sse_snap_bundle(sess)
+                    send_sse(snap_frame)
+                    send_sse(assets_frame)
                 # 2) stream deltas; heartbeat keeps proxies from closing an idle connection
                 while True:
                     new, cur, cur_ver, done = hub.wait_after_state(last, last_ver, timeout=10)
@@ -3794,15 +3975,12 @@ def make_handler(page_html: bytes):
                         inc_cmd = cur_cmd != last_cmd
                         if inc_cmd:
                             last_cmd = cur_cmd
-                        payload = {"events": new[-60:],
-                                   "state": sess.snapshot(slim=True, for_batch=True, include_cmd=inc_cmd)}
-                        send_sse(b"event: batch\ndata: "
-                                 + json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n\n")
+                        _send_batch_chunks(send_sse, sess, last, new, cur, cur_ver, inc_cmd=inc_cmd)
                         last, last_ver = cur, cur_ver
                     else:
                         send_sse(b": ping\n\n")
                     if done and last >= cur:
-                        send_sse(b"event: done\ndata: {}\n\n")
+                        send_sse(f"event: done\nid: {run}:{cur}:{cur_ver}\ndata: {{}}\n\n".encode("ascii"))
                         if comp is not None:
                             self.wfile.write(comp.flush(zlib.Z_FINISH))
                             self.wfile.flush()
