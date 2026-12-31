@@ -961,6 +961,22 @@ def _blocked_media_host(host: str) -> bool:
     return False
 
 
+def _open_media(req, timeout: float):
+    """urlopen that applies the SSRF guard to every redirect hop, not only the first URL."""
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urlparse
+
+    class Guard(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, r, fp, code, msg, headers, newurl):
+            u = urlparse(newurl)
+            if u.scheme not in ("http", "https") or _blocked_media_host(u.hostname or ""):
+                raise urllib.error.HTTPError(newurl, 403, "blocked redirect target", headers, fp)
+            return super().redirect_request(r, fp, code, msg, headers, newurl)
+
+    return urllib.request.build_opener(Guard).open(req, timeout=timeout)
+
+
 def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
     """Fetch a remote image → (content_type, bytes), or (None, None) on any failure. Cached."""
     if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
@@ -981,7 +997,7 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         req = urllib.request.Request(url, headers={
             "User-Agent": _MEDIA_UA, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
             "Referer": "https://www.google.com/"})
-        with urllib.request.urlopen(req, timeout=8) as r:
+        with _open_media(req, timeout=8) as r:
             ctype = (r.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
             data = r.read(_MEDIA_MAX_BYTES + 1)
         if len(data) <= _MEDIA_MAX_BYTES and (not ctype or ctype.startswith("image/")):
