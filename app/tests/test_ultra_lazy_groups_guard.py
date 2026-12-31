@@ -601,6 +601,7 @@ Promise.resolve().then(() => Promise.resolve()).then(() => {
     if (!ev.imgsrc) ctx.feedSiteShot({ src: '/media?u=' + encodeURIComponent(ev.url), host: ev.domain, page: ev.url });
   });
   ctx.renderSiteShotGrids();
+  flushTimers(0);
   const panels = byId.siteshotgrids.querySelectorAll('.gspanel[data-host]').length;
   if (panels !== 18) {
     console.error('expected 18 per-domain site panels, got', panels);
