@@ -483,13 +483,20 @@ def _write_real_aliases(prefix: str, names) -> None:
     clean = list(dict.fromkeys(n.strip() for n in (names or []) if n and n.strip()))
     if not clean:
         return
+    tmp = ""
     try:
         path = _real_aliases_path(prefix)
         os.makedirs(os.path.dirname(path) or HERE, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        tmp = f"{path}.tmp.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
             fh.write("\n".join(clean) + "\n")
+        os.replace(tmp, path)
     except OSError:
-        pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def _real_aliases_for(prefix: str) -> list:
@@ -768,7 +775,7 @@ def asset_bytes(full: str, ext: str, width: int):
         res = ("image/jpeg", buf.getvalue())
     except Exception:
         with open(full, "rb") as fh:
-            res = (CTYPE.get(ext, "application/octet-stream"), fh.read())
+            return CTYPE.get(ext, "application/octet-stream"), fh.read()
     with _thumb_lock:
         _thumb_cache[key] = res
     return res
@@ -879,11 +886,12 @@ def load_crawl(path: str):
         if hit and hit[0] == mt:
             return hit[1]
     try:
-        d = json.load(open(path, encoding="utf-8"))
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
     except Exception:
-        return []
+        return hit[1] if hit else []
     if not isinstance(d, list):
-        return []
+        return hit[1] if hit else []
     out = []
     for r in d:
         if not isinstance(r, dict):
@@ -1516,6 +1524,7 @@ class ScanJob:
                 self.phase = "done"
                 self.cv.notify_all()
             _sh.rmtree(tmp, ignore_errors=True)
+            _cleanup_scan_tmps(prefix)
             if on_release:
                 try:
                     on_release()
@@ -1590,13 +1599,21 @@ SESSIONS_LOCK = threading.Lock()
 
 
 def _persist_session(sess):
+    tmp = ""
     try:
         os.makedirs(SESS_DIR, exist_ok=True)
-        with open(os.path.join(SESS_DIR, sess.slug + ".json"), "w", encoding="utf-8") as fh:
+        path = os.path.join(SESS_DIR, sess.slug + ".json")
+        tmp = f"{path}.tmp.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"slug": sess.slug, "handle": sess.handle, "aliases": sess.aliases,
                        "prefix": sess.prefix, "created": sess.created}, fh)
+        os.replace(tmp, path)
     except Exception:
-        pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def _load_session_sidecar(slug):
@@ -1898,6 +1915,29 @@ def _feed_sample(rep: dict, cap: int = 240):
 
 
 import glob as _glob
+
+
+def _cleanup_scan_tmps(prefix: str):
+    """Remove leftover *.tmp.* scratch files if a step was killed mid-write."""
+    if not prefix:
+        return
+    base = os.path.basename(prefix)
+    patterns = (
+        os.path.join(HERE, f"{prefix}*.tmp.*"),
+        os.path.join(HERE, f"{prefix}_gallery_imgs", "*.tmp.*"),
+        os.path.join(HERE, f"{prefix}_images", "*.tmp.*"),
+        os.path.join(HERE, f"{prefix}_images_cse", "*.tmp.*"),
+        os.path.join(HERE, "exports", f"{prefix}_latest", "*.tmp.*"),
+        os.path.join(HERE, "campaigns", base, "*.tmp.*"),
+        os.path.join(HERE, "campaigns", base, f"{base}_gallery_imgs", "*.tmp.*"),
+        os.path.join(HERE, "campaigns", base, f"{base}_images", "*.tmp.*"),
+    )
+    for pat in patterns:
+        for p in _glob.glob(pat):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 def _wipe_webscan_scratch(prefix: str):

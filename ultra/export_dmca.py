@@ -221,13 +221,33 @@ def main():
         # this base's chunk files first so the export always reflects exactly this run.
         for stale in glob.glob(os.path.join(stamp_dir, f"{base}_part*.txt")):
             os.remove(stale)
-        with open(os.path.join(stamp_dir, base + ".txt"), "w", encoding="utf-8") as fh:
-            fh.write("\n".join(urls) + ("\n" if urls else ""))
+        base_path = os.path.join(stamp_dir, base + ".txt")
+        base_tmp = f"{base_path}.tmp.{os.getpid()}"
+        try:
+            with open(base_tmp, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(urls) + ("\n" if urls else ""))
+            os.replace(base_tmp, base_path)
+        except Exception:
+            try:
+                os.remove(base_tmp)
+            except OSError:
+                pass
+            raise
         if len(urls) > CHUNK:
             for i in range(0, len(urls), CHUNK):
                 part = urls[i:i + CHUNK]
-                with open(os.path.join(stamp_dir, f"{base}_part{i//CHUNK+1}.txt"), "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(part) + "\n")
+                part_path = os.path.join(stamp_dir, f"{base}_part{i//CHUNK+1}.txt")
+                part_tmp = f"{part_path}.tmp.{os.getpid()}"
+                try:
+                    with open(part_tmp, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(part) + "\n")
+                    os.replace(part_tmp, part_path)
+                except Exception:
+                    try:
+                        os.remove(part_tmp)
+                    except OSError:
+                        pass
+                    raise
         return urls
 
     likely_urls = write_chunked("live_for_dmca_form", [r["url"] for r in likely.values()])
@@ -235,9 +255,19 @@ def main():
     media_urls = write_chunked("direct_media_urls", [r["url"] for r in media.values()])
 
     # machine-readable sidecar (one json record per line) for the later download step
-    with open(os.path.join(stamp_dir, "metadata.jsonl"), "w", encoding="utf-8") as fh:
-        for r in list(likely.values()) + list(possible.values()):
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    meta_path = os.path.join(stamp_dir, "metadata.jsonl")
+    meta_tmp = f"{meta_path}.tmp.{os.getpid()}"
+    try:
+        with open(meta_tmp, "w", encoding="utf-8") as fh:
+            for r in list(likely.values()) + list(possible.values()):
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(meta_tmp, meta_path)
+    except Exception:
+        try:
+            os.remove(meta_tmp)
+        except OSError:
+            pass
+        raise
 
     # human-readable EXPORT.txt grouped by registrable domain
     def grouped(records):

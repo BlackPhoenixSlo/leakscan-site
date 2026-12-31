@@ -201,7 +201,17 @@ def main():
         r["media"], r["media_pairs"] = media, pairs
         kept += len(r["pages"]) + len(media)
 
-    json.dump(data, open(args.dst, "w", encoding="utf-8"))
+    tmp_dst = f"{args.dst}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_dst, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp_dst, args.dst)
+    except Exception:
+        try:
+            os.remove(tmp_dst)
+        except OSError:
+            pass
+        raise
     print(f"clean_crawl: kept {kept}, dropped {dropped} "
           f"(trap/aggregator/theme + {catchall_drop} catch-all media "
           f"+ {block_drop} fake-aggregator) + {prov_kept} provenance-recovered on keep-file -> {args.dst}")

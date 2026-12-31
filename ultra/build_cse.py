@@ -95,11 +95,18 @@ def build(name, tokens, max_calls=15, img_limit=40, top_n=12, drop=None, image_c
     def _write_early(tag):
         if not early_out:
             return
+        tmp = f"{early_out}.tmp.{os.getpid()}"
         try:
-            json.dump(_snap(), open(early_out, "w", encoding="utf-8"), ensure_ascii=False)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(_snap(), fh, ensure_ascii=False)
+            os.replace(tmp, early_out)
             print(f"  [cse] {tag}: {len(img_meta)} thumb(s) live -> {os.path.basename(early_out)}",
                   file=sys.stderr)
         except Exception as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             print(f"  [cse] {tag} skipped: {e}", file=sys.stderr)
 
     def _keep_uri(uri, r):
@@ -219,11 +226,31 @@ def main():
     # sooner (the live wall seeds from them); this final dump then overwrites with the complete set.
     cse, results = build(args.name, tokens, max_calls=args.max_calls, drop=drop,
                          image_calls=args.image_calls, early_out=args.out)
-    json.dump(cse, open(args.out, "w", encoding="utf-8"), ensure_ascii=False)
+    tmp_out = f"{args.out}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_out, "w", encoding="utf-8") as fh:
+            json.dump(cse, fh, ensure_ascii=False)
+        os.replace(tmp_out, args.out)
+    except Exception:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        raise
     raw_out = args.raw or (args.out[:-len(".cse.json")] + ".cse.raw.json"
                            if args.out.endswith(".cse.json") else args.out + ".raw.json")
-    json.dump({"query": cse["query"], "google_total": cse["google_total"], "results": results},
-              open(raw_out, "w", encoding="utf-8"), ensure_ascii=False)
+    tmp_raw = f"{raw_out}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_raw, "w", encoding="utf-8") as fh:
+            json.dump({"query": cse["query"], "google_total": cse["google_total"], "results": results},
+                      fh, ensure_ascii=False)
+        os.replace(tmp_raw, raw_out)
+    except Exception:
+        try:
+            os.remove(tmp_raw)
+        except OSError:
+            pass
+        raise
     print(f"{args.out}: google_total={cse['google_total']} | {cse['n_sites']} sites | "
           f"{len(cse['images'])} thumbs | {len(cse['top_leaks'])} top results "
           f"({len(drop)} verified-empties honored) (+raw -> {raw_out})")

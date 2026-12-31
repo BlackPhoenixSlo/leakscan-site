@@ -722,6 +722,20 @@ def crawl_domain(domain, info, aliases, args):
     return out
 
 
+def _write_json_atomic(path, obj, **dump_kw):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, **dump_kw)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def main():
     p = argparse.ArgumentParser(description="Deep crawl: search->real slugs->paginate/enumerate->media.")
     p.add_argument("names", nargs="*")
@@ -898,8 +912,12 @@ def main():
                 # longer holds them back. Barren completions still throttle to every 3rd (nothing new).
                 if r.get("media") or r.get("pages") or done % 3 == 0 or done == len(futs):
                     try:
-                        json.dump(sorted(out + list(remaining.values()), key=lambda x: -len(x["media"])),
-                                  open(f"{args.out}.json", "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+                        _write_json_atomic(
+                            f"{args.out}.json",
+                            sorted(out + list(remaining.values()), key=lambda x: -len(x["media"])),
+                            indent=2,
+                            ensure_ascii=False,
+                        )
                     except Exception:
                         pass
         print("", file=sys.stderr)
@@ -941,7 +959,7 @@ def main():
             results = retry
 
     results.sort(key=lambda r: -len(r["media"]))
-    json.dump(results, open(f"{args.out}.json", "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    _write_json_atomic(f"{args.out}.json", results, indent=2, ensure_ascii=False)
     all_slugs = sorted({f"{r['domain']}:{s}" for r in results for s in r["slugs"]})
     all_pages = sorted({u for r in results for u in r["pages"]})
     all_media = sorted({u for r in results for u in r["media"]})

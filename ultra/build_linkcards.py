@@ -138,20 +138,39 @@ def main():
             rows = ([lead] + [h for h in hits if h is not lead])[: max(1, a.rows)]
             html_str = card_html(chrome_url, a.name, rows)
             out = os.path.join(a.out_dir, f"linkcard_{i + 1}.png")
+            tmp_png = f"{out}.tmp.{os.getpid()}"
             pg.set_content(html_str, wait_until="networkidle")
             pg.wait_for_timeout(250)
-            pg.screenshot(path=out, full_page=True)
+            png = pg.screenshot(full_page=True, type="png")
+            try:
+                with open(tmp_png, "wb") as fh:
+                    fh.write(png)
+                os.replace(tmp_png, out)
+            except Exception:
+                try:
+                    os.remove(tmp_png)
+                except OSError:
+                    pass
+                raise
             written.append(out)
             print(f"[linkcards] wrote {out}  ({host(lead['url'])} + {len(rows)} links)")
         b.close()
 
     # a tiny manifest so callers can label the lead domain without re-parsing the PNG
+    lc_tmp = ""
     try:
-        json.dump([{"png": os.path.basename(w), "domain": host(hits[j]["url"]),
-                    "url": hits[j]["url"]} for j, w in enumerate(written)],
-                  open(os.path.join(a.out_dir, "linkcards.json"), "w"), indent=2)
+        lc_path = os.path.join(a.out_dir, "linkcards.json")
+        lc_tmp = f"{lc_path}.tmp.{os.getpid()}"
+        with open(lc_tmp, "w", encoding="utf-8") as fh:
+            json.dump([{"png": os.path.basename(w), "domain": host(hits[j]["url"]),
+                        "url": hits[j]["url"]} for j, w in enumerate(written)], fh, indent=2)
+        os.replace(lc_tmp, lc_path)
     except Exception:
-        pass
+        if lc_tmp:
+            try:
+                os.remove(lc_tmp)
+            except OSError:
+                pass
     print(f"[linkcards] {len(written)} card(s) -> {a.out_dir}/")
 
 

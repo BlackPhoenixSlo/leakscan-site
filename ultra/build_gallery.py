@@ -241,11 +241,17 @@ def main():
                     scored[d] = (sc, u, raw)
         for d, (sc, u, raw) in scored.items():
             p = os.path.join(a.cache, re.sub(r"[^a-z0-9]+", "-", d)[:40] + ".jpg")
+            tmp_p = f"{p}.tmp.{os.getpid()}"
             try:
-                Image.open(io.BytesIO(raw)).convert("RGB").save(p, "JPEG", quality=82)
+                with open(tmp_p, "wb") as fh:
+                    Image.open(io.BytesIO(raw)).convert("RGB").save(fh, "JPEG", quality=82)
+                os.replace(tmp_p, p)
                 items.append((sc, p, d))
             except Exception:
-                pass
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
         print(f"crawl: kept 1 nudest image for {len(items)} sites")
 
     # 2) Google-collected — a hand-vetted keep-list wins; else auto-pick by skin fraction.
@@ -289,7 +295,17 @@ def main():
         if len(gallery) >= a.max:
             break
     lines = [f"{p}|{d}" for _, p, d in gallery]
-    open(a.out, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    tmp_out = f"{a.out}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_out, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.replace(tmp_out, a.out)
+    except Exception:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        raise
     n_g = sum(1 for _, _, d in gallery if not d)
     print(f"wrote {a.out}: {len(gallery)} images ({len(gallery)-n_g} crawl-site, {n_g} Google), "
           f"nude-first (top skin: {', '.join(f'{min(s, 1.0):.0%}' for s, _, _ in gallery[:6])})")
