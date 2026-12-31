@@ -281,3 +281,69 @@ def test_sidecar_cache_zero_reopens_and_wall_cache_cleared(tmp_path, monkeypatch
     sess.hub._wall_keep_cache["https://cdn1.example/a.jpg"] = True
     L._finalize_session(sess)
     assert sess.hub._wall_keep_cache == {}
+
+
+def _tmp_app(L, tmp_path, monkeypatch, cap=2):
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    monkeypatch.setattr(L, "SESS_DIR", str(tmp_path / ".live_sessions"))
+    monkeypatch.setattr(L, "SESSIONS", {})
+    monkeypatch.setattr(L, "_EVICTED", collections.OrderedDict())
+    monkeypatch.setattr(L, "MAX_INMEM_SESSIONS", cap)
+    monkeypatch.setattr(L, "_find_mega", lambda *a, **k: None)
+
+
+def test_eviction_keeps_list_counts_order_console_and_empty_links(tmp_path, monkeypatch):
+    L = _load_ultra()
+    _tmp_app(L, tmp_path, monkeypatch)
+    slugs = [_seed_done_report(tmp_path, i)[0] for i in range(1, 9)]
+    order = [x["slug"] for x in L._sessions_list()]
+    first = L.session_get(slugs[0])
+    first.scan.prefix, first.scan.status, first.scan.rc, first.scan.phase = first.prefix, "complete ✓", 0, "done"
+    first.scan._log("scan line")
+    empty = L.LiveSession("emptyScan001", handle="janedoee")
+    empty.last_used = 1.0 + time.time() - 60
+    L.SESSIONS[empty.slug] = empty
+    state = first.snapshot()["scan"]
+    total = first.hub.total
+    for s in slugs[1:]:
+        L.session_get(s)
+    assert slugs[0] not in L.SESSIONS and len(L.SESSIONS) == 3
+    assert L.session_get(empty.slug) is empty, "a scan without results has no files: its link must stay"
+    rows = [x for x in L._sessions_list() if x["slug"] != empty.slug]
+    assert [x["slug"] for x in rows] == order
+    assert total > 0 and all(x["total"] for x in rows)
+    again = L.session_get(slugs[0])
+    assert again is not first and again.snapshot()["scan"] == state and again.hub.total == total
+    assert L._delete_session(slugs[1])[0] and slugs[1] not in L._EVICTED
+
+
+def test_slow_reader_gets_the_whole_answer(tmp_path, monkeypatch):
+    L = _load_ultra()
+    _tmp_app(L, tmp_path, monkeypatch)
+    slug, pfx = _seed_done_report(tmp_path, 1)
+    urls = [f"https://cdn.example/janedoee/{i:06d}.jpg" for i in range(20000)]
+    (tmp_path / f"{pfx}.crawl.json").write_text(json.dumps([{"domain": "host.example", "media": urls, "pages": []}]))
+    srv = L.ThreadingHTTPServer(("127.0.0.1", 0), L.make_handler(L.PAGE.encode("utf-8")))
+    srv.daemon_threads = True
+    srv.RequestHandlerClass.timeout = 0.4
+    srv.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        c.connect(srv.server_address)
+        c.sendall(f"GET /api/links?job={slug} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        c.settimeout(5)
+        got = c.recv(4096)
+        time.sleep(1.2)
+        size = int(got.lower().split(b"content-length: ")[1].split(b"\r")[0]) + got.index(b"\r\n\r\n") + 4
+        while len(got) < size:
+            part = c.recv(65536)
+            assert part, f"cut off at {len(got)} of {size}"
+            got += part
+        t0 = time.monotonic()
+        assert c.recv(1) == b"" and time.monotonic() - t0 < 3, "idle keep-alive connection must still be closed"
+        c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -2053,6 +2053,7 @@ _MEGA_INFLIGHT_LOCK = threading.Lock()
 _SIDECAR_CACHE: "collections.OrderedDict" = collections.OrderedDict()  # fname -> ((mtime_ns, size), parsed_item)
 _SESS_DIR_SIG_CACHE = [None, ()]                                       # [dir_sig, disk_tuple]
 _SESS_DISK_GEN = 0
+_EVICTED: "collections.OrderedDict" = collections.OrderedDict()        # slug -> (evicted at, total, finished ScanJob or None)
 _ALLOC_TRIM_FN = None
 _ALLOC_TRIM_AT = 0.0
 _ALLOC_TRIM_LOCK = threading.Lock()
@@ -2245,7 +2246,8 @@ def _sessions_sig():
                 getattr(sc, "status", ""), getattr(sess.hub, "total", None),
                 getattr(sess, "viewers", 0),
             ))
-    return (cached_disk, tuple(live))
+        kept = tuple((s, v[1]) for s, v in _EVICTED.items())
+    return (cached_disk, tuple(live), kept)
 
 
 def _sessions_list() -> list:
@@ -2308,6 +2310,9 @@ def _sessions_list() -> list:
                            "status": (getattr(sc, "status", "") or "")[:140],
                            "total": getattr(sess.hub, "total", None),
                            "viewers": getattr(sess, "viewers", 0)}
+        for slug, (_, total, scan) in _EVICTED.items():
+            if slug in items and slug not in SESSIONS:
+                items[slug].update(total=total, status=(scan.status if scan else "idle")[:140])
     rank = {"running": 0, "queued": 1, "done": 2}
     out = sorted(items.values(), key=lambda x: (rank.get(x["state"], 3), -(x["created"] or 0)))
     return out
@@ -2339,6 +2344,7 @@ def _delete_session_now(slug: str):
         sess.hub.close()
         with SESSIONS_LOCK:
             SESSIONS.pop(slug, None)
+            _EVICTED.pop(slug, None)
         try:
             if sess.scan and sess.scan.running:
                 sess.scan.cancel()
@@ -2346,6 +2352,8 @@ def _delete_session_now(slug: str):
         except Exception:
             pass
     if not prefix:
+        with SESSIONS_LOCK:
+            _EVICTED.pop(slug, None)
         prefix = (_load_session_sidecar(slug) or {}).get("prefix") or ""
     global _SESS_DISK_GEN
     try:
@@ -2380,7 +2388,7 @@ def session_gc():
         last_t = getattr(sess, "last_used", sess.created)
         if now - last_t > SESSION_TTL:
             drop.append(s)
-        else:
+        elif sess.readonly or sess.hub.total:     # nothing found = nothing on disk: evicting it would kill the link
             idle.append((last_t, s))
     if MAX_INMEM_SESSIONS >= 0 and len(idle) > MAX_INMEM_SESSIONS:
         idle.sort()
@@ -2390,6 +2398,14 @@ def session_gc():
         if ev is not None:
             ev._evicted = True
             ev._wake.set()
+            sc = ev.scan if ev.scan.events else None
+            if sc is not None:
+                with sc.cv:
+                    sc.events = sc.events[-120:]
+            _EVICTED[s] = (now, ev.hub.total, sc)
+            _EVICTED.move_to_end(s)
+    while _EVICTED and (len(_EVICTED) > 256 or now - next(iter(_EVICTED.values()))[0] > SESSION_TTL):
+        _EVICTED.popitem(last=False)
     return len(drop)
 
 
@@ -2566,6 +2582,11 @@ def session_get(slug, create_readonly=True):
     # Seed the rebuilt scan so the report shows username chips even after a restart: prefer the
     # persisted clean real-username list, else the sidecar aliases, else the handle. Without this the
     # fresh ScanJob has an empty handle → build_report_live's chip source is empty → zero chips.
+    cand.created = (side or {}).get("created") or cand.created
+    with SESSIONS_LOCK:
+        kept = _EVICTED.get(slug)
+    if kept and kept[2]:
+        cand.scan = kept[2]
     cand.scan.handle = cand.handle
     cand.scan.aliases = (_real_aliases_for(prefix) or list(cand.aliases)
                          or ([cand.handle] if cand.handle else []))
@@ -2577,6 +2598,7 @@ def session_get(slug, create_readonly=True):
             if slug in _DELETING or not _has_artifacts(prefix):
                 return None
             SESSIONS[slug] = cand
+            _EVICTED.pop(slug, None)
             evicted = session_gc()
             sess = cand
             fresh = True
@@ -3910,7 +3932,17 @@ def make_handler(page_html: bytes):
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = 60
+        timeout = 60        # waiting for the next request only
+
+        def handle_one_request(self):
+            self.connection.settimeout(self.timeout)
+            super().handle_one_request()
+
+        def parse_request(self):
+            # sendall() counts its timeout over the WHOLE body: a slow phone would get a cut-off file
+            ok = super().parse_request()
+            self.connection.settimeout(None)
+            return ok
 
         def log_message(self, *a):  # quiet
             pass
