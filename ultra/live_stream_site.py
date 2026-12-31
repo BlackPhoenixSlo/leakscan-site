@@ -2563,6 +2563,8 @@ def _minify_css(css: str) -> str:
 
     s = re.sub(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", _hold, s)
     s = re.sub(r"\s+", " ", s)
+    # Math functions need their spaces round + and - and the unit of 0px: calc(100% + 0px)
+    s = re.sub(r"\b(?:calc|clamp|min|max)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)", _hold, s)
     # Never strip space BEFORE ':' in selectors (e.g. 'body.phase-idle :is(...)')!
     s = re.sub(r"\s*([{};,>+~])\s*", r"\1", s)
     s = re.sub(r":\s+", ":", s)
@@ -2579,7 +2581,7 @@ def _minify_css(css: str) -> str:
     s = _HEX6_RE.sub(r"#\1\2\3", s)
     s = re.sub(r"(?<![\d.])0px\b", "0", s)
     s = re.sub(r"(?<![\d.])0(\.\d+)", r"\1", s)
-    for idx, st in enumerate(strs):
+    for idx, st in reversed(list(enumerate(strs))):
         s = s.replace(f"\x00S{idx}\x00", st)
     return s.strip()
 
@@ -2775,7 +2777,7 @@ _JS_MANGLE_SYMS = (
     "HERO_FACES", "SS_MAXPANELS", "REPLAY_MEDIA_CAP", "WALL_MAX",
     "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
-    "_byDom", "_doms", "_ldCSS", "_ldJS", "_need", "_svg", "_BL", "_ld", "_rl",
+    "_byDom", "_doms", "_ldCSS", "_ldJS", "_need", "_get", "_auto", "_form", "_idleForm", "_reload", "_restore", "_KEEP", "_RETRY", "_svg", "_BL", "_ld", "_rl",
     "PHASE", "REPLAY", "PREFIX", "optOn", "buildCard", "assetSig",
 )
 
@@ -2891,6 +2893,15 @@ def _mangle_js_idents(code: str, smap: dict) -> str:
     return "".join(out)
 
 
+# The landing page is dead without its two entry files: retry them 3 times, then reload once (new hashes after a deploy).
+_ENTRY_RETRY_JS = (
+    "<script>function _lf(e,n){n=n||0;if(n>2){try{if(sessionStorage.lk_lf)return;sessionStorage.lk_lf=1}catch(x){return}"
+    "return location.reload()}setTimeout(function(){var s=document.createElement(e.tagName);if(e.src)s.src=e.src;"
+    "else{s.rel='stylesheet';s.href=e.href}s.onload=function(){try{delete sessionStorage.lk_lf}catch(x){}};"
+    "s.onerror=function(){_lf(s,n+1)};document.head.appendChild(s)},400<<n)}</script>"
+)
+
+
 def _build_static_bundles(page_html: bytes) -> dict:
     """Split PAGE CSS & JS into content-hashed, pre-minified, pre-gzipped /static bundles."""
     text = page_html.decode("utf-8")
@@ -2939,7 +2950,7 @@ def _build_static_bundles(page_html: bytes) -> dict:
         return json.dumps({k.replace("_ext", ""): urls[k][8:] for k in keys if k in urls}, separators=(",", ":"))
 
     u_landing = _umap(("css_report_ext", "css_scan", "css_chat", "report_ext", "scan", "card", "actions", "chat"))
-    u_report = _umap(("css_landing_ext", "css_scan", "css_chat", "sessions", "scan", "actions", "chat"))
+    u_report = _umap(("css_landing_ext", "css_scan", "css_chat", "sessions", "scan", "card", "actions", "chat"))
     u_running = _umap(("css_landing_ext", "css_chat", "sessions", "card", "actions", "chat"))
 
     head_before_style = re.sub(
@@ -2953,11 +2964,11 @@ def _build_static_bundles(page_html: bytes) -> dict:
     tail_end = after_script.replace("</body></html>", "", 1)
 
     landing_html = (
-        head_before_style
-        + f'<link rel=stylesheet href="{urls["css_landing"]}">'
+        head_before_style + _ENTRY_RETRY_JS
+        + f'<link rel=stylesheet href="{urls["css_landing"]}" onerror="_lf(this)">'
         + f'<link rel=preload as=script href="{urls["landing"]}">'
         + between_style_and_script
-        + f'<script>window.__U={u_landing}</script><script src="{urls["landing"]}"></script>'
+        + f'<script>window.__U={u_landing}</script><script src="{urls["landing"]}" onerror="_lf(this)"></script>'
         + "</body></html>" + tail_end
     ).encode("utf-8")
     landing_gz = gzip.compress(landing_html, compresslevel=9)
@@ -2972,7 +2983,7 @@ def _build_static_bundles(page_html: bytes) -> dict:
     running_gz = gzip.compress(running_html, compresslevel=9)
 
     rep_css = c_base + c_parts.get("report", "")
-    rep_js = j_core + "\n" + j_parts.get("report", "") + "\n" + j_parts.get("card", "") + "\n__boot()"
+    rep_js = j_core + "\n" + j_parts.get("report", "") + "\n__boot()"
     rep_head = (head_report_before + f"<style>{rep_css}</style>" + between_style_and_script).encode("utf-8")
     boot_pre = rep_head + b'<script id="__init" type="application/json">'
     boot_mid = f"</script>\n<script>window.__U={u_report};{rep_js}</script>".encode("utf-8")
@@ -4174,10 +4185,22 @@ function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('
 let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_cardAutoSaved='',_cardPopped=false,es=null;
 const odo={},lastScan={running:false,handle:'',status:'',progress:''},_ld={},U=window.__U;
 let _rl=0;
-function _stale(u){fetch('/static/'+u,{cache:'no-store'}).then(r=>{if(r.status===410&&!_rl){_rl=1;toast('App updated — reloading…');setTimeout(()=>location.reload(),600);}}).catch(()=>{});}
-function _ldCSS(k){const u=U&&U['css_'+k];if(!u)return Promise.resolve();return _ld['c'+k]||(_ld['c'+k]=new Promise(r=>{const l=ce('link');l.rel='stylesheet';l.href='/static/'+u;l.onload=r;l.onerror=()=>{delete _ld['c'+k];_stale(u);r();};D.head.appendChild(l);}));}
-function _ldJS(k){const u=U&&U[k];if(!u)return Promise.resolve();return _ld[k]||(_ld[k]=new Promise((r,j)=>{const s=ce('script');s.src='/static/'+u;s.onload=r;s.onerror=e=>{delete _ld[k];_stale(u);j(e);};D.head.appendChild(s);}));}
-function _need(k,f){return!U||!U[k]?f():_ldJS(k).then(f).catch(()=>{});}
+const _KEEP=['scanhandle','scanaliases','mailto','askinput','cin'],_RETRY='Could not load — check your connection and tap again';
+function _reload(){try{const now=Date.now();if(now-(+sessionStorage.lk_rl||0)<15000)return false;sessionStorage.lk_rl=now;
+    sessionStorage.lk_keep=JSON.stringify({p:location.pathname,v:_KEEP.map(i=>$(i).value||''),o:['optnocse','optnovar'].map(i=>$(i).getAttribute('aria-pressed'))});}catch(e){}
+  _rl=1;toast('App updated — reloading…');setTimeout(()=>location.reload(),600);return true;}
+function _restore(){try{const k=JSON.parse(sessionStorage.lk_keep||'null');delete sessionStorage.lk_keep;if(!k||k.p!==location.pathname)return;
+  _KEEP.forEach((i,n)=>{if(k.v[n]&&!$(i).value)$(i).value=k.v[n];});['optnocse','optnovar'].forEach((i,n)=>{if(k.o[n])$(i).setAttribute('aria-pressed',k.o[n]);});}catch(e){}}
+function _stale(u){return fetch('/static/'+u,{cache:'no-store'}).then(r=>r.status===410&&(!!_rl||_reload())).catch(()=>false);}
+// Failed load: one retry after 400 ms, then rejects (true = the page is being replaced, say nothing).
+function _get(c,u,mk){return _ld[c]||(_ld[c]=new Promise((r,j)=>{let n=0;const go=()=>{const e=mk();e.onload=()=>r(1);
+  e.onerror=()=>{e.remove();_stale(u).then(st=>{if(!st&&!n++)setTimeout(go,400);else{delete _ld[c];j(st);}});};D.head.appendChild(e);};go();}));}
+function _ldCSS(k){const u=U&&U['css_'+k];return u?_get('c'+k,u,()=>{const l=ce('link');l.rel='stylesheet';l.href='/static/'+u;return l;}).catch(()=>0):Promise.resolve(1);}
+function _ldJS(k){const u=U&&U[k];return u?_get(k,u,()=>{const s=ce('script');s.src='/static/'+u;return s;}):Promise.resolve(1);}
+function _need(k,f,quiet){return!U||!U[k]?f():_ldJS(k).then(f,st=>{if(!st&&!quiet)toast(_RETRY);});}
+function _auto(k,f){Promise.all([_ldCSS(k),_ldJS(k)]).then(a=>a[0]||Promise.reject(0)).then(f,st=>{if(!st)setTimeout(()=>_auto(k,f),8000);});}
+function _form(){return Promise.all([_ldCSS('landing'),_ldCSS('scan'),_ldJS('sessions'),_ldJS('scan')]).then(a=>a.every(Boolean)||Promise.reject(0));}
+function _idleForm(){const p=$('scanpanel');p.style.visibility='hidden';_form().then(()=>{p.style.visibility='';},st=>{if(!st)setTimeout(_idleForm,8000);});}
 function setPhase(p){if(p===PHASE)return;PHASE=p;
   const cl=D.body.classList;cl.remove('phase-idle','phase-scanning','phase-done');cl.add('phase-'+p);
   if(p!=='done')cl.remove('scanopen');
@@ -4260,6 +4283,7 @@ if(!window._sfWired){
   window._sfWired=1;
   $('scanhandle').addEventListener('keydown',e=>{if(e.key==='Enter')$('scango').click()});
   $('scanaliases').addEventListener('keydown',e=>{if(e.key==='Enter')$('scango').click()});
+  $('scanhandle').addEventListener('input',()=>{['css_report','css_scan','report','scan'].forEach(k=>{if(U&&U[k]){const l=ce('link');l.rel='preload';l.as=k[3]==='_'?'style':'script';l.href='/static/'+U[k];D.head.appendChild(l);}});},{once:true});
   Object.values(SCAN_OPTS).forEach(id=>{const b=$(id);
     b.onclick=()=>{const on=!optOn(id);b.setAttribute('aria-pressed',String(on));
       toast(on?(id==='optnocse'?'Google CSE evidence off for this scan':'Alias variations off — typed names only')
@@ -4269,12 +4293,15 @@ if(!window._sfWired){
     const aliases=$('scanaliases').value.split(',').map(s=>s.trim()).filter(Boolean);
     const opts={no_cse:optOn('optnocse'),no_variations:optOn('optnovar')};
     $('scango').disabled=true;
-    const mods=window.__U?Promise.all([_ldCSS('report'),_ldCSS('scan'),_ldJS('report'),_ldJS('scan')]):Promise.resolve();
-    let j;
-    try{const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({handle:h,aliases},opts))});j=await r.json();await mods;}
-    catch(e){$('scango').disabled=false;return toast('Could not start the scan');}
-    $('scango').disabled=false;
+    // The scan runs on the server once posted: a stale or failed bundle must open its page, never reload '/' or say it failed.
+    if(_rl)return;_rl=1;
+    const mods=Promise.all([_ldCSS('report'),_ldCSS('scan'),_ldJS('report'),_ldJS('scan')]).then(a=>a.every(Boolean),()=>false);
+    let j,ok;
+    try{const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({handle:h,aliases},opts))});j=await r.json();ok=!j.ok||await mods;}
+    catch(e){return toast('Could not start the scan');}
+    finally{if(ok!==false){_rl=0;$('scango').disabled=false;}}
     if(!j.ok)return toast(j.error==='busy'?(j.msg||'All scan slots are busy — try again shortly'):(j.error||'Could not start'));
+    if(!ok){location.href=j.share||('/s/'+j.slug);return;}
     JOB=j.slug;history.pushState({},'',j.share||('/s/'+JOB));showShare();wireExport();
     {const _ss=$('sessionssec');if(_ss)_ss.hidden=true;}
     lastScan.running=true;lastScan.handle=h;resetReportTiles();$('scanlog').textContent='';$('scancmd').hidden=true;
@@ -4295,17 +4322,28 @@ function cap1(s){s=String(s||'');return s?s[0].toUpperCase()+s.slice(1):''}
 function hostOf(u){try{return nw(new URL(u).hostname)}catch(e){return ''}}
 function hostLink(dom,url){const d=nw(dom),h=url||(d?'https://'+d:'');return h?`<a class=hostln href="${h}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${d||h}</a>`:'';}
 function shareLink(){return (location.host==='72.62.92.114:6767'?'https://jackbase.me/leakscan':location.origin)+'/s/'+JOB;}
+// Safari only copies inside the tap itself, so these two are not lazy.
+async function copyText(t){
+  try{await navigator.clipboard.writeText(t);return true;}catch(e){}
+  const a=document.createElement('textarea');a.value=t;a.readOnly=true;
+  a.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';document.body.appendChild(a);
+  a.focus();a.select();a.setSelectionRange(0,t.length);
+  let ok=false;try{ok=document.execCommand('copy');}catch(e){}
+  a.remove();return ok;
+}
+async function copyShareLink(){if(!JOB)return;const url=shareLink();
+  toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);}
 function renderDM(dm){
   const row=$('dmrow');row.innerHTML='';
   [['instagram','ig','Instagram','📸'],['whatsapp','wa','WhatsApp','💬'],['telegram','tg','Telegram','✈']]
     .forEach(([k,cls,lb,ic])=>{if(dm[k]){const a=ce('a');a.className='dm '+cls;a.href=dm[k];a.target='_blank';a.rel='noopener';a.textContent=ic+' '+lb;row.appendChild(a)}});
 }
 if(featInit)renderDM(DM);
-[['copyall','actions',()=>copyLinks('')],['mailbtn','actions',()=>sendMailLinks()],['sharebtn','actions',()=>copyShareLink()],['cardbtn','card',()=>buildCard()]].forEach(([id,k,f])=>{$(id).onclick=()=>_need(k,f);});
+[['copyall','actions',()=>copyLinks('')],['mailbtn','actions',()=>sendMailLinks()],['sharebtn','',()=>copyShareLink()],['cardbtn','card',()=>buildCard()]].forEach(([id,k,f])=>{$(id).onclick=()=>_need(k,f);});
 const _hidePop=()=>$('cardpop').classList.remove('show');
 $('cardclose').onclick=_hidePop;$('cardpop').onclick=e=>{if(e.target===$('cardpop'))_hidePop()};
 D.addEventListener('keydown',e=>{if(e.key==='Escape')_hidePop()});
-$('newscanbtn').onclick=()=>{if(!U)return openScan();Promise.all([_ldCSS('landing'),_ldCSS('scan'),_ldJS('sessions'),_ldJS('scan')]).then(()=>openScan()).catch(()=>{});};
+$('newscanbtn').onclick=()=>{if(!U)return openScan();_form().then(()=>openScan(),st=>{if(!st)toast(_RETRY);});};
 function setNum(id,target,instant){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur||instant){odo[id]=target;el.textContent=fmt(target);return}
   odo[id]=target;const t0=performance.now();
   (function step(t){const k=Math.max(0,Math.min(1,(t-t0)/800));el.textContent=fmt(cur+(target-cur)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(t0);}
@@ -4725,7 +4763,7 @@ function showCardPop(url,nm){const im=$('cardimg'),a=$('carddl');a.href=url;a.do
 function maybeShowCardPopup(rep){
   if(_cardPopped||!rep||rep.phase==='scanning'||!(rep.total>0)||_cardAutoSaved===(JOB||'x'))return;
   _cardPopped=true;
-  setTimeout(()=>_need('card',()=>buildCard({preview:true,done:true})),1500);
+  setTimeout(()=>_need('card',()=>buildCard({preview:true,done:true}),1),1500);
 }
 /*@end:report*/
 
@@ -4906,14 +4944,6 @@ function setStatus(s){
 /*@end:report*/
 
 /*@split:actions*/
-async function copyText(t){
-  try{await navigator.clipboard.writeText(t);return true;}catch(e){}
-  const a=document.createElement('textarea');a.value=t;a.readOnly=true;
-  a.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';document.body.appendChild(a);
-  a.focus();a.select();a.setSelectionRange(0,t.length);
-  let ok=false;try{ok=document.execCommand('copy');}catch(e){}
-  a.remove();return ok;
-}
 async function copyLinks(bucket){
   try{const r=await fetch(api('/api/links',bucket?{bucket}:null));const t=await r.text();
     await navigator.clipboard.writeText(t);toast('Copied '+t.split('\n').filter(Boolean).length.toLocaleString()+' links');return t;
@@ -4931,8 +4961,6 @@ async function sendMailLinks(){
   }catch(e){$('mailmsg').textContent='✗ failed'}
   $('mailbtn').disabled=false;
 }
-async function copyShareLink(){if(!JOB)return;const url=shareLink();
-  toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);}
 async function loadExport(){const b=$('exportload');b.disabled=true;b.textContent='loading…';let t='';
   try{t=await (await fetch(api('/api/links'))).text();$('exportbox').value=t;
     const n=t.split('\n').filter(x=>x&&!x.startsWith('#')).length;$('exportpill').textContent=fmt(n)+' links';}
@@ -5068,11 +5096,11 @@ function streamScan(){
   se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);append(s.lines);setp(s.status);renderCmd(s)});
   se.addEventListener('lines',e=>{const d=JSON.parse(e.data);append(d.lines);setp(d.scan.status);renderCmd(d.scan)});
   se.addEventListener('end',e=>{const s=JSON.parse(e.data);setp(s.status);lastScan.running=false;se.close();
-    _need('actions',()=>loadExport());
+    _need('actions',()=>loadExport(),1);
     document.body.classList.add('scandone');
     if(s.rc===0&&((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))setPhase('done');
     toast(s.rc===0?'Scan complete ✓ — CSE evidence kept below':'Scan stopped');
-    if(s.rc===0)setTimeout(()=>_need('card',()=>maybeAutoSaveCard(true)),900);
+    if(s.rc===0)setTimeout(()=>_need('card',()=>maybeAutoSaveCard(true),1),900);
     const cx=$('scancancel');if(cx){cx.textContent='⧉ Copy log';cx.disabled=false;
       cx.onclick=()=>{navigator.clipboard.writeText(log.textContent).then(()=>toast('Console log copied')).catch(()=>toast('Select the log to copy'));};}
   });
@@ -5088,15 +5116,15 @@ function initFeatures(s){
     const empty=!(s.report&&s.report.total),running=s.scan&&s.scan.running;
     if(empty&&!running&&!JOB)setTimeout(()=>$('scanhandle').focus(),300);
   }
-  if(s.chat_enabled){const go=()=>{$('chatsec').hidden=false;$('askbar').hidden=false;_need('chat',()=>initChat());};U&&U.css_chat?_ldCSS('chat').then(go):go();}
-  if(s.scan&&s.scan.running){const go=()=>_need('scan',()=>streamScan());U&&U.css_scan?_ldCSS('scan').then(go):go();}
+  if(s.chat_enabled)_auto('chat',()=>{$('chatsec').hidden=false;$('askbar').hidden=false;initChat();});
+  if(s.scan&&s.scan.running)_auto('scan',()=>streamScan());
 }
 function onSnapshot(e){
   const fromInit=Boolean(e&&e._snap);
   const s=fromInit?e._snap:JSON.parse(e.data);
   initFeatures(s);
   if(typeof applyReport!=='function'){
-    if((s.report&&s.report.total>0)||(s.scan&&s.scan.running)){Promise.all([_ldCSS('report'),_ldJS('report')]).then(()=>onSnapshot({_snap:s})).catch(()=>{});return;}
+    if((s.report&&s.report.total>0)||(s.scan&&s.scan.running)){_auto('report',()=>onSnapshot({_snap:s}));return;}
     setPhase('idle');$('statusbadge').textContent='● '+(s.status||s.mode);
     $('subline').textContent="No scan yet — enter a handle below and hit Start.";
     $('livetx').textContent=s.mode==='report'?'LIVE REPORT':'LIVE';
@@ -5107,6 +5135,7 @@ function onSnapshot(e){
   if(typeof MILES!=='undefined'){mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;}
   if(s.assets||s.assets_streamed)_assetSig=assetSig(s.asset_counts);
   applyReport(s.report,s.by_domain);setStatus(s);
+  if(PHASE==='idle'&&U&&U.sessions)_idleForm();
   if(s.assets)setTimeout(()=>applyAssets(s.assets),0);
   if(PHASE==='done'&&!D.body.classList.contains('scandone'))
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
@@ -5142,6 +5171,7 @@ function openStream(skipSeq,skipVer){
   es.onopen=()=>{const b=$('statusbadge');if(badge&&b.textContent==='● reconnecting…')b.textContent=badge;};
 }
 function __boot(){
+  _restore();
   if(JOB)showShare();
   wireExport();
   window.__bootAssets=function(){
