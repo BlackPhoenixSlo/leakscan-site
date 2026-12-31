@@ -209,3 +209,54 @@ def test_sigterm_cleans_child_process_and_temp_dir(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_shared_ultra_bench_common_used_by_both_benches(tmp_path):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import bench_ultra as nfo
+    import bench_ultra_scan as noc
+    import ultra_bench_common as common
+
+    assert nfo.SITECUSTOMIZE_CODE is common.SITECUSTOMIZE_SRC
+    assert noc.SITECUSTOMIZE_SRC is common.SITECUSTOMIZE_SRC
+    assert nfo.diff_outputs is common.diff_outputs
+    assert noc.diff_outputs is common.diff_outputs
+    assert nfo.free_port is common.free_port
+    assert noc.free_port is common.free_port
+
+    j_skin = common.make_synthetic_jpeg(seed=1, skin_tone=True, min_bytes=3600)
+    j_draw = common.make_synthetic_jpeg(w=120, h=90, seed=1, skin_tone=False)
+    assert len(j_skin) >= 3600 and j_skin[:2] == b"\xff\xd8"
+    assert len(j_draw) > 200 and j_draw[:2] == b"\xff\xd8"
+
+    # Verify NFO's stub server + ULTRA_BENCH_STUB_PORT routing works via both urllib and http.client
+    srv, port = nfo.start_stub_server(tmp_path / "cache")
+    shim_dir = tmp_path / "shim"
+    common.write_sitecustomize(shim_dir, bin_dir=tmp_path / "bin")
+    try:
+        env = {
+            "PATH": str(tmp_path / "bin") + os.pathsep + os.environ.get("PATH", ""),
+            "PYTHONPATH": str(shim_dir),
+            "ULTRA_BENCH_STUB_PORT": str(port),
+        }
+        code = (
+            "import http.client, socket, ssl, urllib.request\n"
+            "ctx = ssl._create_unverified_context()\n"
+            "assert socket.getaddrinfo('site01.example', 443)\n"
+            "body = urllib.request.urlopen('https://site01.example/models/janedoee/', timeout=5, context=ctx).read()\n"
+            "assert b'jdoeex' in body\n"
+            "c = http.client.HTTPSConnection('site02.example', timeout=5, context=ctx)\n"
+            "c.request('GET', '/models/janedoee/')\n"
+            "r = c.getresponse()\n"
+            "assert r.status == 200 and b'janedoee' in r.read()\n"
+            "try:\n"
+            "  socket.getaddrinfo('example.com', 80)\n"
+            "  raise AssertionError('non-example DNS not blocked')\n"
+            "except OSError:\n"
+            "  pass\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10)
+        assert res.returncode == 0, f"NFO routing failed: {res.stdout} {res.stderr}"
+        assert len(srv.requests) >= 2
+    finally:
+        srv.stop()

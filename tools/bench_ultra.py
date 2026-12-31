@@ -28,7 +28,6 @@ Usage (on jaka, inside suite-slot):
 import argparse
 import base64
 import hashlib
-import io
 import json
 import os
 import pathlib
@@ -40,13 +39,28 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+_TOOLS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from ultra_bench_common import (
+    BaseStubServer,
+    ROOT,
+    SITECUSTOMIZE_SRC,
+    copy_ultra_tree as _copy_ultra_tree_common,
+    diff_outputs,
+    free_port,
+    make_synthetic_jpeg,
+    output_fingerprint,
+    start_ultra_server as _start_ultra_server_common,
+    stop_ultra_server as stop_proc,
+    write_sitecustomize,
+)
+
 ULTRA_SRC = ROOT / "ultra"
 
 FAST4G = {
@@ -62,12 +76,6 @@ VIEWPORTS = (
 
 STUB_DELAY_HTML = 0.020
 STUB_DELAY_IMG = 0.015
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def read_loadavg():
@@ -91,26 +99,7 @@ def _summary(vals):
 
 def _make_synth_jpeg(w, h, seed, quality=82, detailed=True):
     """Deterministic synthetic JPEG (no real creator imagery)."""
-    from PIL import Image, ImageDraw
-    im = Image.new("RGB", (w, h))
-    dr = ImageDraw.Draw(im)
-    r0 = (seed * 53 + 40) % 200
-    g0 = (seed * 97 + 60) % 200
-    b0 = (seed * 131 + 80) % 200
-    step = max(4, h // (48 if detailed else 12))
-    for y in range(0, h, step):
-        t = (y * 17 + seed * 31) % 256 if detailed else (y * 3 + seed * 11) % 90
-        dr.rectangle([0, y, w, y + step], fill=((r0 + t) % 255, (g0 + t // 2) % 255, (b0 + t // 3) % 255))
-    n_shapes = 18 if detailed else 5
-    for k in range(n_shapes):
-        x1 = ((seed * 37 + k * 73) % max(1, w - 40))
-        y1 = ((seed * 61 + k * 89) % max(1, h - 40))
-        sz = 20 + ((seed + k * 19) % max(20, min(w, h) // 5))
-        col = ((r0 + k * 29) % 255, (g0 + k * 41) % 255, (b0 + k * 53) % 255)
-        dr.ellipse([x1, y1, x1 + sz, y1 + sz], fill=col)
-    buf = io.BytesIO()
-    im.save(buf, "JPEG", quality=quality)
-    return buf.getvalue()
+    return make_synthetic_jpeg(w=w, h=h, seed=seed, quality=quality, skin_tone=False, detailed=detailed)
 
 
 def populate_demo_and_whale(ultra_dir: pathlib.Path, asset_cache_dir: pathlib.Path):
@@ -223,92 +212,61 @@ def populate_demo_and_whale(ultra_dir: pathlib.Path, asset_cache_dir: pathlib.Pa
 
 
 def copy_ultra_tree(dst: pathlib.Path, ultra_src: pathlib.Path = ULTRA_SRC):
-    shutil.copytree(
-        ultra_src, dst,
-        ignore=shutil.ignore_patterns("webscans", ".live_sessions", ".env*", "exports", "campaigns", "__pycache__"),
-    )
+    _copy_ultra_tree_common(ultra_src, dst)
 
 
 # ---------------------------------------------------------------------------
-# Local stub server + sitecustomize shim
+# Local stub server (uses shared BaseStubServer + sitecustomize shim)
 # ---------------------------------------------------------------------------
-SITECUSTOMIZE_CODE = r'''
-import os, socket, urllib.parse, urllib.request
+SITECUSTOMIZE_CODE = SITECUSTOMIZE_SRC
 
-_STUB_PORT = int(os.environ.get("ULTRA_BENCH_STUB_PORT", "0") or 0)
-_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
-# Hard loopback-only guards: block all non-loopback sockets and DNS lookups in every mode.
-_orig_connect = socket.socket.connect
-def _guarded_connect(self, addr):
-    if self.family != socket.AF_UNIX:
-        host = addr[0] if isinstance(addr, tuple) else str(addr)
-        if host not in _LOOPBACK:
-            raise OSError(f"ultra-bench blocked non-loopback: {addr}")
-    return _orig_connect(self, addr)
-socket.socket.connect = _guarded_connect
+class _ExampleStubServer(BaseStubServer):
+    def __init__(self, imgs: list[bytes]):
+        self._imgs = imgs
+        super().__init__(new_conn_delay=0.0)
 
-_orig_getaddrinfo = socket.getaddrinfo
-def _guarded_getaddrinfo(host, port, *a, **kw):
-    h = (host or "").strip().lower() if isinstance(host, str) else ""
-    if not h or h in _LOOPBACK:
-        return _orig_getaddrinfo(host, port, *a, **kw)
-    if _STUB_PORT and h.endswith(".example"):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 80)))]
-    raise socket.gaierror(socket.EAI_NONAME, f"ultra-bench blocked DNS: {host}")
-socket.getaddrinfo = _guarded_getaddrinfo
+    def dispatch(self, host: str, scheme: str, path_q: str, t0: float):
+        host = (host or "site01.example").lower()
+        sp = urllib.parse.urlsplit(path_q)
+        path = sp.path
 
-if _STUB_PORT:
-    _orig_urlopen = urllib.request.urlopen
+        if path.startswith("/media/") and path.endswith(".jpg"):
+            self._sleep(STUB_DELAY_IMG)
+            idx = int(hashlib.md5((host + path).encode()).hexdigest(), 16) % len(self._imgs)
+            return 200, "image/jpeg", self._imgs[idx], None
 
-    def _is_example(url_or_req):
-        u = url_or_req.full_url if isinstance(url_or_req, urllib.request.Request) else (
-            url_or_req if isinstance(url_or_req, str) else "")
-        return (urllib.parse.urlsplit(u).hostname or "").lower().endswith(".example")
+        self._sleep(STUB_DELAY_HTML)
+        segs = [s for s in path.split("/") if s]
+        if "page=" in sp.query or "page" in segs:
+            return 404, "text/plain", b"not found", None
 
-    def _rewrite_example_url(url_or_req):
-        if isinstance(url_or_req, urllib.request.Request):
-            sp = urllib.parse.urlsplit(url_or_req.full_url)
-            if (sp.hostname or "").lower().endswith(".example"):
-                new_url = f"http://127.0.0.1:{_STUB_PORT}{sp.path or '/'}" + (f"?{sp.query}" if sp.query else "")
-                hdrs = dict(url_or_req.header_items())
-                hdrs["X-Bench-Host"] = sp.hostname
-                return urllib.request.Request(new_url, data=url_or_req.data, headers=hdrs, method=url_or_req.get_method())
-            return url_or_req
-        if isinstance(url_or_req, str):
-            sp = urllib.parse.urlsplit(url_or_req)
-            if (sp.hostname or "").lower().endswith(".example"):
-                new_url = f"http://127.0.0.1:{_STUB_PORT}{sp.path or '/'}" + (f"?{sp.query}" if sp.query else "")
-                return urllib.request.Request(new_url, headers={"X-Bench-Host": sp.hostname})
-        return url_or_req
+        if len(segs) == 2 and segs[0] == "models":
+            h = segs[1].lower()
+            if "janedoee" not in h and "jdoeex" not in h:
+                return 404, "text/plain", b"not found", None
+            title = ("janedoee / jdoeex Nude Leaks OnlyFans - Site01"
+                     if host == "site01.example"
+                     else f"{h} Nude Leaks OnlyFans - {host}")
+            links = "".join(f'<a href="/models/{h}/{i}/">Post {i}</a>' for i in range(1, 3))
+            media = "".join(
+                f'<img src="https://{host}/media/{h}-p0-{k}.jpg">' for k in range(1, 5)
+            )
+            body = f"<!doctype html><html><head><title>{title}</title></head><body><h1>{h} leaks</h1>{links}{media}</body></html>"
+            return 200, "text/html; charset=utf-8", body.encode(), None
 
-    def _stub_urlopen(url, *a, **kw):
-        if _is_example(url):
-            kw.pop("context", None)
-        return _orig_urlopen(_rewrite_example_url(url), *a, **kw)
+        if len(segs) == 3 and segs[0] == "models" and segs[2].isdigit():
+            h = segs[1].lower()
+            idx = int(segs[2])
+            if ("janedoee" not in h and "jdoeex" not in h) or idx < 1 or idx > 2:
+                return 404, "text/plain", b"not found", None
+            media = "".join(
+                f'<img src="https://{host}/media/{h}-p{idx}-{k}.jpg">' for k in range(1, 4)
+            )
+            body = f"<!doctype html><html><head><title>{h} post {idx}</title></head><body>{media}</body></html>"
+            return 200, "text/html; charset=utf-8", body.encode(), None
 
-    urllib.request.urlopen = _stub_urlopen
-
-    _orig_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
-
-    def _patched_import(name, globals=None, locals=None, fromlist=(), level=0):
-        mod = _orig_import(name, globals, locals, fromlist, level)
-        if name == "fetch_common" and not getattr(mod, "_bench_patched", False):
-            mod._bench_patched = True
-            mod._curl = None
-            mod.BACKEND = "urllib"
-        elif name == "title_aliases" and not getattr(mod, "_bench_patched", False):
-            mod._bench_patched = True
-            mod._LISTERS = ("https://site01.example/models/{s}/", "https://site02.example/models/{s}/")
-            mod._HOP_HOSTS = mod._LISTERS
-            mod._HOST_TMPL = mod._LISTERS
-        return mod
-
-    if isinstance(__builtins__, dict):
-        __builtins__["__import__"] = _patched_import
-    else:
-        __builtins__.__import__ = _patched_import
-'''
+        return 404, "text/plain", b"not found", None
 
 
 def start_stub_server(asset_cache_dir: pathlib.Path):
@@ -320,70 +278,9 @@ def start_stub_server(asset_cache_dir: pathlib.Path):
         if not p.exists():
             p.write_bytes(_make_synth_jpeg(600, 800, seed=500 + i, quality=80))
         imgs.append(p.read_bytes())
-
-    class StubHandler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, *a):
-            pass
-
-        def _send(self, code, ctype, body: bytes):
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-
-        def do_GET(self):
-            host = (self.headers.get("X-Bench-Host") or "site01.example").lower()
-            sp = urllib.parse.urlsplit(self.path)
-            path = sp.path
-
-            if path.startswith("/media/") and path.endswith(".jpg"):
-                time.sleep(STUB_DELAY_IMG)
-                idx = int(hashlib.md5((host + path).encode()).hexdigest(), 16) % len(imgs)
-                return self._send(200, "image/jpeg", imgs[idx])
-
-            time.sleep(STUB_DELAY_HTML)
-            segs = [s for s in path.split("/") if s]
-            if "page=" in sp.query or "page" in segs:
-                return self._send(404, "text/plain", b"not found")
-
-            if len(segs) == 2 and segs[0] == "models":
-                h = segs[1].lower()
-                if "janedoee" not in h and "jdoeex" not in h:
-                    return self._send(404, "text/plain", b"not found")
-                title = ("janedoee / jdoeex Nude Leaks OnlyFans - Site01"
-                         if host == "site01.example"
-                         else f"{h} Nude Leaks OnlyFans - {host}")
-                links = "".join(f'<a href="/models/{h}/{i}/">Post {i}</a>' for i in range(1, 3))
-                media = "".join(
-                    f'<img src="https://{host}/media/{h}-p0-{k}.jpg">' for k in range(1, 5)
-                )
-                body = f"<!doctype html><html><head><title>{title}</title></head><body><h1>{h} leaks</h1>{links}{media}</body></html>"
-                return self._send(200, "text/html; charset=utf-8", body.encode())
-
-            if len(segs) == 3 and segs[0] == "models" and segs[2].isdigit():
-                h = segs[1].lower()
-                idx = int(segs[2])
-                if ("janedoee" not in h and "jdoeex" not in h) or idx < 1 or idx > 2:
-                    return self._send(404, "text/plain", b"not found")
-                media = "".join(
-                    f'<img src="https://{host}/media/{h}-p{idx}-{k}.jpg">' for k in range(1, 4)
-                )
-                body = f"<!doctype html><html><head><title>{h} post {idx}</title></head><body>{media}</body></html>"
-                return self._send(200, "text/html; charset=utf-8", body.encode())
-
-            return self._send(404, "text/plain", b"not found")
-
-    port = free_port()
-    srv = ThreadingHTTPServer(("127.0.0.1", port), StubHandler)
-    srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, port
+    srv = _ExampleStubServer(imgs)
+    srv.start()
+    return srv, srv.port
 
 
 def write_stub_detection_map(ultra_dir: pathlib.Path, n_hosts: int = 12):
@@ -404,61 +301,17 @@ def write_stub_detection_map(ultra_dir: pathlib.Path, n_hosts: int = 12):
 
 def start_ultra_server(ultra_dir: pathlib.Path, scan_enabled: bool, stub_port: int = 0,
                        shim_dir: pathlib.Path = None):
-    port = free_port()
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(ultra_dir),
-        "HOST": "127.0.0.1",
-        "PORT": str(port),
-        "SCAN_ENABLED": "1" if scan_enabled else "0",
-        "INCOGNITON_DISABLE": "1",
-    }
-    if shim_dir is not None:
-        env["PYTHONPATH"] = str(shim_dir)
-    if stub_port:
-        env["ULTRA_BENCH_STUB_PORT"] = str(stub_port)
-    err_path = ultra_dir / "server.err"
-    err_fh = open(err_path, "w")
-    proc = subprocess.Popen(
-        [sys.executable, "live_stream_site.py", "--no-open", "--port", str(port)],
-        cwd=str(ultra_dir),
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=err_fh,
-        close_fds=True,
+    extra_env = {"ULTRA_BENCH_STUB_PORT": str(stub_port)} if stub_port else None
+    bin_dir = (shim_dir.parent / "bin") if shim_dir is not None else None
+    return _start_ultra_server_common(
+        ultra_dir,
+        scan_enabled=scan_enabled,
+        shim_dir=shim_dir,
+        bin_dir=bin_dir,
+        extra_env=extra_env,
+        capture_err=True,
+        start_new_session=False,
     )
-    base = f"http://127.0.0.1:{port}"
-    for _ in range(150):
-        if proc.poll() is not None:
-            err_fh.close()
-            raise RuntimeError(f"ultra exited early rc={proc.returncode}:\n{err_path.read_text()}")
-        try:
-            with urllib.request.urlopen(base + "/healthz", timeout=1) as r:
-                if r.status == 200:
-                    return proc, err_fh, err_path, base
-        except OSError:
-            time.sleep(0.05)
-    stop_proc(proc, err_fh)
-    raise RuntimeError(f"ultra did not become healthy:\n{err_path.read_text()}")
-
-
-def stop_proc(proc, err_fh=None):
-    if proc is not None:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-        except Exception:
-            pass
-    if err_fh is not None:
-        try:
-            err_fh.close()
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -949,15 +802,7 @@ def _measure_live_scan(browser, shim_dir: pathlib.Path,
                 time.sleep(0.1)
             links_txt = urllib.request.urlopen(f"{base}/api/links?job={slug}", timeout=10).read().decode("utf-8")
             links = sorted(ln.strip() for ln in links_txt.splitlines() if ln.strip() and not ln.startswith("#"))
-            golden_out = {
-                "total": st["report"]["total"],
-                "likely": st["report"]["likely"],
-                "possible": st["report"]["possible"],
-                "direct_media": st["report"]["direct_media"],
-                "domains": sorted([d["domain"], d["n"]] for d in st["report"]["domains"]),
-                "links_count": len(links),
-                "links": links,
-            }
+            golden_out = output_fingerprint(st, links)
 
         if shot_dir is not None:
             page.screenshot(path=str(shot_dir / f"live-{vp_name}-settled.png"))
@@ -1187,8 +1032,7 @@ def run_benchmark(args):
     tmp_path = pathlib.Path(tmp.name)
     asset_cache = tmp_path / "asset_cache"
     shim_dir = tmp_path / "shim"
-    shim_dir.mkdir(parents=True, exist_ok=True)
-    (shim_dir / "sitecustomize.py").write_text(SITECUSTOMIZE_CODE, encoding="utf-8")
+    write_sitecustomize(shim_dir, bin_dir=tmp_path / "bin")
 
     srcs = {"pr": pathlib.Path(args.ultra_dir).resolve() if args.ultra_dir else ULTRA_SRC}
     if compare:
@@ -1329,30 +1173,19 @@ def run_benchmark(args):
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         if stub_srv is not None:
-            stub_srv.shutdown()
-            stub_srv.server_close()
+            stub_srv.stop()
         tmp.cleanup()
 
     results["loadavg_end"] = read_loadavg()
     results["elapsed_s"] = round(time.perf_counter() - t_start, 1)
 
-    def _golden_diff(a, b):
-        diffs = []
-        for k in sorted(set(a) | set(b)):
-            if a.get(k) != b.get(k):
-                if k == "links":
-                    sa, sb = set(a.get(k) or []), set(b.get(k) or [])
-                    diffs.append(f"links(+{len(sb - sa)}/-{len(sa - sb)})")
-                else:
-                    diffs.append(f"{k}:{a.get(k)}!={b.get(k)}")
-        return ", ".join(diffs)
-
     if compare and "base" in goldens and "pr" in goldens:
-        results["golden_match"] = (goldens["base"] == goldens["pr"])
-        if not results["golden_match"]:
+        g_diffs = diff_outputs(goldens["base"], goldens["pr"])
+        results["golden_match"] = not g_diffs
+        if g_diffs:
             had_failure = True
             results["errors"].append(
-                f"GOLDEN MISMATCH between base and pr: {_golden_diff(goldens['base'], goldens['pr'])}"
+                f"GOLDEN MISMATCH between base and pr: {', '.join(g_diffs)}"
             )
 
     if args.save_golden:
@@ -1370,9 +1203,10 @@ def run_benchmark(args):
             results["errors"].append("--check-golden requested but no live scan golden was captured")
         else:
             gold = json.loads(pathlib.Path(args.check_golden).read_text(encoding="utf-8"))
-            if goldens["pr"] != gold:
+            g_diffs = diff_outputs(gold, goldens["pr"])
+            if g_diffs:
                 had_failure = True
-                results["errors"].append(f"GOLDEN MISMATCH: {_golden_diff(gold, goldens['pr'])}")
+                results["errors"].append(f"GOLDEN MISMATCH: {', '.join(g_diffs)}")
             else:
                 print(f"GOLDEN OK: {goldens['pr']['total']} links across {len(goldens['pr']['domains'])} sites match.")
 

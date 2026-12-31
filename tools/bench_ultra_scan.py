@@ -30,17 +30,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import os
 import pathlib
-import random
 import re
 import shutil
 import signal
-import socket
 import statistics
-import stat
 import subprocess
 import sys
 import tempfile
@@ -50,9 +46,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+_TOOLS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from ultra_bench_common import (
+    BaseStubServer,
+    ROOT,
+    SITECUSTOMIZE_SRC,
+    copy_ultra_tree,
+    diff_outputs,
+    free_port,
+    install_failing_curl,
+    kill_recorded_pgrps,
+    make_synthetic_jpeg,
+    output_fingerprint,
+    start_ultra_server,
+    stop_ultra_server,
+    write_sitecustomize,
+)
+
 HANDLE = "janedoee"
 ALT_ALIASES = ("jane.doe", "jdoeex")
 EXPAND_ALIAS = "janedoxe"  # fuzzy ratio 0.875 to janedoee; contains no seed stem -> triggers --expand
@@ -63,33 +77,6 @@ class _BenchTerminated(BaseException):
     pass
 
 
-# ---------------------------------------------------------------------------
-# Reusable helpers (structured for easy sharing with tools/ultra_bench_common.py)
-# ---------------------------------------------------------------------------
-def make_synthetic_jpeg(seed: int = 0, skin_tone: bool = True, min_bytes: int = 3600) -> bytes:
-    from PIL import Image
-    im = Image.new("RGB", (180, 220))
-    px = []
-    for y in range(220):
-        for x in range(180):
-            if skin_tone:
-                r = 210 + ((x + seed * 17) % 30) - (y // 15)
-                g = 150 + ((y + seed * 13) % 25) - (x // 20)
-                b = 110 + ((x ^ y ^ seed) % 20)
-                if (x + seed * 11) % 37 < 4:
-                    r, g, b = 45 + (seed * 7) % 30, 50, 65
-            else:
-                r, g, b = (x + seed * 29) % 256, (y + seed * 17) % 256, (x ^ y) % 256
-            px.append((max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))))
-    im.putdata(px)
-    buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=88)
-    data = buf.getvalue()
-    if len(data) < min_bytes:
-        data += b"\x00" * (min_bytes - len(data))
-    return data
-
-
 _JPEG_CACHE: dict[int, bytes] = {}
 _JPEG_LOCK = threading.Lock()
 
@@ -98,78 +85,8 @@ def synthetic_jpeg(key: str) -> bytes:
     idx = int(hashlib.md5(key.encode("utf-8")).hexdigest()[:4], 16) % 32
     with _JPEG_LOCK:
         if idx not in _JPEG_CACHE:
-            _JPEG_CACHE[idx] = make_synthetic_jpeg(idx)
+            _JPEG_CACHE[idx] = make_synthetic_jpeg(seed=idx, skin_tone=True, min_bytes=3600)
         return _JPEG_CACHE[idx]
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def copy_ultra_tree(src: pathlib.Path, dst: pathlib.Path) -> None:
-    shutil.copytree(
-        src,
-        dst,
-        ignore=shutil.ignore_patterns(
-            "webscans", ".live_sessions", "exports", "campaigns", ".env*", "__pycache__", "slugs_cache.json"
-        ),
-    )
-
-
-def install_failing_curl(bin_dir: pathlib.Path) -> None:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    curl_bin = bin_dir / "curl"
-    curl_bin.write_text('#!/bin/sh\necho "ULTRA_STUB blocked curl" >&2\nexit 97\n', encoding="utf-8")
-    curl_bin.chmod(curl_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
-def kill_recorded_pgrps(pids_file: pathlib.Path, extra_pids: list[int] | None = None) -> None:
-    pgrps: set[int] = set()
-    pids: set[int] = set()
-    if pids_file.exists():
-        for ln in pids_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = ln.strip().split()
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                pids.add(int(parts[0]))
-                pgrps.add(int(parts[1]))
-    for p in (extra_pids or []):
-        if p and p > 0:
-            pids.add(p)
-            try:
-                pgrps.add(os.getpgid(p))
-            except OSError:
-                pass
-    my_pgid = os.getpgrp()
-    pgrps.discard(my_pgid)
-    pids.discard(os.getpid())
-
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        for pg in list(pgrps):
-            try:
-                os.killpg(pg, sig)
-            except OSError:
-                pass
-        for pid in list(pids):
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
-        if sig == signal.SIGTERM:
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                alive = False
-                for pid in list(pids):
-                    try:
-                        os.kill(pid, 0)
-                        alive = True
-                        break
-                    except OSError:
-                        pass
-                if not alive:
-                    return
-                time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -307,15 +224,9 @@ def _is_exact_known_slug(seg: str) -> bool:
 # ---------------------------------------------------------------------------
 # Local HTTP/1.1 Keep-Alive Stub Server with active-request & rate tracking
 # ---------------------------------------------------------------------------
-class StubServer:
+class StubServer(BaseStubServer):
     def __init__(self, dmap_path: pathlib.Path, new_conn_delay: float = 0.035, no_cf503: bool = False):
         self.model = build_host_model(dmap_path, no_cf503=no_cf503)
-        self.new_conn_delay = new_conn_delay
-        self.stop_event = threading.Event()
-        self.log_lock = threading.Lock()
-        self.requests: list[dict] = []
-        self._active_reqs: dict[int, dict] = {}
-        self._next_req_id = 0
         self._attempt_lock = threading.Lock()
         self._fail_once_last_t: dict[tuple[str, str], float] = {}
         self._fail_once_recovered: set[tuple[str, str]] = set()
@@ -324,55 +235,7 @@ class StubServer:
         self._full_last_t0: dict[str, float] = {}
         self._full_in_flight: Counter = Counter()
         self._expected_redirects: dict[tuple[str, str], float] = {}
-        self.port = free_port()
-        self._server = self._build_server()
-        self._thread = threading.Thread(
-            target=self._server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
-        )
-
-    def start(self):
-        self._thread.start()
-
-    def stop(self):
-        self.stop_event.set()
-        self._server.shutdown()
-        self._server.server_close()
-
-    def snapshot_requests(self, t_end: float) -> list[dict]:
-        """Return completed requests PLUS any requests still hanging/in-flight at t_end."""
-        with self.log_lock:
-            out = list(self.requests)
-            for r in self._active_reqs.values():
-                hang = dict(r)
-                hang["t1"] = max(r["t0"], t_end)
-                hang["wait"] = round(hang["t1"] - hang["t0"], 4)
-                hang["status"] = 0
-                hang["bytes"] = 0
-                hang["hanging"] = True
-                out.append(hang)
-        return out
-
-    def _sleep(self, seconds: float) -> bool:
-        if seconds <= 0:
-            return True
-        return not self.stop_event.wait(seconds)
-
-    def _begin_req(self, entry: dict) -> int:
-        with self.log_lock:
-            self._next_req_id += 1
-            rid = self._next_req_id
-            self._active_reqs[rid] = entry
-            return rid
-
-    def _finish_req(self, rid: int, t1: float, status: int, nbytes: int):
-        with self.log_lock:
-            entry = self._active_reqs.pop(rid, None)
-            if entry is not None:
-                entry["t1"] = t1
-                entry["wait"] = round(t1 - entry["t0"], 4)
-                entry["status"] = status
-                entry["bytes"] = nbytes
-                self.requests.append(entry)
+        super().__init__(new_conn_delay=new_conn_delay)
 
     def _should_fail_once(self, host: str, path_q: str, t0: float) -> bool:
         """Fail first attempt; succeed ONLY if a retry arrives within 15s (so a later
@@ -421,111 +284,33 @@ class StubServer:
                 return False
         return True
 
-    def _build_server(self):
-        stub = self
+    def before_dispatch(self, step: str, orig_host: str, path_q: str, t0: float):
+        base = orig_host[4:] if orig_host.startswith("www.") else orig_host
+        sp = urllib.parse.urlsplit(path_q)
+        is_redir = self._consume_redirect(orig_host, path_q, t0)
+        guarded = (not is_redir) and self._is_full_crawl_rate_guarded(step, orig_host, base, sp.path, sp.query)
+        rate_limited = False
+        if guarded:
+            with self._rate_lock:
+                prev = self._full_last_t0.get(orig_host, 0.0)
+                if self._full_in_flight[orig_host] >= 1 or (prev > 0.0 and (t0 - prev) < 0.32):
+                    rate_limited = True
+                self._full_last_t0[orig_host] = t0
+                if not rate_limited:
+                    self._full_in_flight[orig_host] += 1
+        early = (
+            (429, "text/html; charset=utf-8", b"<html><title>429 Too Many Requests</title><body>rate limited</body></html>", None)
+            if rate_limited else None
+        )
+        token = orig_host if (guarded and not rate_limited) else None
+        return {"redirect_follow": is_redir}, early, token
 
-        class ReuseThreadingHTTPServer(ThreadingHTTPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-            request_queue_size = 128
-
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, *args):
-                pass
-
-            def handle(self):
-                self._req_count = 0
-                super().handle()
-
-            def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8", extra: dict | None = None):
-                self.send_response(code)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                conn = (self.headers.get("Connection") or "").lower()
-                if conn == "close":
-                    self.send_header("Connection", "close")
-                    self.close_connection = True
-                else:
-                    self.send_header("Connection", "keep-alive")
-                    self.close_connection = False
-                for k, v in (extra or {}).items():
-                    self.send_header(k, v)
-                self.end_headers()
-                if body:
-                    self.wfile.write(body)
-
-            def do_GET(self):
-                t0 = time.monotonic()
-                self._req_count += 1
-                conn_reused = self._req_count > 1
-                orig_host = (self.headers.get("X-Stub-Host") or self.headers.get("Host") or "").split(":")[0].lower()
-                orig_scheme = (self.headers.get("X-Stub-Scheme") or "https").lower()
-                step = self.headers.get("X-Stub-Step") or "unknown"
-                pid = int(self.headers.get("X-Stub-Pid") or "0")
-                path_q = self.path
-                orig_url = f"{orig_scheme}://{orig_host}{path_q}"
-
-                base = orig_host[4:] if orig_host.startswith("www.") else orig_host
-                sp = urllib.parse.urlsplit(path_q)
-                is_redir = stub._consume_redirect(orig_host, path_q, t0)
-                rid = stub._begin_req({
-                    "t0": t0, "t1": t0, "wait": 0.0,
-                    "step": step, "pid": pid, "host": orig_host, "url": orig_url,
-                    "status": 0, "bytes": 0, "reused": conn_reused, "hanging": False,
-                    "redirect_follow": is_redir,
-                })
-
-                guarded = (not is_redir) and stub._is_full_crawl_rate_guarded(step, orig_host, base, sp.path, sp.query)
-                rate_limited = False
-                if guarded:
-                    with stub._rate_lock:
-                        prev = stub._full_last_t0.get(orig_host, 0.0)
-                        if stub._full_in_flight[orig_host] >= 1 or (prev > 0.0 and (t0 - prev) < 0.32):
-                            rate_limited = True
-                        stub._full_last_t0[orig_host] = t0
-                        if not rate_limited:
-                            stub._full_in_flight[orig_host] += 1
-
-                try:
-                    if rate_limited:
-                        body = b"<html><title>429 Too Many Requests</title><body>rate limited</body></html>"
-                        stub._finish_req(rid, time.monotonic(), 429, len(body))
-                        try:
-                            self._send(429, body)
-                        except (BrokenPipeError, ConnectionResetError, OSError):
-                            self.close_connection = True
-                        return
-
-                    if not conn_reused and stub.new_conn_delay > 0:
-                        if not stub._sleep(stub.new_conn_delay):
-                            return
-
-                    code, ctype, body, extra = stub._dispatch(orig_host, orig_scheme, path_q, t0)
-                    if code == -1:
-                        self.close_connection = True
-                        stub._finish_req(rid, time.monotonic(), 0, 0)
-                        try:
-                            self.connection.close()
-                        except OSError:
-                            pass
-                        return
-
-                    if code in (301, 302, 303, 307, 308) and extra and extra.get("Location"):
-                        stub._note_redirect(extra["Location"])
-
-                    stub._finish_req(rid, time.monotonic(), code, len(body))
-                    try:
-                        self._send(code, body, ctype=ctype, extra=extra)
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        self.close_connection = True
-                finally:
-                    if guarded and not rate_limited:
-                        with stub._rate_lock:
-                            stub._full_in_flight[orig_host] = max(0, stub._full_in_flight[orig_host] - 1)
-
-        return ReuseThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+    def after_dispatch(self, cleanup_token, code: int, extra: dict | None) -> None:
+        if code in (301, 302, 303, 307, 308) and extra and extra.get("Location"):
+            self._note_redirect(extra["Location"])
+        if cleanup_token is not None:
+            with self._rate_lock:
+                self._full_in_flight[cleanup_token] = max(0, self._full_in_flight[cleanup_token] - 1)
 
     def _cse_response(self, path_q: str):
         self._sleep(0.10)
@@ -605,7 +390,7 @@ class StubServer:
         payload = {"searchInformation": {"totalResults": "4280"}, "items": items}
         return 200, "application/json", json.dumps(payload).encode(), None
 
-    def _dispatch(self, host: str, scheme: str, path_q: str, t0: float):
+    def dispatch(self, host: str, scheme: str, path_q: str, t0: float):
         base = host[4:] if host.startswith("www.") else host
         sp = urllib.parse.urlsplit(path_q)
         path = sp.path
@@ -985,154 +770,6 @@ class StubServer:
 
 
 # ---------------------------------------------------------------------------
-# sitecustomize.py shim injected via PYTHONPATH (hard loopback + DNS + UDP guard)
-# ---------------------------------------------------------------------------
-SITECUSTOMIZE_SRC = r'''
-import atexit
-import http.client
-import json
-import os
-import resource
-import socket
-import sys
-import time
-
-_STUB_PORT = int(os.environ.get("ULTRA_STUB_PORT") or "0")
-_TRACE_FILE = os.environ.get("ULTRA_TRACE_FILE") or ""
-_PIDS_FILE = os.environ.get("ULTRA_PIDS_FILE") or ""
-_T0 = time.monotonic()
-_STEP = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "python"
-_HTTP_STEP = ("leak_crawler(partial)" if "--fast" in sys.argv else "leak_crawler(full)") if _STEP == "leak_crawler.py" else _STEP
-
-if _PIDS_FILE:
-    try:
-        fd = os.open(_PIDS_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            os.write(fd, f"{os.getpid()} {os.getpgrp()}\n".encode("ascii"))
-        finally:
-            os.close(fd)
-    except Exception:
-        pass
-
-if _STUB_PORT:
-    if os.environ.get("ULTRA_STUB_FORCE_STDLIB", "1") == "1":
-        sys.modules["curl_cffi"] = None
-
-    def _is_loopback_host(host):
-        if host is None or host == "":
-            return True
-        if isinstance(host, bytes):
-            host = host.decode("ascii", "replace")
-        h = str(host).split(":")[0].lower().strip("[]")
-        return h in ("127.0.0.1", "::1", "localhost")
-
-    def _check_addr(address, op):
-        if isinstance(address, tuple) and address:
-            if not _is_loopback_host(address[0]):
-                raise OSError(f"ULTRA_STUB blocked non-loopback {op} to {address[0]!r}")
-
-    _ORIG_CONNECT = socket.socket.connect
-    _ORIG_CONNECT_EX = socket.socket.connect_ex
-    _ORIG_SENDTO = socket.socket.sendto
-    _ORIG_GETADDRINFO = socket.getaddrinfo
-    _ORIG_GETHOSTBYNAME = socket.gethostbyname
-
-    def _guarded_connect(self, address):
-        _check_addr(address, "connect")
-        return _ORIG_CONNECT(self, address)
-
-    def _guarded_connect_ex(self, address):
-        _check_addr(address, "connect_ex")
-        return _ORIG_CONNECT_EX(self, address)
-
-    def _guarded_sendto(self, data, *args):
-        if args:
-            _check_addr(args[-1], "sendto")
-        return _ORIG_SENDTO(self, data, *args)
-
-    def _guarded_getaddrinfo(host, port, *args, **kwargs):
-        if not _is_loopback_host(host):
-            raise socket.gaierror(f"ULTRA_STUB blocked non-loopback getaddrinfo for {host!r}")
-        return _ORIG_GETADDRINFO(host, port, *args, **kwargs)
-
-    def _guarded_gethostbyname(hostname):
-        if not _is_loopback_host(hostname):
-            raise socket.gaierror(f"ULTRA_STUB blocked non-loopback gethostbyname for {hostname!r}")
-        return _ORIG_GETHOSTBYNAME(hostname)
-
-    socket.socket.connect = _guarded_connect
-    socket.socket.connect_ex = _guarded_connect_ex
-    socket.socket.sendto = _guarded_sendto
-    socket.getaddrinfo = _guarded_getaddrinfo
-    socket.gethostbyname = _guarded_gethostbyname
-
-    _OrigHTTP = http.client.HTTPConnection
-    _OrigHTTPS = http.client.HTTPSConnection
-
-    def _make_stub_conn(orig_cls, scheme):
-        class _StubConn(_OrigHTTP):
-            def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
-                self._stub_bypass = _is_loopback_host(host)
-                self._stub_host = host
-                self._stub_scheme = scheme
-                if self._stub_bypass:
-                    orig_cls.__init__(self, host, port=port, timeout=timeout, **kwargs)
-                else:
-                    _OrigHTTP.__init__(self, "127.0.0.1", _STUB_PORT, timeout=timeout)
-
-            def connect(self):
-                if self._stub_bypass:
-                    return orig_cls.connect(self)
-                return _OrigHTTP.connect(self)
-
-            def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
-                if self._stub_bypass:
-                    return orig_cls.putrequest(
-                        self, method, url, skip_host=skip_host, skip_accept_encoding=skip_accept_encoding
-                    )
-                _OrigHTTP.putrequest(
-                    self, method, url, skip_host=True, skip_accept_encoding=skip_accept_encoding
-                )
-                self.putheader("Host", self._stub_host)
-                self.putheader("X-Stub-Host", self._stub_host)
-                self.putheader("X-Stub-Scheme", self._stub_scheme)
-                self.putheader("X-Stub-Step", _HTTP_STEP)
-                self.putheader("X-Stub-Pid", str(os.getpid()))
-
-        _StubConn.__name__ = orig_cls.__name__
-        return _StubConn
-
-    http.client.HTTPConnection = _make_stub_conn(_OrigHTTP, "http")
-    http.client.HTTPSConnection = _make_stub_conn(_OrigHTTPS, "https")
-
-if _TRACE_FILE:
-    def _write_trace():
-        try:
-            ru = resource.getrusage(resource.RUSAGE_SELF)
-            rec = {
-                "kind": "proc",
-                "pid": os.getpid(),
-                "ppid": os.getppid(),
-                "step": _STEP,
-                "argv": sys.argv,
-                "t0": _T0,
-                "t1": time.monotonic(),
-                "user_cpu": round(ru.ru_utime, 4),
-                "sys_cpu": round(ru.ru_stime, 4),
-            }
-            fd = os.open(_TRACE_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-            try:
-                os.write(fd, (json.dumps(rec) + "\n").encode("utf-8"))
-            finally:
-                os.close(fd)
-        except Exception:
-            pass
-
-    atexit.register(_write_trace)
-'''
-
-
-# ---------------------------------------------------------------------------
 # Run one full live scan and collect every metric + exact output fingerprint
 # ---------------------------------------------------------------------------
 def _http_json(url: str, data: dict | None = None, timeout: float = 15.0) -> dict:
@@ -1159,10 +796,8 @@ def run_one_scan(
 ) -> dict:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="noc-bench-"))
     shim_dir = tmp / "shim"
-    shim_dir.mkdir()
-    (shim_dir / "sitecustomize.py").write_text(SITECUSTOMIZE_SRC, encoding="utf-8")
     bin_dir = tmp / "bin"
-    install_failing_curl(bin_dir)
+    write_sitecustomize(shim_dir, bin_dir=bin_dir)
     trace_file = tmp / "trace.jsonl"
     pids_file = tmp / "pids.txt"
 
@@ -1171,35 +806,21 @@ def run_one_scan(
 
     stub = StubServer(app_dir / "bruqi_detection_map.json", new_conn_delay=new_conn_delay, no_cf503=no_cf503)
     stub.start()
-    ultra_port = free_port()
-    base_url = f"http://127.0.0.1:{ultra_port}"
 
-    env = {
-        "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+    extra_env = {
         "HOME": str(tmp),
-        "HOST": "127.0.0.1",
-        "PORT": str(ultra_port),
-        "SCAN_ENABLED": "1",
-        "INCOGNITON_DISABLE": "1",
-        "PYTHONPATH": str(shim_dir) + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
         "ULTRA_STUB_PORT": str(stub.port),
         "ULTRA_TRACE_FILE": str(trace_file),
         "ULTRA_PIDS_FILE": str(pids_file),
         "ULTRA_STUB_FORCE_STDLIB": "1",
     }
     if not no_cse:
-        env["GOOGLE_API_KEY"] = "stub-google-key"
-        env["GOOGLE_CSE_ID"] = "stub-cse-cx"
+        extra_env["GOOGLE_API_KEY"] = "stub-google-key"
+        extra_env["GOOGLE_CSE_ID"] = "stub-cse-cx"
 
-    proc = subprocess.Popen(
-        [sys.executable, "live_stream_site.py", "--no-open"],
-        cwd=app_dir,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-    )
+    proc = None
+    err_fh = None
+    base_url = ""
     slug = ""
     old_sigterm = signal.getsignal(signal.SIGTERM)
     old_sigint = signal.getsignal(signal.SIGINT)
@@ -1211,14 +832,16 @@ def run_one_scan(
     signal.signal(signal.SIGINT, _on_term)
 
     try:
-        for _ in range(100):
-            try:
-                if urllib.request.urlopen(base_url + "/healthz", timeout=1).status == 200:
-                    break
-            except OSError:
-                time.sleep(0.05)
-        else:
-            raise RuntimeError("ultra server did not start")
+        proc, err_fh, _err_path, base_url = start_ultra_server(
+            app_dir,
+            scan_enabled=True,
+            shim_dir=shim_dir,
+            bin_dir=bin_dir,
+            extra_env=extra_env,
+            capture_err=False,
+            start_new_session=True,
+            wait_steps=100,
+        )
 
         t_scan_start = time.monotonic()
         resp = _http_json(
@@ -1299,32 +922,14 @@ def run_one_scan(
                     pass
 
         analysis = analyze_trace(reqs, procs, t_scan_start, t_scan_end)
-        rep = final_state.get("report") or {}
-        output_sig = {
-            "total": int(rep.get("total") or 0),
-            "likely": int(rep.get("likely") or 0),
-            "possible": int(rep.get("possible") or 0),
-            "direct_media": int(rep.get("direct_media") or 0),
-            "pages": int(rep.get("pages") or 0),
-            "domains": sorted((d["domain"], d["n"]) for d in (rep.get("domains") or [])),
-            "aliases": sorted(rep.get("aliases") or []),
-            "cse_sites": sorted(s["domain"] for s in (rep.get("cse_sites") or [])),
-            "gallery_count": len(final_assets.get("gallery") or []),
-            "gimages_count": len(final_assets.get("gimages") or []),
-            "scan_rc": (final_state.get("scan") or {}).get("rc"),
-            "links_all_count": len(links_all),
-            "links_all_sha": hashlib.sha256("\n".join(links_all).encode()).hexdigest()[:16],
-            "export_likely_count": len(export_likely),
-            "export_likely_sha": hashlib.sha256("\n".join(export_likely).encode()).hexdigest()[:16],
-            "export_possible_count": len(export_possible),
-            "export_possible_sha": hashlib.sha256("\n".join(export_possible).encode()).hexdigest()[:16],
-            "export_media_count": len(export_media),
-            "export_media_sha": hashlib.sha256("\n".join(export_media).encode()).hexdigest()[:16],
-            "links_all": links_all,
-            "export_likely": export_likely,
-            "export_possible": export_possible,
-            "export_media": export_media,
-        }
+        output_sig = output_fingerprint(
+            final_state,
+            links_all,
+            assets=final_assets,
+            export_likely=export_likely,
+            export_possible=export_possible,
+            export_media=export_media,
+        )
 
         return {
             "wall_s": wall_s,
@@ -1340,7 +945,7 @@ def run_one_scan(
     finally:
         signal.signal(signal.SIGTERM, old_sigterm)
         signal.signal(signal.SIGINT, old_sigint)
-        if slug and proc.poll() is None:
+        if slug and proc is not None and proc.poll() is None:
             try:
                 urllib.request.urlopen(
                     urllib.request.Request(f"{base_url}/api/scan/cancel?job={slug}", data=b"", method="POST"),
@@ -1348,12 +953,7 @@ def run_one_scan(
                 )
             except Exception:
                 pass
-        kill_recorded_pgrps(pids_file, [proc.pid])
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                pass
+        stop_ultra_server(proc, err_fh, pids_file=pids_file)
         stub.stop()
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1520,23 +1120,6 @@ def analyze_trace(reqs: list[dict], procs: list[dict], t_start: float, t_end: fl
         "total_child_sys_cpu_s": round(total_sys_cpu, 3),
         "subprocesses": proc_summary,
     }
-
-
-def diff_outputs(base_out: dict, pr_out: dict) -> list[str]:
-    diffs = []
-    scalar_keys = (
-        "total", "likely", "possible", "direct_media", "pages",
-        "gallery_count", "gimages_count", "scan_rc",
-    )
-    for k in scalar_keys:
-        if base_out.get(k) != pr_out.get(k):
-            diffs.append(f"{k}: base={base_out.get(k)} != pr={pr_out.get(k)}")
-    list_keys = ("export_likely", "export_possible", "export_media", "links_all", "domains", "aliases", "cse_sites")
-    for k in list_keys:
-        if base_out.get(k) != pr_out.get(k):
-            sb, sp = set(map(str, base_out.get(k) or [])), set(map(str, pr_out.get(k) or []))
-            diffs.append(f"{k}: base={len(base_out.get(k) or [])} pr={len(pr_out.get(k) or [])} missing={len(sb-sp)} extra={len(sp-sb)}")
-    return diffs
 
 
 def check_host_caps(base_runs: list[dict], pr_runs: list[dict]) -> list[str]:
