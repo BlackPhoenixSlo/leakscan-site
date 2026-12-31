@@ -126,3 +126,31 @@ def test_cached_wall_filter_never_hides_appended_swapped_or_newly_aliased_images
             break
     assert got == 15, f"newly-aliased domain hid images: emitted {got} != 15"
     assert hub.total == 0
+
+
+def test_cache_survives_the_crawlers_resorting_and_stays_bounded(tmp_path, monkeypatch):
+    """leak_crawler re-sorts its checkpoint by size every time a site finishes: unchanged sites must stay cached at
+    their new position, and entries for old positions / vanished sites must not pile up."""
+    L = _load_ultra()
+    root = tmp_path / "ultra"
+    (root / "webscans").mkdir(parents=True)
+    monkeypatch.setattr(L, "HERE", str(root))
+    pfx = "webscans/webscan_sort"
+    L._write_real_aliases(pfx, ["janedoee"])
+    crawl_p = root / f"{pfx}.crawl.json"
+    calls = []
+    orig = L._wall_keep_media
+    monkeypatch.setattr(L, "_wall_keep_media", lambda r, t: calls.append(r["domain"]) or orig(r, t))
+    hub, recs = L.Hub(), []
+    for i in range(12):
+        recs.insert(0, {"domain": f"site{i:02d}.example", "pages": [],   # each new site is bigger: goes first
+                        "media": [f"https://site{i:02d}.example/m/janedoee-{k}.jpg" for k in range(5 + i)]})
+        crawl_p.write_text(json.dumps(recs), encoding="utf-8")
+        os.utime(crawl_p, ns=(0, (i + 1) * 1_000_000_000))
+        L._stream_new_media(hub, pfx)
+    assert len(calls) == 12, f"unchanged sites filtered again: {len(calls)} calls for 12 sites"
+    assert len(hub._wall_keep_cache) == 12
+    crawl_p.write_text(json.dumps(recs[:3]), encoding="utf-8")
+    os.utime(crawl_p, ns=(0, 99 * 1_000_000_000))
+    L._stream_new_media(hub, pfx)
+    assert len(hub._wall_keep_cache) == 3

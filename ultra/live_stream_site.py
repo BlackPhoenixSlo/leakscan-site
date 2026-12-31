@@ -1132,7 +1132,7 @@ class Hub:
                        "domains": [], "by_domain": {}, "aliases": []}
         self._seen: set[str] = set()
         self._seen_norm: set[str] = set()   # normalized-URL dedup for the live wall (mirror/param dupes)
-        self._wall_keep_cache: dict = {}    # dom -> [tokens, media_tuple, keep_list, start_idx]
+        self._wall_keep_cache: dict = {}    # (dom, nth) -> [tokens, media_tuple, keep_list, start_idx]
         self._ver = 0
         self._asset_ver = 0
         self._rep_sig = None
@@ -2467,18 +2467,23 @@ def _stream_new_media(hub: Hub, prefix: str, cap: int = 90, per_domain: int = 4)
     if not cp:
         return 0
     tokens = frozenset(_handle_tokens(prefix))
-    wcache = hub._wall_keep_cache
+    old, wcache = hub._wall_keep_cache, {}              # rebuilt each call: entries gone from the crawl are dropped
+    hub._wall_keep_cache = wcache
+    nth: dict = {}
     lanes = []
-    for idx, r in enumerate(load_crawl(cp)):
+    for r in load_crawl(cp):
         media = r.get("media") or ()
         if not media:
             continue
         dom = r["domain"]
-        ckey = (idx, dom)
+        # not the list position: the crawler re-sorts its checkpoint by size every time a site finishes
+        ckey = (dom, nth.get(dom, 0))
+        nth[dom] = ckey[1] + 1
         m_tup = tuple(media)
-        ent = wcache.get(ckey)
+        ent = old.get(ckey)
         if ent is not None and ent[0] == tokens and ent[1] == m_tup:
             keep, start_i = ent[2], ent[3]
+            wcache[ckey] = ent
         else:
             keep = _wall_keep_media(r, tokens)          # clean-parity: real leaks only, junk domains out
             start_i = 0
