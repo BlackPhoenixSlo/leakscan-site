@@ -385,12 +385,14 @@ def tiles_by_domain_from_crawl(crawl_file, domains, per_domain=15, over_fetch=3)
             cand = by_dom.get(rd, [])[: per_domain * over_fetch]
             if not cand:
                 continue
-            tiles = []
-            for t in ex.map(_fetch_media_tile, cand):
-                if t:
-                    tiles.append(t)
-                if len(tiles) >= per_domain:
-                    break
+            tiles, idx = [], 0
+            while idx < len(cand) and len(tiles) < per_domain:
+                need = per_domain - len(tiles)
+                batch = cand[idx: idx + need]
+                idx += len(batch)
+                for t in ex.map(_fetch_media_tile, batch):
+                    if t:
+                        tiles.append(t)
             if tiles:
                 out[rd] = tiles
     return out
@@ -442,13 +444,16 @@ def tiles_from_crawl(crawl_file, tokens, hosts, limit=80):
             t["host"] = hosts[0]                                # but fall back just in case
         return t
 
-    tiles = []
+    tiles, idx = [], 0
+    pool = cand[: limit * 2]
     with cf.ThreadPoolExecutor(max_workers=10) as ex:
-        for t in ex.map(_fetch, cand[: limit * 2]):
-            if t:
-                tiles.append(t)
-            if len(tiles) >= limit:
-                break
+        while idx < len(pool) and len(tiles) < limit:
+            need = limit - len(tiles)
+            batch = pool[idx: idx + need]
+            idx += len(batch)
+            for t in ex.map(_fetch, batch):
+                if t:
+                    tiles.append(t)
     return tiles
 
 
@@ -486,10 +491,14 @@ def main():
     handle = _handle_from_query(query)
     total = cse.get("google_total")
     site_hosts = [s.get("domain", "") for s in cse.get("sites", []) if s.get("domain")]
-    imgtiles = (tiles_from_gallery(a.gallery_file, site_hosts, limit=80)
-                or tiles_from_images_dir(a.images_dir, site_hosts, limit=80))
+    gal_tiles = tiles_from_gallery(a.gallery_file, site_hosts, limit=80)
+    dir_tiles = [] if gal_tiles else tiles_from_images_dir(a.images_dir, site_hosts, limit=80)
+    imgtiles = gal_tiles or dir_tiles
     tiles = list(imgtiles or cse.get("img_meta") or [{"data": d, "title": "", "host": ""} for d in cse.get("images", [])])
     base_n = len(tiles)
+    base_src = ("curated gallery" if gal_tiles else
+                "collect_images photos" if dir_tiles else
+                "cse thumbnails" if base_n else None)
     # ALWAYS enrich the Images grids with the freshly-crawled leak photos (real full-size leaks). These
     # are EXTRA screenshots when CSE is active, and the SOLE source when CSE is 429'd — so the 'Google
     # search results' strip is always richer and never goes blank. Deduped by data URI against the base.
@@ -585,9 +594,6 @@ def main():
                 shots.append({"local_path": fn, "domain": d, "page_url": drows[0]["link"],
                               "title": f"Google · site:{d}"})
         b.close()
-    base_src = ("curated gallery" if tiles_from_gallery(a.gallery_file, site_hosts) else
-                "collect_images photos" if tiles_from_images_dir(a.images_dir, site_hosts) else
-                "cse thumbnails" if base_n else None)
     src = (f"{base_src} + {crawl_n} crawl media" if base_src and crawl_n else
            base_src if base_src else "crawl media (CSE unavailable)")
     n_img = sum(1 for s in shots if str(s["local_path"]).startswith("google_images"))
