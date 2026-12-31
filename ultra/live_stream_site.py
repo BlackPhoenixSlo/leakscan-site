@@ -3925,6 +3925,7 @@ function loadDomainLinks(det){
 }
 function renderGroups(byDomain,domains){
   const wrap=$('groups');if(!wrap)return;
+  [...wrap.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&domCount[dm]==null)c.remove();});
   domains.forEach((d,i)=>{
     let det=wrap.querySelector('details[data-dom="'+CSS.escape(d.domain)+'"]');
     if(!det){
@@ -4298,7 +4299,14 @@ function applyReport(rep,byDomain){
   renderChips(rep);
   domCount={};rep.domains.forEach(d=>domCount[d.domain]=d.n);
   repPages=rep.pages||0;                              // kept for the chat context (no Pages card now)
-  if(byDomain)_byDom=byDomain;_doms=rep.domains;      // kept for the downloadable results card
+  Object.keys(_byDom).forEach(k=>{if(domCount[k]==null)delete _byDom[k];});
+  if(byDomain){
+    Object.keys(byDomain).forEach(k=>{
+      if(domCount[k]==null)return;
+      const inc=byDomain[k]||[],cur=_byDom[k];
+      if(!cur||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;
+    });
+  }_doms=rep.domains;      // merge without truncating fuller domain lists, while honoring shrink/removal
   setNum('h_leaks',rep.total);setNum('h_sites',rep.domains.length);
   setNum('s_total',rep.total);setNum('s_likely',rep.likely);setNum('s_sites',rep.domains.length);
   setNum('s_dm',rep.direct_media);
@@ -4320,7 +4328,7 @@ function applyReport(rep,byDomain){
     : (scanning ? "Scanning… results are filling in live below." : "No scan yet — enter a handle below and hit Start.");
   $('feed').hidden=!scanning;
   renderBars(rep.domains);
-  if(byDomain){renderGroups(byDomain,rep.domains);renderTop(byDomain,rep.domains);}
+  if(byDomain){renderGroups(_byDom,rep.domains);renderTop(_byDom,rep.domains);}
   renderMega(rep.mega);
   renderGoogle();                                     // de-duped leak-image evidence (fed by _byDom)
   renderLiveSiteTiles();                              // per-domain Site-screenshot tiles fill MID-SCAN
@@ -4534,7 +4542,7 @@ $('scancancel').onclick=()=>{$('scancancel').textContent='stopping…';fetch(api
 function resetReportTiles(){                            // clear a previous campaign's live-rendered content before a new scan
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearInterval(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
   renderedShots.clear();_evSeen.clear();_evQueue=[];if(_evObs){_evObs.disconnect();_evObs=null;}
-  _assetSig='';_grpSig='';_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_assetsReady=false;
+  _assetSig='';_grpSig='';_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_assetsReady=false;
   $('shotgrid').innerHTML='';$('gmason').innerHTML='';$('grids').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
   $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();_cseSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
@@ -4638,8 +4646,13 @@ function openStream(){                                // (re)bind the live repor
 if(JOB)showShare();
 wireExport();
 openStream();
-setInterval(()=>{fetch(api('/api/state')).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{})},5000);
-loadSessions();setInterval(loadSessions,4000);   // "Live scans on this server" panel — running/queued/history for everyone
+let _donePolls=0;
+setInterval(()=>{
+  const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
+  if(settled){if(_donePolls>=2)return;_donePolls++;}else{_donePolls=0;}
+  fetch(api('/api/state')).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
+},5000);
+loadSessions();if(!JOB)setInterval(loadSessions,4000);   // "Live scans on this server" panel — running/queued/history for everyone
 </script></body></html>
 """
 
