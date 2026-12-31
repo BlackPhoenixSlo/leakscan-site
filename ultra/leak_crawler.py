@@ -162,6 +162,11 @@ def fetch(url, timeout=15, retries=2, hdrs=None):
     `hdrs` now carries only the EXTRA headers a caller needs. Under curl_cffi the
     default header set is Chrome's own, and overriding it would undo the
     impersonation that gets us past Cloudflare in the first place."""
+    cached = fetch_common.cache_get(url, extra_headers=hdrs, max_bytes=900000)
+    if cached is not None:
+        status, final_url, body = cached
+        _note_blocked(url, status, body)
+        return status, final_url, body
     host = urllib.parse.urlparse(url).netloc
     for attempt in range(retries + 1):
         _throttle(host)

@@ -35,12 +35,18 @@ process is back to the 33%-blocked path. Check ``BACKEND`` and say so.
 """
 from __future__ import annotations
 
+import contextlib
 import gzip
+import json
+import os
 import re
+import sqlite3
 import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 # ── transport ────────────────────────────────────────────────────────────────
 try:
@@ -69,6 +75,110 @@ HEADERS = {
 
 DEFAULT_MAX_BYTES = 900_000
 
+_CACHE_TLS = threading.local()
+
+
+def current_cache_path() -> str:
+    p = getattr(_CACHE_TLS, "path", None)
+    if p is not None:
+        return p
+    return os.environ.get("ULTRA_HTTP_CACHE", "")
+
+
+def _close_tls_conn():
+    conn = getattr(_CACHE_TLS, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _CACHE_TLS.conn = None
+        _CACHE_TLS.conn_path = ""
+
+
+@contextlib.contextmanager
+def use_cache(path: str):
+    prev = getattr(_CACHE_TLS, "path", None)
+    _CACHE_TLS.path = path or ""
+    try:
+        yield
+    finally:
+        _close_tls_conn()
+        _CACHE_TLS.path = prev
+
+
+def _cache_conn(path: str):
+    if not path:
+        return None
+    if getattr(_CACHE_TLS, "conn", None) is not None and getattr(_CACHE_TLS, "conn_path", "") == path:
+        return _CACHE_TLS.conn
+    _close_tls_conn()
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS pages ("
+        "url TEXT NOT NULL, hdr TEXT NOT NULL, status INTEGER NOT NULL, "
+        "final_url TEXT NOT NULL, body BLOB NOT NULL, truncated INTEGER NOT NULL, "
+        "PRIMARY KEY (url, hdr))"
+    )
+    _CACHE_TLS.conn = conn
+    _CACHE_TLS.conn_path = path
+    return conn
+
+
+def _hdr_key(extra_headers) -> str:
+    if not extra_headers:
+        return ""
+    return json.dumps(sorted((str(k).lower(), str(v)) for k, v in extra_headers.items()), separators=(",", ":"))
+
+
+def _cacheable(status: int, body: str) -> bool:
+    return status in (200, 404, 410) and not is_blocked(status, body)
+
+
+def cache_get(url, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES):
+    path = current_cache_path()
+    if not path:
+        return None
+    try:
+        conn = _cache_conn(path)
+        row = conn.execute(
+            "SELECT status, final_url, body, truncated FROM pages WHERE url=? AND hdr=?",
+            (url, _hdr_key(extra_headers)),
+        ).fetchone()
+        if row is None:
+            return None
+        status, final_url, blob, truncated = row
+        body = zlib.decompress(blob).decode("utf-8", "replace") if blob else ""
+        if truncated and len(body) < max_bytes:
+            return None
+        return int(status), final_url, body[:max_bytes]
+    except Exception:
+        return None
+
+
+def cache_put(url, status, final_url, body, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES, truncated=None):
+    path = current_cache_path()
+    if not path or not _cacheable(status, body):
+        return
+    try:
+        conn = _cache_conn(path)
+        raw = body.encode("utf-8", "replace") if body else b""
+        blob = zlib.compress(raw, 1) if raw else b""
+        trunc = int(bool(truncated)) if truncated is not None else (1 if len(raw) >= max_bytes else 0)
+        conn.execute(
+            "INSERT OR REPLACE INTO pages (url, hdr, status, final_url, body, truncated) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (url, _hdr_key(extra_headers), int(status), str(final_url or url), blob, trunc),
+        )
+    except Exception:
+        pass
+
 
 def http_get(url, timeout=15, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES):
     """GET `url`. Returns ``(status, final_url, body)``.
@@ -79,13 +189,22 @@ def http_get(url, timeout=15, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES):
     Unlike the urllib version this replaces, the body of a NON-200 is kept rather
     than discarded: ``is_blocked`` needs it to tell a bot wall from a plain refusal.
     """
+    hit = cache_get(url, extra_headers=extra_headers, max_bytes=max_bytes)
+    if hit is not None:
+        return hit
+
     if _curl is not None:
         try:
             r = _curl.get(url, impersonate=IMPERSONATE, timeout=timeout,
                           headers=extra_headers or None, allow_redirects=True,
                           verify=False)
-            body = r.text or ""
-            return r.status_code, str(r.url or url), body[:max_bytes]
+            text = r.text or ""
+            trunc = len(text) > max_bytes
+            body = text[:max_bytes]
+            final_url = str(r.url or url)
+            cache_put(url, r.status_code, final_url, body,
+                      extra_headers=extra_headers, max_bytes=max_bytes, truncated=trunc)
+            return r.status_code, final_url, body
         except Exception:
             return 0, url, ""
 
@@ -93,16 +212,28 @@ def http_get(url, timeout=15, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES):
     try:
         req = urllib.request.Request(url, headers=hdrs)
         with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
-            raw = r.read(max_bytes)
+            raw = r.read(max_bytes + 1)
+            trunc = len(raw) > max_bytes
+            raw = raw[:max_bytes]
             if r.headers.get("content-encoding") == "gzip":
                 raw = gzip.decompress(raw)
-            return r.status, r.geturl(), raw.decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        try:
-            raw = e.read(max_bytes)
+                trunc = trunc or len(raw) > max_bytes
+                raw = raw[:max_bytes]
             body = raw.decode("utf-8", "replace")
+            final_url = r.geturl()
+            cache_put(url, r.status, final_url, body,
+                      extra_headers=extra_headers, max_bytes=max_bytes, truncated=trunc)
+            return r.status, final_url, body
+    except urllib.error.HTTPError as e:
+        trunc = False
+        try:
+            raw = e.read(max_bytes + 1)
+            trunc = len(raw) > max_bytes
+            body = raw[:max_bytes].decode("utf-8", "replace")
         except Exception:
             body = ""
+        cache_put(url, e.code, url, body,
+                  extra_headers=extra_headers, max_bytes=max_bytes, truncated=trunc)
         return e.code, url, body
     except Exception:
         return 0, url, ""

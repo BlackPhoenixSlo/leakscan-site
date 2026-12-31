@@ -1362,9 +1362,9 @@ class ScanJob:
                     pass
         self._log("■ scan cancelled")
 
-    def _run_pipeline(self, argv, line_cb=None) -> int:
+    def _run_pipeline(self, argv, line_cb=None, env=None) -> int:
         import subprocess
-        proc = subprocess.Popen(argv, cwd=HERE, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(argv, cwd=HERE, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
                                 start_new_session=True)   # own group → cancel kills children
         with self.cv:
@@ -1384,7 +1384,7 @@ class ScanJob:
                 if proc in self._procs:
                     self._procs.remove(proc)
 
-    def _render_gshots_live(self, common):
+    def _render_gshots_live(self, common, env=None):
         """Render the Google-Images grids from the GROWING crawl checkpoint MID-SCAN, so the strip
         fills while the deep crawl is still running — not only at the phase-2 finish. Single-flight
         (a render already in flight skips the trigger) and non-blocking (own daemon thread), so it
@@ -1401,7 +1401,7 @@ class ScanJob:
 
         def _work():
             try:
-                self._run_pipeline(common + ["--only", "gshots"])
+                self._run_pipeline(common + ["--only", "gshots"], env=env)
             except Exception as e:
                 self._log(f"  (mid-scan gshots render skipped: {e})")
             finally:
@@ -1421,19 +1421,24 @@ class ScanJob:
         # so the scan chases every alias's leaks, not just the handle the operator typed. Best-effort:
         # a network hiccup here must never block a scan. "No variations" turns this off — the scan
         # then runs on exactly the names the operator typed.
+        _wipe_webscan_scratch(prefix)           # start FRESH — never reuse a prior scan's crawl/cache
+        cache_path = os.path.join(HERE, f"{prefix}.pagecache.sqlite")
+        scan_env = dict(os.environ, ULTRA_HTTP_CACHE=cache_path)
         if self._no_variations:
             self._log("  ↳ name variations OFF — scanning only the handle + aliases you typed "
                       "(no title-harvest of extra re-upload handles)")
         else:
             try:
+                import fetch_common as _fc
                 from title_aliases import harvest_aliases
                 # pass the handle as name too, so a run-together handle also probes its display-name
                 # slug forms (janedoee → jane-doe); pass the operator's extra aliases as `seeds`
                 # so each of THOSE is probed too (typing 'qzv1p' surfaces aliasone / examplelee.xo).
                 # harvest_aliases auto-extends its own budget per seed, so no scaling needed here.
                 extra = [a for a in (aliases or []) if a.strip()]
-                discovered = harvest_aliases(handle=handle, name=handle, seeds=extra,
-                                             rounds=2, max_urls=48, timeout=12)
+                with _fc.use_cache(cache_path):
+                    discovered = harvest_aliases(handle=handle, name=handle, seeds=extra,
+                                                 rounds=2, max_urls=48, timeout=12)
                 fresh = [a for a in discovered if a.lower() not in {n.lower() for n in names}]
                 if fresh:
                     names += fresh
@@ -1441,7 +1446,6 @@ class ScanJob:
                               + ", ".join(fresh[:12]) + (" …" if len(fresh) > 12 else ""))
             except Exception as e:
                 self._log(f"  ↳ title-harvest skipped ({type(e).__name__}: {e})")
-        _wipe_webscan_scratch(prefix)           # start FRESH — never reuse a prior scan's crawl/cache
         # Publish the CLEAN real-username list (handle + user + title-harvested, BEFORE the pipeline's
         # combinatorial expansion) so EVERY report — live, final, or rebuilt from disk — shows all the
         # actual usernames as hero chips, not just the one handle or the examplexo1/_x junk variants.
@@ -1547,13 +1551,13 @@ class ScanJob:
                              + ([] if first else ["--resume-crawl"]))
                     self._log(f"── live crawl wave {pump['waves'] + 1} · {len(batch)} new domain(s) "
                               f"({len(crawled_set)} crawled so far) → leaks stream while the scan runs ──")
-                    self._run_pipeline(argvp)            # blocks until this wave's crawl finishes
+                    self._run_pipeline(argvp, env=scan_env)            # blocks until this wave's crawl finishes
                     pump["waves"] += 1
                     first = False
                     # the wave just wrote a fresh {prefix}.crawl.json checkpoint — refresh the
                     # Google-Images strip from it NOW so the grids fill mid-scan (single-flight, so
                     # back-to-back waves don't pile up renders; each render overwrites the last).
-                    self._render_gshots_live(common)
+                    self._render_gshots_live(common, env=scan_env)
 
             try:
                 if not self._cancelled:
@@ -1567,7 +1571,7 @@ class ScanJob:
                         self._log("── PHASE 1/2 · Google + CSE evidence ‖ presence scan ‖ rolling crawl (concurrent) ──")
                         # run the CSE image evidence CONCURRENTLY with the presence scan so the Google
                         # images render in seconds instead of after the whole 375-domain scan.
-                        t_cse = threading.Thread(target=lambda: cse_rc.__setitem__("rc", self._run_pipeline(p1_cse)),
+                        t_cse = threading.Thread(target=lambda: cse_rc.__setitem__("rc", self._run_pipeline(p1_cse, env=scan_env)),
                                                  daemon=True)
                         t_cse.start()
                     # rolling crawl pump: fires partial-crawl waves on found domains AS the scan discovers
@@ -1575,7 +1579,7 @@ class ScanJob:
                     pump["thread"] = threading.Thread(target=_crawl_pump, daemon=True)
                     pump["thread"].start()
                     # streams the presence scan + link cards; _on_scan_line feeds the pump's found-domain set
-                    rc_scan = self._run_pipeline(p1_scan, line_cb=_on_scan_line)
+                    rc_scan = self._run_pipeline(p1_scan, line_cb=_on_scan_line, env=scan_env)
                     scan_running["on"] = False           # let the pump drain its last waves and exit
                     if t_cse:
                         t_cse.join()
@@ -1596,7 +1600,7 @@ class ScanJob:
                             if not self._gshots_busy:
                                 break
                         time.sleep(0.5)
-                    rc2 = self._run_pipeline(phase2)
+                    rc2 = self._run_pipeline(phase2, env=scan_env)
             finally:
                 _BIG_SCAN_LOCK.release()
             rc = 1 if self._cancelled else (rc2 if rc2 is not None else (rc1 if rc1 is not None else 1))
@@ -1623,6 +1627,11 @@ class ScanJob:
                 self.cv.notify_all()
             _sh.rmtree(tmp, ignore_errors=True)
             _cleanup_scan_tmps(prefix)
+            for suf in ("", "-wal", "-shm"):
+                try:
+                    os.remove(cache_path + suf)
+                except OSError:
+                    pass
             if on_release:
                 try:
                     on_release()

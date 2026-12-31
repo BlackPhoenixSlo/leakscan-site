@@ -32,6 +32,7 @@ import re
 import sys
 import urllib.parse
 
+import fetch_common
 from leak_crawler import fetch
 
 # ---------------------------------------------------------------- title parsing
@@ -261,6 +262,14 @@ def harvest_aliases(urls=None, handle=None, name=None, seeds=None, campaign=None
         frontier += _candidate_urls(s)
     frontier = list(dict.fromkeys(frontier))
 
+    cache_path = fetch_common.current_cache_path()
+
+    def _probe_url(u):
+        if cache_path:
+            with fetch_common.use_cache(cache_path):
+                return _title_of(u, timeout)
+        return _title_of(u, timeout)
+
     for _rnd in range(max(1, rounds)):
         batch = [u for u in frontier if u not in fetched][:max(0, max_urls - len(fetched))]
         if not batch:
@@ -268,7 +277,7 @@ def harvest_aliases(urls=None, handle=None, name=None, seeds=None, campaign=None
         fetched.update(batch)
         new_aliases = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            for url, title in zip(batch, ex.map(lambda u: _title_of(u, timeout), batch)):
+            for url, title in zip(batch, ex.map(_probe_url, batch)):
                 if not title:
                     continue
                 found = aliases_from_title(title)
