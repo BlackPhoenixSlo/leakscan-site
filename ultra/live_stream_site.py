@@ -919,6 +919,20 @@ _MEDIA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 _media_cache: "collections.OrderedDict" = collections.OrderedDict()
 _media_lock = threading.Lock()
+# url -> (retry_at, (ctype, raw body or None)): a dead image must not reach the leak site on every view
+_media_failed: "collections.OrderedDict" = collections.OrderedDict()
+_MEDIA_FAILED_CAP = 4000
+_MEDIA_RETRY_SOON = 300          # 429 / 5xx / timeout / reset
+_MEDIA_RETRY_LATE = 6 * 3600     # 403 / 404 / 410 / not an image / undecodable
+
+
+def _media_fail_put(url: str, res, wait: float) -> None:
+    with _media_lock:
+        _media_failed[url] = (time.monotonic() + wait, res)
+        _media_failed.move_to_end(url)
+        total = sum(len(v[1][1] or b"") for v in _media_failed.values())
+        while len(_media_failed) > _MEDIA_FAILED_CAP or total > _MEDIA_CACHE_MAX_BYTES:
+            total -= len(_media_failed.popitem(last=False)[1][1][1] or b"")
 _MEDIA_CACHE_CAP = 500
 _MEDIA_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _MEDIA_MAX_BYTES = 10_000_000
@@ -1010,9 +1024,13 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         if hit is not None:
             _media_cache.move_to_end(key)
             return hit
+        dead = _media_failed.get(url)
+        if dead is not None and time.monotonic() < dead[0]:
+            return dead[1]
     import urllib.request
     res = (None, None)
     cacheable = False
+    wait = _MEDIA_RETRY_LATE
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": _MEDIA_UA, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
@@ -1023,11 +1041,16 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         if len(data) <= _MEDIA_MAX_BYTES and (not ctype or ctype.startswith("image/")):
             ct, body, cacheable = _encode_thumb_bytes(data, ctype or "image/jpeg", width, accept_webp=use_webp)
             res = (ct, body)
-    except Exception:
+    except Exception as e:
         res = (None, None)
+        if getattr(e, "code", 0) not in (401, 403, 404, 410, 451):
+            wait = _MEDIA_RETRY_SOON
     if cacheable and res[1]:
         with _media_lock:
             _bytes_cache_put(_media_cache, key, res, _MEDIA_CACHE_CAP, _MEDIA_CACHE_MAX_BYTES)
+            _media_failed.pop(url, None)
+    else:
+        _media_fail_put(url, res, wait)
     return res
 
 
