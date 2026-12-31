@@ -851,9 +851,13 @@ except Exception:
 
 _thumb_cache: "collections.OrderedDict" = collections.OrderedDict()
 _thumb_lock = threading.Lock()
+_thumb_inflight: dict = {}
+_disk_prune_lock = threading.Lock()
 _THUMB_CACHE_CAP = 512
 _THUMB_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _CACHE_ITEM_MAX_BYTES = 1 * 1024 * 1024
+_DISK_THUMB_MAX_FILES = 512
+_DISK_THUMB_MAX_BYTES = 32 * 1024 * 1024
 
 
 def _bytes_cache_put(cache: "collections.OrderedDict", key, val, cap: int, max_bytes: int) -> None:
@@ -869,6 +873,123 @@ def _bytes_cache_put(cache: "collections.OrderedDict", key, val, cap: int, max_b
             total -= len(old[1])
 
 
+def _resize_thumb_im(im, width: int):
+    w0, h0 = im.size
+    max_h = max(width * 2, 1)
+    scale = min(1.0, width / max(1, w0), max_h / max(1, h0))
+    tw = max(1, round(w0 * scale))
+    th = max(1, round(h0 * scale))
+    if im.format == "JPEG" and scale < 1.0:
+        im.draft("RGB", (tw, th))
+    if im.mode not in ("RGB", "L"):
+        im = im.convert("RGB")
+    w, h = im.size
+    if w > tw or h > th:
+        im = im.resize((tw, th), _PILImage.BILINEAR, reducing_gap=2.0)
+    return im
+
+
+def _disk_thumb_dir() -> str:
+    return os.path.join(HERE, ".live_sessions", ".thumb_cache")
+
+
+def _disk_thumb_path(full: str, sig, width: int, fmt: str) -> str:
+    h = hashlib.sha256(f"{full}|{sig[0]}|{sig[1]}|{sig[2]}|{width}|{fmt}".encode("utf-8")).hexdigest()[:24]
+    return os.path.join(_disk_thumb_dir(), f"{h}.{fmt}")
+
+
+def _valid_thumb_magic(data: bytes, fmt: str) -> bool:
+    if len(data) < 12:
+        return False
+    if fmt == "webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return data[:2] == b"\xff\xd8"
+
+
+def _disk_thumb_get(full: str, sig, width: int, fmt: str):
+    if sig is None:
+        return None
+    dpath = _disk_thumb_path(full, sig, width, fmt)
+    try:
+        with open(dpath, "rb") as fh:
+            data = fh.read(_CACHE_ITEM_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > _CACHE_ITEM_MAX_BYTES or not _valid_thumb_magic(data, fmt):
+        try:
+            os.remove(dpath)
+        except OSError:
+            pass
+        return None
+    try:
+        os.utime(dpath, None)
+    except OSError:
+        pass
+    return ("image/webp" if fmt == "webp" else "image/jpeg"), data
+
+
+def _disk_thumb_prune(cdir: str) -> None:
+    if not _disk_prune_lock.acquire(blocking=False):
+        return
+    try:
+        now = time.time()
+        entries = []
+        total = 0
+        with os.scandir(cdir) as it:
+            for e in it:
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                if ".tmp." in e.name:
+                    if now - st.st_mtime > 60:
+                        try:
+                            os.remove(e.path)
+                        except OSError:
+                            pass
+                    continue
+                if e.is_file():
+                    entries.append((st.st_mtime_ns, st.st_size, e.path))
+                    total += st.st_size
+        if len(entries) <= _DISK_THUMB_MAX_FILES and total <= _DISK_THUMB_MAX_BYTES:
+            return
+        entries.sort()
+        keep = len(entries)
+        for _mt, sz, p in entries:
+            if keep <= _DISK_THUMB_MAX_FILES and total <= _DISK_THUMB_MAX_BYTES:
+                break
+            try:
+                os.remove(p)
+                keep -= 1
+                total -= sz
+            except OSError:
+                pass
+    except OSError:
+        pass
+    finally:
+        _disk_prune_lock.release()
+
+
+def _disk_thumb_put(full: str, sig, width: int, fmt: str, data: bytes) -> None:
+    if sig is None or not data or len(data) > min(_CACHE_ITEM_MAX_BYTES, _DISK_THUMB_MAX_BYTES):
+        return
+    cdir = _disk_thumb_dir()
+    dpath = _disk_thumb_path(full, sig, width, fmt)
+    tmp = f"{dpath}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        os.makedirs(cdir, exist_ok=True)
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, dpath)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return
+    _disk_thumb_prune(cdir)
+
+
 def asset_bytes(full: str, ext: str, width: int, accept_webp: bool = False):
     """Return (content_type, bytes). With width>0 and Pillow present, downscale to `width`px
     and cache — the CSE grid PNGs are ~2.5 MB each, so serving a ~40 KB JPEG/WebP thumbnail instead
@@ -877,36 +998,70 @@ def asset_bytes(full: str, ext: str, width: int, accept_webp: bool = False):
         with open(full, "rb") as fh:
             return CTYPE.get(ext, "application/octet-stream"), fh.read()
     use_webp = bool(accept_webp and _HAVE_WEBP)
+    fmt = "webp" if use_webp else "jpeg"
     sig = _file_sig(full)
-    key = (full, width, sig, "webp" if use_webp else "jpeg")
+    key = (full, width, sig, fmt)
     with _thumb_lock:
         hit = _thumb_cache.get(key)
         if hit is not None:
             _thumb_cache.move_to_end(key)
             return hit
-    try:
-        from io import BytesIO
-        with _PILImage.open(full) as im:
-            w0, h0 = im.size
-            if im.format == "JPEG" and w0 > width:
-                im.draft("RGB", (width, max(1, round(h0 * width / w0))))
-            if im.mode not in ("RGB", "L"):
-                im = im.convert("RGB")
-            w, h = im.size
-            if w > width:
-                im = im.resize((width, max(1, round(h * width / w))), _PILImage.BILINEAR)
-            buf = BytesIO()
-            if use_webp:
-                im.save(buf, "WEBP", quality=68, method=2)
-                res = ("image/webp", buf.getvalue())
-            else:
-                im.save(buf, "JPEG", quality=72, optimize=True)
-                res = ("image/jpeg", buf.getvalue())
-    except Exception:
+        box = _thumb_inflight.get(key)
+        if box is None:
+            box = [threading.Event(), None, None]
+            _thumb_inflight[key] = box
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        box[0].wait(timeout=15)
+        if box[2] is not None:
+            raise box[2]
+        if box[1] is not None:
+            return box[1]
         with open(full, "rb") as fh:
             return CTYPE.get(ext, "application/octet-stream"), fh.read()
-    with _thumb_lock:
-        _bytes_cache_put(_thumb_cache, key, res, _THUMB_CACHE_CAP, _THUMB_CACHE_MAX_BYTES)
+
+    res = None
+    err = None
+    try:
+        dhit = _disk_thumb_get(full, sig, width, fmt)
+        if dhit is not None:
+            res = dhit
+            with _thumb_lock:
+                _bytes_cache_put(_thumb_cache, key, res, _THUMB_CACHE_CAP, _THUMB_CACHE_MAX_BYTES)
+        else:
+            encoded = False
+            try:
+                from io import BytesIO
+                with _PILImage.open(full) as im:
+                    im = _resize_thumb_im(im, width)
+                    buf = BytesIO()
+                    if use_webp:
+                        im.save(buf, "WEBP", quality=68, method=2)
+                        res = ("image/webp", buf.getvalue())
+                    else:
+                        im.save(buf, "JPEG", quality=72, optimize=True)
+                        res = ("image/jpeg", buf.getvalue())
+                    encoded = True
+            except Exception:
+                with open(full, "rb") as fh:
+                    res = (CTYPE.get(ext, "application/octet-stream"), fh.read())
+            if encoded and res and res[1]:
+                _disk_thumb_put(full, sig, width, fmt, res[1])
+                with _thumb_lock:
+                    _bytes_cache_put(_thumb_cache, key, res, _THUMB_CACHE_CAP, _THUMB_CACHE_MAX_BYTES)
+    except BaseException as exc:
+        err = exc
+    finally:
+        box[1] = res
+        box[2] = err
+        with _thumb_lock:
+            if _thumb_inflight.get(key) is box:
+                _thumb_inflight.pop(key, None)
+        box[0].set()
+    if err is not None:
+        raise err
     return res
 
 
@@ -919,20 +1074,7 @@ _MEDIA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 _media_cache: "collections.OrderedDict" = collections.OrderedDict()
 _media_lock = threading.Lock()
-# url -> (retry_at, (ctype, raw body or None)): a dead image must not reach the leak site on every view
-_media_failed: "collections.OrderedDict" = collections.OrderedDict()
-_MEDIA_FAILED_CAP = 4000
-_MEDIA_RETRY_SOON = 300          # 429 / 5xx / timeout / reset
-_MEDIA_RETRY_LATE = 6 * 3600     # 403 / 404 / 410 / not an image / undecodable
-
-
-def _media_fail_put(url: str, res, wait: float) -> None:
-    with _media_lock:
-        _media_failed[url] = (time.monotonic() + wait, res)
-        _media_failed.move_to_end(url)
-        total = sum(len(v[1][1] or b"") for v in _media_failed.values())
-        while len(_media_failed) > _MEDIA_FAILED_CAP or total > _MEDIA_CACHE_MAX_BYTES:
-            total -= len(_media_failed.popitem(last=False)[1][1][1] or b"")
+_media_inflight: dict = {}
 _MEDIA_CACHE_CAP = 500
 _MEDIA_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _MEDIA_MAX_BYTES = 10_000_000
@@ -948,14 +1090,7 @@ def _encode_thumb_bytes(data: bytes, ctype: str, width: int, accept_webp: bool =
         with _PILImage.open(BytesIO(data)) as im:
             if getattr(im, "is_animated", False):
                 im.seek(0)
-            w0, h0 = im.size
-            if im.format == "JPEG" and w0 > width:
-                im.draft("RGB", (width, max(1, round(h0 * width / w0))))
-            if im.mode not in ("RGB", "L"):
-                im = im.convert("RGB")
-            w, h = im.size
-            if w > width:
-                im = im.resize((width, max(1, round(h * width / w))), _PILImage.BILINEAR)
+            im = _resize_thumb_im(im, width)
             buf = BytesIO()
             if use_webp:
                 im.save(buf, "WEBP", quality=68, method=2)
@@ -1024,13 +1159,20 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         if hit is not None:
             _media_cache.move_to_end(key)
             return hit
-        dead = _media_failed.get(url)
-        if dead is not None and time.monotonic() < dead[0]:
-            return dead[1]
+        box = _media_inflight.get(key)
+        if box is None:
+            box = [threading.Event(), (None, None)]
+            _media_inflight[key] = box
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        box[0].wait(timeout=15)
+        return box[1]
+
     import urllib.request
     res = (None, None)
     cacheable = False
-    wait = _MEDIA_RETRY_LATE
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": _MEDIA_UA, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
@@ -1041,16 +1183,16 @@ def fetch_remote_thumb(url: str, width: int, accept_webp: bool = False):
         if len(data) <= _MEDIA_MAX_BYTES and (not ctype or ctype.startswith("image/")):
             ct, body, cacheable = _encode_thumb_bytes(data, ctype or "image/jpeg", width, accept_webp=use_webp)
             res = (ct, body)
-    except Exception as e:
+    except Exception:
         res = (None, None)
-        if getattr(e, "code", 0) not in (401, 403, 404, 410, 451):
-            wait = _MEDIA_RETRY_SOON
-    if cacheable and res[1]:
+    finally:
+        box[1] = res
         with _media_lock:
-            _bytes_cache_put(_media_cache, key, res, _MEDIA_CACHE_CAP, _MEDIA_CACHE_MAX_BYTES)
-            _media_failed.pop(url, None)
-    else:
-        _media_fail_put(url, res, wait)
+            if cacheable and res[1]:
+                _bytes_cache_put(_media_cache, key, res, _MEDIA_CACHE_CAP, _MEDIA_CACHE_MAX_BYTES)
+            if _media_inflight.get(key) is box:
+                _media_inflight.pop(key, None)
+        box[0].set()
     return res
 
 
