@@ -3485,7 +3485,7 @@ _JS_MANGLE_SYMS = (
     "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
     "_byDom", "_doms", "_domSig", "_odoA", "_wasScan", "_pollId", "_pollTick", "_stopPoll", "_armPoll", "_maybeStopPoll",
-    "_scanTimers", "_scanT", "_wireCancel", "_sGen",
+    "_scanTimers", "_scanT", "_wireCancel", "_sGen", "_lastSeq", "_wallIn", "_scanAC",
     "_frOn", "_frRaf", "_schedCommit", "_flushFrame", "_flushNow", "_flushParts", "_flushScan", "_scanDirty", "_flushExp", "_flushFeed", "_flushWall", "_flushShots", "_tx", "_stW",
     "_pSt", "_pFeed", "_pWall", "_pShot", "_pAst", "_pEnd", "_pLog", "_pLogR", "_pScM", "_wSS", "_wGD", "_pPulse", "_pMile", "_pTst", "_pExp",
     "_barMap", "_grpMap", "_topMap", "_barsSig", "_grpSig", "_topSig", "_galsoSig", "_megaSig", "_progSig", "_wallCnt",
@@ -4751,8 +4751,6 @@ code{font:12px var(--m);color:#cbd0f5;background:rgba(124,92,255,.14);padding:1p
 .live .d{position:relative;width:8px;height:8px;border-radius:50%;background:var(--ok)}
 .live.in-view .d::after{content:"";position:absolute;inset:0;border-radius:50%;background:inherit;animation:pulse 1.6s ease-out infinite}
 .live.report .d{background:var(--acc2)}
-.live.scanning{color:var(--warn);border-color:rgba(245,183,78,.4);background:rgba(245,183,78,.1)}
-.live.scanning .d{background:var(--warn)}
 @keyframes pulse{0%{transform:scale(1);opacity:.7}70%{transform:scale(3.2);opacity:0}100%{transform:scale(3.2);opacity:0}}
 .controls{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .toggle,.btn{display:inline-flex;align-items:center;gap:9px;cursor:pointer;user-select:none;background:var(--card);border:var(--b);padding:7px 13px;border-radius:999px;font-size:13px;color:var(--tx)}
@@ -4816,6 +4814,8 @@ body.tab-hidden *,body.tab-hidden *::before,body.tab-hidden *::after{animation:n
 .btn.opt[aria-pressed=true]:before{content:'✕'}
 /*@end:landing*/
 /*@split:scan*/
+.live.scanning{color:var(--warn);border-color:rgba(245,183,78,.4);background:rgba(245,183,78,.1)}
+.live.scanning .d{background:var(--warn)}
 .progwrap{position:sticky;top:0;z-index:40;max-width:1000px;margin:0 auto;padding:0 20px 8px;display:flex;align-items:center;gap:10px}
 .progwrap[hidden]{display:none}
 .progwrap .progsteps{flex:1;display:flex;gap:4px;height:6px;align-items:stretch}
@@ -4959,17 +4959,8 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 .wb{width:46px;height:46px;border-radius:50%;background:rgba(42,43,47,.94);color:#e8eaed;display:flex;align-items:center;justify-content:center;font-size:23px;flex:0 0 auto}
 .wi2{flex:1;max-width:290px;display:flex;align-items:center;gap:11px;background:rgba(42,43,47,.94);border-radius:999px;padding:12px 19px;color:#e8eaed;font-size:15px}
 .wi2 span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gtwo{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-@media(max-width:720px){.gtwo{grid-template-columns:1fr}}
-.gcol{background:var(--card);border:var(--b);border-radius:14px;padding:15px 17px}
-.gcol h3{margin:0 0 11px;font-size:15px}
-.glist.gscroll{max-height:360px;overflow:auto}
-.grow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:var(--b)}
-.gdom{color:#c7cbf0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gdom:hover,.lg a:hover,.toplist a:hover .tu,.shot .cap a.hostln:hover{color:var(--acc2)}
-.gurls{flex:0 0 auto;font:700 11px var(--m);color:var(--warn);background:rgba(245,183,78,.1);border:1px solid rgba(245,183,78,.3);border-radius:999px;padding:2px 9px}
-.gtop,.toplist,.megalist{list-style:none;margin:0}
-.gtop{padding:0;display:flex;flex-direction:column;gap:9px}
-.gtop li{font-size:12px}.gtop a{color:#8ab4f8;word-break:break-all}.gtop a:hover{text-decoration:underline}
+.lg a:hover,.toplist a:hover .tu,.shot .cap a.hostln:hover{color:var(--acc2)}
+.toplist,.megalist{list-style:none;margin:0}
 .lg{border:var(--b);border-radius:10px;background:var(--bg2);overflow:hidden}
 .lg summary{cursor:pointer;padding:9px 13px;font-weight:600;font-size:13px;display:flex;justify-content:space-between;gap:8px;list-style:none}
 .lg summary::-webkit-details-marker{display:none}
@@ -5015,6 +5006,16 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 .megalist li{display:flex;justify-content:space-between;align-items:baseline;gap:4px 14px;flex-wrap:wrap;padding:10px 0}
 .megalist li+li{border-top:var(--b)}
 .megalist a{color:#fff;font-weight:700;overflow-wrap:anywhere}.megalist span{color:var(--mut);font-size:13px}
+.gtwo{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:720px){.gtwo{grid-template-columns:1fr}}
+.gcol{background:var(--card);border:var(--b);border-radius:14px;padding:15px 17px}
+.gcol h3{margin:0 0 11px;font-size:15px}
+.glist.gscroll{max-height:360px;overflow:auto}
+.grow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:var(--b)}
+.gdom{color:#c7cbf0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gdom:hover{color:var(--acc2)}
+.gurls{flex:0 0 auto;font:700 11px var(--m);color:var(--warn);background:rgba(245,183,78,.1);border:1px solid rgba(245,183,78,.3);border-radius:999px;padding:2px 9px}
+.gtop{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:9px}
+.gtop li{font-size:12px}.gtop a{color:#8ab4f8;word-break:break-all}.gtop a:hover{text-decoration:underline}
 /*@end:actions*/
 /*@split:card*/
 .cardpop{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;padding:20px;background:rgba(6,7,18,.86);backdrop-filter:blur(6px)}
@@ -5226,7 +5227,7 @@ const D=document,$=id=>D.getElementById(id),ce=t=>D.createElement(t),fmt=n=>Math
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
 function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);const qs=p.toString();return path+(qs?('?'+qs):'');}
-let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,_sGen=0,es=null;
+let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,_sGen=0,_lastSeq=-1,es=null;
 const _scanTimers=[];
 function _scanT(f,m){const i=setTimeout(f,m);_scanTimers.push(i);return i;}
 const odo={},_odoA={},_inV={},lastScan={running:false,handle:'',status:'',progress:''},_ld={},U=window.__U;
@@ -5276,7 +5277,7 @@ function _flushParts(t){
   if(_pWall.length&&typeof _flushWall==='function')_flushWall(_pWall.splice(0));
   if(_pShot.length&&typeof _flushShots==='function')_flushShots(_pShot.splice(0));
   if(_wSS&&typeof renderSiteShotGrids==='function'){_wSS=false;renderSiteShotGrids();}
-  if(_wGD&&typeof renderGoogleDeep==='function'){_wGD=false;renderGoogleDeep();if(_lastRep&&typeof renderGoogleAlso==='function')renderGoogleAlso(_lastRep);}
+  if(_wGD&&typeof renderGoogleDeep==='function'){_wGD=false;renderGoogleDeep();if(_lastRep){const r=_lastRep;if((r.cse_sites&&r.cse_sites.length)||(r.top_leaks&&r.top_leaks.length))_need('actions',()=>renderGoogleAlso(_lastRep),1);else{const b=$('galsosec');if(b&&!b.hidden)b.hidden=true;}}}
   let more=0;
   for(const id in _odoA){
     const a=_odoA[id],k=Math.max(0,Math.min(1,(t-a.t0)/800)),v=a.from+(a.to-a.from)*(1-Math.pow(1-k,3));
@@ -5596,7 +5597,7 @@ function renderLiveSiteTiles(){
     const img=domRepImg(dom);if(!img)return;
     const c=domFilesFor(dom);
     const el=document.createElement('div');el.className='shot';if(an)el.classList.add('an');
-    el.innerHTML=`<img loading=lazy decoding=async src="/media?u=${encodeURIComponent(img)}&w=520">`+
+    el.innerHTML=`<img loading=lazy decoding=async src="/media?u=${encodeURIComponent(img)}&w=360">`+
       `<div class=scan></div><div class=stamp>LEAK</div><div class=rv>🔒 click to reveal</div>`+
       `<div class=cap>${hostLink(dom,'')}${c!=null?`<span class=c>${fmt(c)} files</span>`:''}</div>`;
     el.querySelector('img').onerror=()=>{el.remove();delete _liveTiles[dom];_shotPill();};
@@ -5808,18 +5809,6 @@ function renderGoogleDeep(){
   if(_gdeepNext<nP){_wGD=true;_schedCommit();}
   enableDrag(strip);if(box.hidden)box.hidden=false;
 }
-function renderGoogleAlso(rep){
-  const box=$('galsosec');if(!box||!rep)return;
-  const sites=rep.cse_sites||[],top=rep.top_leaks||[];
-  if(!sites.length&&!top.length){if(!box.hidden)box.hidden=true;return;}
-  const sig=(rep.google_total||0)+'|'+sites.map(s=>s.domain+':'+(s.occ||0)+':'+(s.url||'')).join(',')+'|'+top.join(',');
-  if(sig===_galsoSig)return;_galsoSig=sig;
-  const tot=rep.google_total?'~'+fmt(rep.google_total):'';
-  $('galead').innerHTML=tot?'Google is indexing <b>'+tot+' results</b> for your name across <b>'+sites.length+'+ sites</b> — the public pages anyone finds just by searching. We get them delisted from Google too.':'Public pages indexing your name across <b>'+sites.length+'+ sites</b>.';
-  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom href="${esc(s.url||'https://'+s.domain)}" ${_BL}>${esc(s.domain)}</a><span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
-  $('gtop').innerHTML=top.map(u=>`<li><a href="${esc(u)}" ${_BL}>${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
-  if(box.hidden)box.hidden=false;
-}
 function assetSig(c){return c?(c.gallery||0)+'/'+(c.cse||0)+'/'+(c.grids||0)+'/'+(c.linkcards||0)+'/'+(c.gimages||0):'';}
 function refreshAssetsIfGrew(c){
   if(!c)return;const sig=assetSig(c),g=_sGen;if(sig===_assetSig)return;_assetSig=sig;
@@ -5841,7 +5830,7 @@ function renderGroups(byDomain,domains){
   if(sig===_grpSig&&wrap.children.length===domains.length&&!dirtyOpen)return;
   _grpSig=sig;
   _grpMap.forEach((rec,dm)=>{if(domCount[dm]==null){clearTimeout(rec.det._retryT);rec.det._retryT=null;rec.det.remove();_grpMap.delete(dm);}});
-  const frag=D.createDocumentFragment();
+  const frag=D.createDocumentFragment(),ld=(det,q)=>{const g=_sGen;_need('actions',()=>{if(_sGen===g&&det.open)loadDomainLinks(det);},q);};
   domains.forEach((d,i)=>{
     let rec=_grpMap.get(d.domain);
     const ns=String(d.n);
@@ -5849,13 +5838,13 @@ function renderGroups(byDomain,domains){
       const det=ce('details');det.className='lg';det.setAttribute('data-dom',d.domain);det.dataset.want=ns;
       det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
       const nEl=det.querySelector('[data-n]');
-      det.addEventListener('toggle',()=>{if(det.open){det._retryN=0;const g=_sGen;_need('actions',()=>{if(_sGen===g&&det.open)loadDomainLinks(det);});}else{clearTimeout(det._retryT);det._retryT=null;}});
+      det.addEventListener('toggle',()=>{if(det.open){det._retryN=0;ld(det);}else{clearTimeout(det._retryT);det._retryT=null;}});
       det.style.order=i;
       rec={det,nEl,n:ns,ord:i};_grpMap.set(d.domain,rec);frag.appendChild(det);
     }else{
       const det=rec.det;
       if(rec.n!==ns){rec.n=ns;det.dataset.want=ns;_tx(rec.nEl,'· '+fmt(d.n));}
-      if(det.open&&det.dataset.loaded!==ns){const g=_sGen;_need('actions',()=>{if(_sGen===g&&det.open)loadDomainLinks(det);},1);}
+      if(det.open&&det.dataset.loaded!==ns)ld(det,1);
       if(rec.ord!==i){rec.ord=i;det.style.order=i;}
     }
   });
@@ -5967,7 +5956,7 @@ function showCardPop(url,nm){if(_cardUrl&&_cardUrl!==url)_revU(_cardUrl);_cardUr
 function maybeShowCardPopup(rep){
   if(_cardPopped||!rep||rep.phase==='scanning'||!(rep.total>0)||_cardAutoSaved===(JOB||'x'))return;
   _cardPopped=true;
-  _scanT(()=>_need('card',()=>buildCard({preview:true,done:true}),1),1500);
+  _scanT(()=>{if(_cardAutoSaved!==(JOB||'x'))_need('card',()=>buildCard({preview:true,done:true}),1);},1500);
 }
 /*@end:report*/
 
@@ -6223,6 +6212,18 @@ function renderMega(packs){
   _tx($('megapill'),fmt(packs.length)+(packs.length===1?' folder':' folders'));
   const ul=$('megalist');if(ul&&ul._html!==html){ul._html=html;ul.innerHTML=html;}
 }
+function renderGoogleAlso(rep){
+  const box=$('galsosec');if(!box||!rep)return;
+  const sites=rep.cse_sites||[],top=rep.top_leaks||[];
+  if(!sites.length&&!top.length){if(!box.hidden)box.hidden=true;return;}
+  const sig=(rep.google_total||0)+'|'+sites.map(s=>s.domain+':'+(s.occ||0)+':'+(s.url||'')).join(',')+'|'+top.join(',');
+  if(sig===_galsoSig)return;_galsoSig=sig;
+  const tot=rep.google_total?'~'+fmt(rep.google_total):'';
+  $('galead').innerHTML=tot?'Google is indexing <b>'+tot+' results</b> for your name across <b>'+sites.length+'+ sites</b> — the public pages anyone finds just by searching. We get them delisted from Google too.':'Public pages indexing your name across <b>'+sites.length+'+ sites</b>.';
+  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom href="${esc(s.url||'https://'+s.domain)}" ${_BL}>${esc(s.domain)}</a><span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
+  $('gtop').innerHTML=top.map(u=>`<li><a href="${esc(u)}" ${_BL}>${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
+  if(box.hidden)box.hidden=false;
+}
 function _makeLinkLi(l){const li=ce('li'),a=ce('a');li.dataset.u=l.url;a.href=l.url;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);li.appendChild(a);return li;}
 function renderDomainLinks(ul,links){
   const list=(links||[]).slice(0,800);ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
@@ -6404,7 +6405,7 @@ function _wireCancel(){const cx=$('scancancel');if(cx){cx.textContent='■ Cance
 _wireCancel();
 function openScan(){document.body.classList.add('scanopen');$('scanpanel').scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>$('scanhandle').focus(),250)}
 function resetReportTiles(){
-  ++_sGen;if(_scanAC){_scanAC.abort();_scanAC=new AbortController();}_wallIn.forEach(im=>{if(!im.complete)im.src='';});_wallIn=[];
+  ++_sGen;_lastSeq=-1;_stopPoll();if(_scanAC){_scanAC.abort();_scanAC=new AbortController();}_wallIn.forEach(im=>{if(!im.complete)im.src='';});_wallIn=[];
   _scanTimers.forEach(clearTimeout);_scanTimers.length=0;
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearTimeout(_wallPump);_wallPump=null;}if(_tileIO)_tileIO.disconnect();if(_panIO)_panIO.disconnect();_imgC.forEach(v=>_revU(v.o));_imgC.clear();$('livewall').innerHTML='';
   if(_ssTimer){clearTimeout(_ssTimer);_ssTimer=null;}
@@ -6475,6 +6476,7 @@ function onSnapshot(e){
   renderChips(s.report);
   if(typeof MILES!=='undefined'){mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;}
   if(s.assets||s.assets_streamed)_assetSig=assetSig(s.asset_counts);
+  _lastSeq=s.seq!=null?s.seq:-1;
   _pSt=null;   // older than this snapshot
   applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();
   if(PHASE==='idle'&&U&&U.sessions)_idleForm();
@@ -6496,7 +6498,7 @@ function onAssets(e){
 function onBatch(e){
   const {events,state}=JSON.parse(e.data);
   if(typeof applyReport!=='function')return;
-  if(state)_pSt=state;
+  if(state){if(state.seq!=null&&state.seq>_lastSeq)_lastSeq=state.seq;_pSt=state;}
   if(events&&events.length){
     for(let i=0;i<events.length;i++){
       const ev=events[i];
@@ -6518,7 +6520,7 @@ function _pollTick(){
   const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
   if(settled){if(!_wasScan||_donePolls>=2){_stopPoll();return;}_donePolls++;}else{_donePolls=0;}
   const g=_sGen;
-  if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{if(_sGen!==g)return;_pSt=null;applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();}).catch(()=>{});
+  if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{if(_sGen!==g||(D.body.classList.contains('scandone')&&s.scan&&s.scan.running)||(s.seq!=null&&s.seq<_lastSeq))return;if(s.seq!=null)_lastSeq=s.seq;_pSt=null;applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();}).catch(()=>{});
 }
 function openStream(skipSeq,skipVer){
   if(es){try{es.close()}catch(e){}}

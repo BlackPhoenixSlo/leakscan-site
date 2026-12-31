@@ -90,7 +90,7 @@ function makeEl(tag) {
     },
     querySelector(sel) {
       if (sel === '.bt>i' || sel === '.fill') return { style: {} };
-      if (sel === '.tk' || sel === 'a.tu' || sel === '[data-n]' || sel === '[data-ul]') return makeEl('span');
+      if (sel === '.tk' || sel === 'a.tu' || sel === '[data-n]' || sel === '[data-ul]' || sel === 'img') return makeEl('span');
       return null;
     },
     querySelectorAll(sel) {
@@ -393,5 +393,63 @@ setImmediate(() => {
   if (String(byId.exportbox.value || '').includes('old.example')) { console.error('old links in the new report'); process.exit(1); }
   if (byId.exportload.textContent === 'loading…' || byId.exportload.disabled) { console.error('button stuck'); process.exit(1); }
   if (byId.wallcount.textContent !== '0 shown') { console.error('wall count of the old report:', byId.wallcount.textContent); process.exit(1); }
+});
+""")
+
+
+def test_live_tiles_share_wall_width_and_stale_poll_never_restarts_scanning():
+    """Fails before fix: live shot tiles hit /media at w=520 (duplicating wall w=360), lagged /api/state reverts done->scanning after scandone, and maybeShowCardPopup double-builds after maybeAutoSaveCard."""
+    _run_node(_HARNESS + r"""
+// 1) renderLiveSiteTiles must request /media at w=360 (same cache key as pumpWall) instead of w=520
+ctx.setPhase('scanning');
+ctx.applyReport({
+  phase: 'scanning', total: 5, likely: 5, possible: 0, pages: 0, direct_media: 5,
+  handle: 'janedoee', aliases: [], domains: [{ domain: 'a.example', n: 5, s: 1 }],
+}, { 'a.example': [{ url: 'https://a.example/m0000.jpg', kind: 'image', bucket: 'LIKELY' }] });
+const shotHtml = byId.shotgrid.children.map(c => c.innerHTML).join('');
+if (!shotHtml.includes('&w=360') || shotHtml.includes('&w=520')) {
+  console.error('renderLiveSiteTiles used mismatched /media width:', shotHtml);
+  process.exit(1);
+}
+
+// 2) A lagged /api/state with scan.running=true or older seq arriving after scandone must not revert PHASE to scanning
+let resolvePoll;
+ctx.fetch = url => String(url).includes('/api/state')
+  ? new Promise(res => { resolvePoll = res; })
+  : Promise.resolve({ ok: true, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
+ctx._pollTick();
+ctx.onBatch({ data: JSON.stringify({
+  events: [],
+  state: { seq: 50, mode: 'report', status: 'done', done: true,
+    report: { phase: 'done', total: 20, likely: 20, possible: 0, pages: 0, direct_media: 20, domains: [], aliases: [] },
+    by_domain: {}, scan: { running: false, handle: 'janedoee', status: 'done' } },
+}) });
+ctx._flushNow();
+body.classList.add('scandone');
+ctx.setPhase('done');
+resolvePoll({ ok: true, json: () => Promise.resolve({
+  seq: 40, mode: 'report', status: 'scanning', done: false,
+  report: { phase: 'scanning', total: 10, likely: 10, possible: 0, pages: 0, direct_media: 10, domains: [], aliases: [] },
+  by_domain: {}, scan: { running: true, handle: 'janedoee', status: 'scanning' },
+}) });
+
+// 3) maybeShowCardPopup timer must skip buildCard once maybeAutoSaveCard has already saved for this JOB
+let cardBuilds = 0;
+ctx.buildCard = () => { cardBuilds++; };
+ctx.maybeShowCardPopup({ phase: 'done', total: 20 });
+ctx.maybeAutoSaveCard(true);
+for (const [id, t] of [...activeTimeouts.entries()]) {
+  if (t.ms === 1500) { activeTimeouts.delete(id); t.fn(); }
+}
+
+setImmediate(() => {
+  if (body.classList.contains('phase-scanning') || !body.classList.contains('phase-done')) {
+    console.error('stale /api/state reverted phase back to scanning after scandone');
+    process.exit(1);
+  }
+  if (cardBuilds !== 1) {
+    console.error('expected 1 buildCard call (auto-save only), got:', cardBuilds);
+    process.exit(1);
+  }
 });
 """)
