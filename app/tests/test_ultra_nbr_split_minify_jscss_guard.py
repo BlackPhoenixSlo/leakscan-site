@@ -309,3 +309,97 @@ Promise.resolve().then(() => Promise.resolve()).then(() => {
 """
     r = subprocess.run([node, "-e", harness], input=json.dumps(by_name), capture_output=True, text=True, timeout=15)
     assert r.returncode == 0, f"split JS execution failed:\n{r.stderr or r.stdout}"
+
+
+def test_prefix_mode_root_shows_sessions_without_is_report(tmp_path):
+    """In --prefix mode, / drops class=is-report and loads the sessions bundle so #sessionssec renders."""
+    root = _setup_demo_root(tmp_path)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(root),
+        "HOST": "127.0.0.1",
+        "PORT": str(port),
+        "SCAN_ENABLED": "0",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "live_stream_site.py", "--no-open", "--prefix", "webscans/webscan_demo"],
+        cwd=root,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(base + "/healthz", timeout=1)
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            pytest.fail("ultra --prefix did not start")
+
+        _, _, _, raw_home = _get(base + "/", {"Accept-Encoding": "gzip"})
+        home = raw_home.decode("utf-8")
+        assert "class=is-report" not in home
+        refs = list(dict.fromkeys(re.findall(r'(?:href|src)="(/static/[^"]+)"', home)))
+        sess_url = next((u for u in refs if re.match(r"/static/sessions\.[0-9a-f]+\.js$", u)), None)
+        css_url = next((u for u in refs if re.match(r"/static/landing_ext\.[0-9a-f]+\.css$", u)), None)
+        assert sess_url, f"missing sessions bundle on --prefix /: {refs}"
+        assert css_url, f"missing landing_ext CSS on --prefix /: {refs}"
+        st_c, _, _, _ = _get(base + css_url, {"Accept-Encoding": "gzip"})
+        st_s, _, _, sess_raw = _get(base + sess_url, {"Accept-Encoding": "gzip"})
+        assert st_c == 200 and st_s == 200
+
+        # Execute the exact script sequence served on --prefix / in Node VM and verify #sessionssec renders
+        scripts = []
+        for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", home, re.S):
+            attrs, body = m.group(1), m.group(2)
+            sm = re.search(r'src="(/static/[^"]+)"', attrs)
+            if sm:
+                assert sm.group(1) == sess_url
+                scripts.append(sess_raw.decode("utf-8"))
+            elif "application/json" not in attrs:
+                scripts.append(body)
+
+        node = shutil.which("node")
+        assert node, "node required"
+        vm_check = r"""
+const fs = require('fs'), vm = require('vm');
+const scripts = JSON.parse(fs.readFileSync(0, 'utf8'));
+const byId = {};
+const mk = () => ({ dataset: {}, attrs: {}, style: {}, children: [], childNodes: [], hidden: false, innerHTML: '', textContent: '',
+  classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+  setAttribute(k, v){ this.attrs[k] = String(v); }, getAttribute(k){ return this.attrs[k] || null; },
+  addEventListener(){}, querySelector(){ return null; }, querySelectorAll(){ return []; }, appendChild(c){ this.children.push(c); return c; } });
+let fetchedSessions = 0;
+const fakeList = JSON.stringify([{ slug: 'demoReport01', handle: 'democreator', state: 'done', total: 65, sites: 4 }]);
+const ctx = {
+  URL, URLSearchParams, Set, Map, Math, Date, JSON, Object, Array, String, Number, RegExp, Error, Promise,
+  encodeURIComponent, decodeURIComponent, CSS: { escape: s => s }, performance: { now: () => 0 },
+  requestAnimationFrame: () => 0, setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  addEventListener: () => {}, sessionStorage: {},
+  EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; this.readyState = 1; },
+  fetch: (u) => { if (String(u).startsWith('/api/sessions')) fetchedSessions++; return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(fakeList), json: () => Promise.resolve(JSON.parse(fakeList)) }); },
+  location: { pathname: '/', search: '', origin: 'http://127.0.0.1:8090', host: '127.0.0.1:8090', reload: () => {} },
+  history: { pushState: () => {} },
+  document: { hidden: false, head: mk(), body: mk(), getElementById: id => byId[id] || (id.startsWith('__') ? null : (byId[id] = mk())),
+    createElement: mk, createDocumentFragment: mk, addEventListener: () => {}, querySelectorAll: () => [] },
+};
+ctx.window = ctx;
+vm.createContext(ctx);
+for (const code of scripts) vm.runInContext(code, ctx);
+Promise.resolve().then(() => Promise.resolve()).then(() => {
+  if (!fetchedSessions) { console.error('--prefix / did not fetch /api/sessions'); process.exit(1); }
+  if (byId.sessionssec.hidden) { console.error('#sessionssec hidden on --prefix /'); process.exit(1); }
+  if (!byId.sesslist.innerHTML.includes('democreator')) { console.error('#sesslist missing row:', byId.sesslist.innerHTML); process.exit(1); }
+});
+"""
+        r = subprocess.run([node, "-e", vm_check], input=json.dumps(scripts), capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, f"--prefix / VM check failed:\n{r.stderr or r.stdout}"
+    finally:
+        proc.kill()
+        proc.wait()

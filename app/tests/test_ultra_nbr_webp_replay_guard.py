@@ -104,10 +104,11 @@ def test_media_thumbs_negotiate_webp_and_inline_cse_thumbs_stay_jpeg(tmp_path):
         sys.path.pop(0)
 
     raw_jpg = _make_jpg(600, 800)
-    ct_j, b_j = L._thumb_from_bytes(raw_jpg, "image/jpeg", 280, accept_webp=False)
-    ct_w, b_w = L._thumb_from_bytes(raw_jpg, "image/jpeg", 280, accept_webp=True)
+    ct_j, b_j = L._thumb_from_bytes(raw_jpg, "image/jpeg", 360, accept_webp=False)
+    ct_w, b_w = L._thumb_from_bytes(raw_jpg, "image/jpeg", 360, accept_webp=True)
     assert ct_j == "image/jpeg" and ct_w == "image/webp"
     assert len(b_w) < len(b_j)
+    assert Image.open(io.BytesIO(b_j)).size == Image.open(io.BytesIO(b_w)).size
 
     root = tmp_path / "ultra_cse"
     (root / "webscans").mkdir(parents=True)

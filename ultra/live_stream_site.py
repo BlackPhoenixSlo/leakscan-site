@@ -2974,13 +2974,26 @@ def _build_static_bundles(page_html: bytes) -> dict:
     landing_gz = gzip.compress(landing_html, compresslevel=9)
 
     run_css = c_base + c_parts.get("report", "") + c_parts.get("scan", "")
-    run_js = j_core + "\n" + j_parts.get("report", "") + "\n" + j_parts.get("scan", "") + "\n__boot()"
+    run_js_body = j_core + "\n" + j_parts.get("report", "") + "\n" + j_parts.get("scan", "")
+    run_js = run_js_body + "\n__boot()"
     running_html = (
         head_report_before + f"<style>{run_css}</style>" + between_style_and_script
         + f"<script>window.__U={u_running};{run_js}</script>"
         + "</body></html>" + tail_end
     ).encode("utf-8")
     running_gz = gzip.compress(running_html, compresslevel=9)
+
+    u_prefix = _umap(("css_chat", "card", "actions", "chat"))
+    prefix_html = (
+        head_before_style
+        + f"<style>{run_css}</style>"
+        + f'<link rel=stylesheet href="{urls["css_landing_ext"]}">'
+        + between_style_and_script
+        + f'<script>window.__U={u_prefix};{run_js_body}</script>'
+        + f'<script src="{urls["sessions"]}"></script><script>__boot()</script>'
+        + "</body></html>" + tail_end
+    ).encode("utf-8")
+    prefix_gz = gzip.compress(prefix_html, compresslevel=9)
 
     rep_css = c_base + c_parts.get("report", "")
     rep_js = j_core + "\n" + j_parts.get("report", "") + "\n__boot()"
@@ -3000,6 +3013,8 @@ def _build_static_bundles(page_html: bytes) -> dict:
         "landing_gz": landing_gz,
         "running_html": running_html,
         "running_gz": running_gz,
+        "prefix_html": prefix_html,
+        "prefix_gz": prefix_gz,
         "boot_pre": boot_pre,
         "boot_mid": boot_mid,
         "boot_tail_plain": boot_tail_plain,
@@ -3016,6 +3031,7 @@ def make_handler(page_html: bytes):
     if bundles:
         landing_html, landing_gz = bundles["landing_html"], bundles["landing_gz"]
         running_html, running_gz = bundles["running_html"], bundles["running_gz"]
+        prefix_html, prefix_gz = bundles["prefix_html"], bundles["prefix_gz"]
         boot_pre = bundles["boot_pre"]
         boot_mid = bundles["boot_mid"]
         boot_tail_plain = bundles["boot_tail_plain"]
@@ -3025,6 +3041,7 @@ def make_handler(page_html: bytes):
         page_html_gz = gzip.compress(page_html, compresslevel=6)
         landing_html, landing_gz = page_html, page_html_gz
         running_html, running_gz = page_html, page_html_gz
+        prefix_html, prefix_gz = page_html, page_html_gz
         page_head, page_tail = page_html.split(b"<script>\n", 1)
         page_body_tail, page_end = page_tail.rsplit(b"</body></html>", 1)
         boot_pre = page_head + b'<script id="__init" type="application/json">'
@@ -3163,7 +3180,7 @@ def make_handler(page_html: bytes):
                 self._send(200, ent["ctype"], ent["raw"], extra=hdrs, pre_gz=ent["gz"])
             elif path in ("/", "/index.html"):
                 if LANDING.prefix or not LANDING.auto:
-                    self._send(200, "text/html; charset=utf-8", running_html, extra=set_cookie, pre_gz=running_gz)
+                    self._send(200, "text/html; charset=utf-8", prefix_html, extra=set_cookie, pre_gz=prefix_gz)
                 else:
                     self._send(200, "text/html; charset=utf-8", landing_html, extra=set_cookie, pre_gz=landing_gz)
             elif is_share and _slug_known(path[3:]):
