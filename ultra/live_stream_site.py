@@ -3237,8 +3237,9 @@ def make_handler(page_html: bytes):
             s_seq = snap["seq"]
             s_ver = ver_box[0] if ver_box else 0
             ev_id = f"{run}:{s_seq}:{s_ver}".encode("ascii")
+            # no id on the snapshot: a cut before the assets frame must not resume as "has everything"
             snap_frame = (
-                b"event: snapshot\nid: " + ev_id + b"\ndata: "
+                b"event: snapshot\ndata: "
                 + json.dumps(snap, separators=(",", ":")).encode("utf-8") + b"\n\n"
             )
             assets_init = assets_box[0] if assets_box else {}
@@ -3308,11 +3309,12 @@ def make_handler(page_html: bytes):
         st_raw = _get_sse_state_bytes(sess, inc_cmd)
         for off in range(0, len(evs), 200):
             chunk = evs[off:off + 200]
-            end_seq = cur_seq if (off + 200 >= len(evs)) else chunk[-1]["seq"]
+            final = off + 200 >= len(evs)           # the state rides once, on the last chunk
+            end_seq = cur_seq if final else chunk[-1]["seq"]
             evs_raw = json.dumps(chunk, separators=(",", ":")).encode("utf-8")
             send_sse(
                 f"event: batch\nid: {run}:{end_seq}:{cur_ver}\ndata: ".encode("ascii")
-                + b'{"events":' + evs_raw + b',"state":' + st_raw + b"}\n\n"
+                + b'{"events":' + evs_raw + (b',"state":' + st_raw if final else b"") + b"}\n\n"
             )
 
     def _pack_json_cached(obj):

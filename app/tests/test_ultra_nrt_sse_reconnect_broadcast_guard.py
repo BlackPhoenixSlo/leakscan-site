@@ -298,3 +298,48 @@ n = L._stream_new_media(hub, "webscans/webscan_em", cap=60, per_domain=4)
 assert n == 60, f"expected 60 emitted, got {n}"
 assert notifies["n"] == 1, f"expected 1 batched notify_all(), got {notifies['n']}"
 """)
+
+
+def test_cut_between_snapshot_and_assets_and_state_once_per_catch_up(tmp_path):
+    """The snapshot frame must carry no id: a viewer cut before `assets` would resume and never get the images.
+    A catch-up split in chunks carries the full state only once, on the last chunk."""
+    _run_py(tmp_path, r"""
+import json, socket, threading
+import live_stream_site as L
+
+sess = L.LiveSession("sseCut000001", handle="janedoee")
+sess.auto = False
+sess.ensure_producer = lambda: None
+sess.scan.running = True
+sess.hub.set_report(L._empty_report(), [])
+with L.SESSIONS_LOCK:
+    L.SESSIONS["sseCut000001"] = sess
+srv = L.ThreadingHTTPServer(("127.0.0.1", 0), L.make_handler(L.PAGE.encode()))
+srv.daemon_threads = True
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+def frames(n, extra=""):
+    s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+    s.sendall(f"GET /api/stream?job=sseCut000001 HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}\r\n".encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf or buf.split(b"\r\n\r\n", 1)[1].count(b"\n\n") < n:
+        c = s.recv(65536)
+        assert c, buf[-200:]
+        buf += c
+    s.close()
+    return [dict(l.split(": ", 1) for l in f.splitlines() if ": " in l)
+            for f in buf.split(b"\r\n\r\n", 1)[1].decode().split("\n\n")[:n]]
+
+snap, assets = frames(2)
+assert (snap["event"], assets["event"]) == ("snapshot", "assets")
+assert "id" not in snap, snap["id"]
+sess.hub.emit_many([("site01.example", f"https://site01.example/m/{i}.jpg", "image") for i in range(450)])
+fs = frames(3, f"Last-Event-ID: {assets['id']}\r\n")
+d = [json.loads(f["data"]) for f in fs]
+assert [len(x["events"]) for x in d] == [200, 200, 50]
+assert ["state" in x for x in d] == [False, False, True]
+# cut after the first chunk: the rest and the state still arrive
+fs = frames(2, f"Last-Event-ID: {fs[0]['id']}\r\n")
+d = [json.loads(f["data"]) for f in fs]
+assert [len(x["events"]) for x in d] == [200, 50] and "state" in d[-1]
+""")
