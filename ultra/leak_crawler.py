@@ -40,6 +40,7 @@ import urllib.parse
 import urllib.request
 
 import fetch_common
+from netloc import registrable_domain
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CTX = fetch_common.CTX
@@ -588,6 +589,27 @@ def adapter_leakgallery(domain, info, aliases, args):
 ADAPTERS = {"leakgallery.com": adapter_leakgallery}
 
 
+def _domain_prio(d, info, carry):
+    tier = 0 if d in carry else (1 if KNOWN_SLUGS.get(d) else 2)
+    heavy = 0 if (d in ADAPTERS or info.get("grid_url") or info.get("idx_type") == "seq") else 1
+    return (tier, heavy, d)
+
+
+_SITE_LOCKS = {}
+_SITE_LOCKS_LK = threading.Lock()
+
+
+def _crawl_one(domain, info, aliases, args):
+    # Mirrors (m.site, xx.site) are separate map entries with separate throttles but one server: with this
+    # many workers they would overlap, so the full crawl walks one mirror of a site at a time.
+    if args.fast:
+        return crawl_domain(domain, info, aliases, args)
+    with _SITE_LOCKS_LK:
+        lock = _SITE_LOCKS.setdefault(registrable_domain(domain), threading.Lock())
+    with lock:
+        return crawl_domain(domain, info, aliases, args)
+
+
 # post url -> (media, source page, item links) it gave in pass 1: --expand pass 2 replays these instead of
 # downloading them again, and still re-asks everything that was refused, empty, missing or cut by the budget.
 _GOOD_POSTS = {}
@@ -898,15 +920,9 @@ def main():
         # fapeza, thothd) even gets picked up. Priority: partial-pass floor (carry — already yielded
         # media) > domains with cached/seed slugs (likely to yield) > everything else. ORDERING ONLY:
         # every domain is still crawled at full depth; this just changes which a free worker grabs next.
-        def _prio(d):
-            if d in carry:
-                return 0
-            if KNOWN_SLUGS.get(d):
-                return 1
-            return 2
-        ordered = sorted(domains.items(), key=lambda kv: (_prio(kv[0]), kv[0]))
+        ordered = sorted(domains.items(), key=lambda kv: _domain_prio(kv[0], kv[1], carry))
         with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
-            futs = {ex.submit(crawl_domain, d, info, alias_set, args): d for d, info in ordered}
+            futs = {ex.submit(_crawl_one, d, info, alias_set, args): d for d, info in ordered}
             done = 0
             for fut in cf.as_completed(futs):
                 r = fut.result()
