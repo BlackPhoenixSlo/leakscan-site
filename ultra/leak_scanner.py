@@ -27,10 +27,13 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.parse
 
 import fetch_common
 import leak_evidence
+from netloc import registrable_domain
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HEADERS = fetch_common.HEADERS
@@ -97,6 +100,10 @@ def main():
     p.add_argument("--variations", action="store_true",
                    help="Auto-expand each name into near-miss handles (username_variations.py).")
     p.add_argument("--var-max", type=int, default=40, help="Max variations per name when --variations.")
+    p.add_argument("--stream-ready", action="store_true",
+                   help="Emit SITE_READY <domain> on stderr once all checks for a registrable site finish.")
+    p.add_argument("--ready-extra", default="",
+                   help="Comma-separated domains (e.g. MAJOR_SITES) to also emit via SITE_READY once scanned.")
     args = p.parse_args()
 
     aliases = list(args.names)
@@ -118,25 +125,84 @@ def main():
         and (args.method == "all" or v.get("method") == args.method)
     }
 
-    tasks = [(d, info, a) for d, info in domains.items() for a in aliases]
+    extra_ready = {d.strip() for d in args.ready_extra.split(",") if d.strip()} if args.stream_ready else set()
+    if args.stream_ready:
+        # Float extra_ready (MAJOR_SITES) heavy sites to the front while keeping all other
+        # domains in their original map order so non-major mirrors are not grouped back-to-back.
+        orig_idx = {d: i for i, d in enumerate(domains)}
+        extra_regs = {registrable_domain(d) for d in domains if d in extra_ready}
+        ordered_domains = sorted(
+            domains.items(),
+            key=lambda kv: (
+                0 if registrable_domain(kv[0]) in extra_regs else 1,
+                0 if (kv[1].get("grid_url") or kv[1].get("idx_type") == "seq") else 1,
+                -(kv[1].get("idx_max") or 0) if registrable_domain(kv[0]) in extra_regs else 0,
+                orig_idx[kv[0]],
+            ),
+        )
+    else:
+        ordered_domains = list(domains.items())
+
+    tasks = [(d, info, a) for d, info in ordered_domains for a in aliases]
+    reg_pending = {}
+    reg_total = {}
+    reg_real_hits = {}
+    reg_deferred = {}
+    reg_done_t = {}
+    reg_sems = {}
+    if args.stream_ready:
+        for d, _info in ordered_domains:
+            reg = registrable_domain(d)
+            reg_pending[reg] = reg_pending.get(reg, 0) + len(aliases)
+            reg_total[reg] = reg_total.get(reg, 0) + len(aliases)
+            reg_sems.setdefault(reg, threading.BoundedSemaphore(2))
+            if d in extra_ready:
+                reg_deferred.setdefault(reg, set()).add(d)
     print(f"Scanning {len(domains)} domains x {len(aliases)} aliases = {len(tasks)} checks ...", file=sys.stderr)
     print(f"  {fetch_common.backend_note()}", file=sys.stderr)
 
+    def _run_check(d, info, a):
+        if args.stream_ready:
+            with reg_sems[registrable_domain(d)]:
+                return check(d, info, a, args.timeout, args.min_occ)
+        return check(d, info, a, args.timeout, args.min_occ)
+
     results = []
     with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
-        futs = [ex.submit(check, d, info, a, args.timeout, args.min_occ) for d, info, a in tasks]
+        futs = [ex.submit(_run_check, d, info, a) for d, info, a in tasks]
         done = 0
         seen_hit_domains = set()
         for fut in cf.as_completed(futs):
             r = fut.result()
             results.append(r)
             done += 1
-            if (r.get("hit") and leak_evidence.is_real(r.get("evidence"))
-                    and r["domain"] not in seen_hit_domains):
+            is_real_hit = bool(r.get("hit") and leak_evidence.is_real(r.get("evidence")))
+            if is_real_hit and r["domain"] not in seen_hit_domains:
                 seen_hit_domains.add(r["domain"])
                 print(f"\n  FOUND {r['domain']} ({r.get('occurrences', 0)} matches)",
                       file=sys.stderr, flush=True)
+            if args.stream_ready:
+                reg = registrable_domain(r["domain"])
+                if is_real_hit:
+                    reg_real_hits.setdefault(reg, set()).add(r["domain"])
+                elif r.get("hit"):
+                    reg_deferred.setdefault(reg, set()).add(r["domain"])
+                reg_pending[reg] -= 1
+                if reg_pending[reg] == 0:
+                    reg_done_t[reg] = time.monotonic()
+                    n_checks = reg_total[reg]
+                    for dom in sorted(reg_real_hits.get(reg, ())):
+                        print(f"\nSITE_READY {dom} {n_checks}", file=sys.stderr, flush=True)
             print(f"\r  {done}/{len(tasks)}", end="", file=sys.stderr, flush=True)
+    if args.stream_ready:
+        now = time.monotonic()
+        streamed = {d for ds in reg_real_hits.values() for d in ds}
+        for reg, doms in sorted(reg_deferred.items()):
+            n_recent = reg_total.get(reg, 0) if (now - reg_done_t.get(reg, 0.0)) < 10.0 else 0
+            for dom in sorted(doms - streamed):
+                print(f"\nSITE_READY {dom} {n_recent}", file=sys.stderr, flush=True)
+        for dom in sorted(extra_ready - set(domains)):
+            print(f"\nSITE_READY {dom} 0", file=sys.stderr, flush=True)
     print("", file=sys.stderr)
 
     hits = [r for r in results if r["hit"]]

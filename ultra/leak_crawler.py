@@ -31,6 +31,7 @@ import csv
 import difflib
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -589,7 +590,9 @@ def adapter_leakgallery(domain, info, aliases, args):
 ADAPTERS = {"leakgallery.com": adapter_leakgallery}
 
 
-def _domain_prio(d, info, carry):
+def _domain_prio(d, info, carry, dur_hint=None):
+    if dur_hint:
+        return (0, -dur_hint.get(d, 0.0), d)
     tier = 0 if d in carry else (1 if KNOWN_SLUGS.get(d) else 2)
     heavy = 0 if (d in ADAPTERS or info.get("grid_url") or info.get("idx_type") == "seq") else 1
     return (tier, heavy, d)
@@ -613,6 +616,23 @@ def _crawl_one(domain, info, aliases, args):
 # post url -> (media, source page, item links) it gave in pass 1: --expand pass 2 replays these instead of
 # downloading them again, and still re-asks everything that was refused, empty, missing or cut by the budget.
 _GOOD_POSTS = {}
+_ON_FIRST_MEDIA = None
+
+
+def _snapshot_out(out):
+    pairs = [[m, src] for m, src in sorted(out["media"].items())]
+    pages = sorted(out["pages"])
+    slugs = list(out["slugs"])
+    return {
+        "domain": out["domain"],
+        "method": out["method"],
+        "slugs": slugs,
+        "pages": pages,
+        "media": sorted(out["media"]),
+        "media_pairs": pairs,
+        "slug_detail": build_slug_detail(slugs, pairs, pages),
+        "blocked": "",
+    }
 
 
 def crawl_domain(domain, info, aliases, args):
@@ -632,6 +652,7 @@ def crawl_domain(domain, info, aliases, args):
     slugs = sorted(discover_slugs(domain, info, aliases, args.timeout, deadline),
                    key=_slug_priority)[: args.max_profiles]
     out["slugs"] = slugs
+    early_notified = [False]
 
     def harvest(url, st_s, post=False):
         """Fetch one page; return True if usable. Collects slug-matched media + item links."""
@@ -670,6 +691,13 @@ def crawl_domain(domain, info, aliases, args):
                 items.append(l)
         if post and kept:
             _GOOD_POSTS[url] = (list(kept), fu or url, items)
+        cb = _ON_FIRST_MEDIA
+        if cb is not None and not early_notified[0] and out["media"]:
+            early_notified[0] = True
+            try:
+                cb(domain, _snapshot_out(out))
+            except Exception:
+                pass
         return True
 
     stop = getattr(args, "early_stop", False)
@@ -780,6 +808,8 @@ def main():
     p.add_argument("--names-file")
     p.add_argument("--map", default=os.path.join(HERE, "bruqi_detection_map.json"))
     p.add_argument("--domains", help="Comma list to restrict to (default: all verified).")
+    p.add_argument("--domains-stdin", action="store_true",
+                   help="Read streaming control lines ('DOMAIN <dom>', 'SEED <path>') from stdin until EOF.")
     p.add_argument("--out", default="data/leak-crawl")
     p.add_argument("--workers", type=int, default=10)
     p.add_argument("--timeout", type=int, default=15)
@@ -850,9 +880,10 @@ def main():
         p.error("Provide at least one alias or --names-file.")
 
     dmap = json.load(open(args.map, encoding="utf-8"))
+    all_verified = {d: v for d, v in dmap.items() if v.get("check_url") and v.get("verified")}
     want = set(d.strip() for d in args.domains.split(",")) if args.domains else None
-    domains = {d: v for d, v in dmap.items()
-               if v.get("check_url") and v.get("verified") and (not want or d in want)}
+    domains = ({} if args.domains_stdin
+               else {d: v for d, v in all_verified.items() if not want or d in want})
 
     # --resume: MERGE onto an existing {out}.json (a prior FAST/SHALLOW partial pass). Its productive
     # domains become a floor (`carry_map`) that stays on the live wall from the first frame — but we do
@@ -889,24 +920,37 @@ def main():
     # frontier injection: profile slugs the discovery stages surfaced but this crawl's own
     # echo-page discovery can't reach (display-name galleries on JS-search sites). Same
     # alias-stem filter as the cache. The Q1 sibling probe then fills the numbered family.
-    if args.seed_slugs and os.path.exists(args.seed_slugs):
+    def _inject_seed_file(path, record_new=None):
+        if not path or not os.path.exists(path):
+            return 0
         try:
-            seed = json.load(open(args.seed_slugs, encoding="utf-8"))
+            seed = json.load(open(path, encoding="utf-8"))
         except Exception:
-            seed = {}
+            return 0
         added = 0
         for d, sl in (seed.items() if isinstance(seed, dict) else []):
+            if not isinstance(sl, list):
+                continue
+            slug_cache[d] = sorted(set(slug_cache.get(d, [])) | set(sl))
             keep = [s for s in sl if any(st in norm(s) for st in alias_stems)]
             if not keep:
                 continue
             before = set(KNOWN_SLUGS.get(d, []))
-            KNOWN_SLUGS[d] = sorted(before | set(keep))
-            added += len(KNOWN_SLUGS[d]) - len(before)
+            after = sorted(before | set(keep))
+            KNOWN_SLUGS[d] = after
+            diff = set(after) - before
+            added += len(diff)
+            if record_new is not None and diff:
+                record_new.setdefault(d, set()).update(diff)
         if added:
             print(f"Seed slugs: injected {added} discovered profile slug(s) into the frontier "
-                  f"from {os.path.basename(args.seed_slugs)}.", file=sys.stderr)
+                  f"from {os.path.basename(path)}.", file=sys.stderr)
+        return added
 
-    def run_pass(alias_set, carry=None):
+    if args.seed_slugs:
+        _inject_seed_file(args.seed_slugs)
+
+    def run_pass(alias_set, carry=None, dur_hint=None):
         # carry = {domain: prior_record} floor from a --resume partial pass. Carried domains stay on the
         # wall from frame 1 (in `remaining` until re-crawled), and each re-crawl UNIONs with its floor so
         # the count never drops. `out` holds finished (merged) records; `remaining` the not-yet-recrawled
@@ -920,7 +964,7 @@ def main():
         # fapeza, thothd) even gets picked up. Priority: partial-pass floor (carry — already yielded
         # media) > domains with cached/seed slugs (likely to yield) > everything else. ORDERING ONLY:
         # every domain is still crawled at full depth; this just changes which a free worker grabs next.
-        ordered = sorted(domains.items(), key=lambda kv: _domain_prio(kv[0], kv[1], carry))
+        ordered = sorted(domains.items(), key=lambda kv: _domain_prio(kv[0], kv[1], carry, dur_hint=dur_hint))
         with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
             futs = {ex.submit(_crawl_one, d, info, alias_set, args): d for d, info in ordered}
             done = 0
@@ -956,8 +1000,148 @@ def main():
         out.extend(remaining.values())   # carried domains never reached this pass (should be none)
         return out
 
-    print(f"Deep-crawling {len(domains)} domains for {len(aliases)} aliases ...", file=sys.stderr)
-    results = run_pass(aliases, carry=carry_map)
+    seed_new_slugs = {}
+    p1_dur = {}
+    if args.domains_stdin:
+        print(f"Deep-crawling streaming domains from stdin for {len(aliases)} aliases ...", file=sys.stderr)
+        ev_q = queue.Queue()
+        out = []
+        remaining = dict(carry_map)
+        seen_sub = set()
+        inflight = [0]
+        state_lk = threading.Lock()
+        ckpt_lk = threading.Lock()
+        early_flushed = [bool(carry_map)]
+
+        def _on_first_media(dom, rec):
+            with ckpt_lk:
+                if early_flushed[0]:
+                    return
+                early_flushed[0] = True
+                merged = merge_domain_result(dict(carry_map[dom]), rec) if dom in carry_map else rec
+                carry_map[dom] = merged
+                remaining[dom] = merged
+                try:
+                    _write_json_atomic(
+                        f"{args.out}.json",
+                        sorted(out + list(remaining.values()), key=lambda x: -len(x["media"])),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                except Exception:
+                    pass
+
+        def _timed_crawl(dom, info):
+            t0 = time.monotonic()
+            r = _crawl_one(dom, info, aliases, args)
+            p1_dur[dom] = time.monotonic() - t0
+            return r
+
+        def _reserve_cooldown(dom, info, wait_s):
+            if wait_s <= 0 or MIN_INTERVAL <= 0:
+                return
+            until = time.monotonic() + wait_s
+            hosts = {dom}
+            for k in ("check_url", "content_url", "grid_url"):
+                u = info.get(k) or ""
+                if "://" in u:
+                    hosts.add(urllib.parse.urlparse(u).netloc)
+            if dom == "leakgallery.com":
+                hosts.add("api.leakgallery.com")
+            with _HOST_LOCK:
+                for h in hosts:
+                    if until > _HOST_NEXT.get(h, 0.0):
+                        _HOST_NEXT[h] = until
+
+        global _ON_FIRST_MEDIA
+        _ON_FIRST_MEDIA = _on_first_media
+        try:
+            with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+                def _submit_dom(dom, wait_s=0.0):
+                    info = all_verified.get(dom)
+                    if not info or dom in seen_sub:
+                        return
+                    seen_sub.add(dom)
+                    domains[dom] = info
+                    _reserve_cooldown(dom, info, wait_s)
+                    with state_lk:
+                        inflight[0] += 1
+                    fut = ex.submit(_timed_crawl, dom, info)
+                    fut.add_done_callback(lambda f, d=dom: ev_q.put(("DONE", d, f)))
+
+                def _parse_wait(parts):
+                    if len(parts) <= 1:
+                        return 0.0
+                    try:
+                        return max(0.0, float(parts[1]))
+                    except ValueError:
+                        return 0.0
+
+                def _read_stdin():
+                    try:
+                        for raw in sys.stdin:
+                            ln = raw.strip()
+                            if not ln:
+                                continue
+                            if ln.startswith("SEED "):
+                                _inject_seed_file(ln[5:].strip(), record_new=seed_new_slugs)
+                            elif ln.startswith("DOMAIN "):
+                                parts = ln[7:].strip().split()
+                                if parts:
+                                    _submit_dom(parts[0].lower(), _parse_wait(parts))
+                            else:
+                                parts = ln.split()
+                                _submit_dom(parts[0].lower(), _parse_wait(parts))
+                    finally:
+                        ev_q.put(("EOF", None, None))
+
+                reader = threading.Thread(target=_read_stdin, daemon=True)
+                reader.start()
+                eof_seen = False
+                done = 0
+                while True:
+                    with state_lk:
+                        if eof_seen and inflight[0] == 0:
+                            break
+                    kind, dom, fut = ev_q.get()
+                    if kind == "EOF":
+                        eof_seen = True
+                        continue
+                    r = fut.result()
+                    with state_lk:
+                        inflight[0] -= 1
+                    done += 1
+                    if r["slugs"]:
+                        print(f"  [{done}/{len(domains)}] {r['domain']}: slugs={','.join(r['slugs'])[:48]} "
+                              f"-> {len(r['pages'])} pages, {len(r['media'])} media", file=sys.stderr)
+                    else:
+                        print(f"\r  [{done}/{len(domains)}]", end="", file=sys.stderr, flush=True)
+                    with ckpt_lk:
+                        if r["domain"] in carry_map:
+                            r = merge_domain_result(carry_map[r["domain"]], r)
+                            remaining.pop(r["domain"], None)
+                        out.append(r)
+                        if r.get("media") or r.get("pages"):
+                            early_flushed[0] = True
+                        if r.get("media") or r.get("pages") or done % 3 == 0:
+                            try:
+                                _write_json_atomic(
+                                    f"{args.out}.json",
+                                    sorted(out + list(remaining.values()), key=lambda x: -len(x["media"])),
+                                    indent=2,
+                                    ensure_ascii=False,
+                                )
+                            except Exception:
+                                pass
+                reader.join()
+        finally:
+            _ON_FIRST_MEDIA = None
+        print("", file=sys.stderr)
+        out.extend(remaining.values())
+        results = out
+    else:
+        print(f"Deep-crawling {len(domains)} domains for {len(aliases)} aliases ...", file=sys.stderr)
+        results = run_pass(aliases, carry=carry_map)
 
     # alias expansion (opt-in via --expand): if a site revealed a genuinely NEW identity (a slug
     # whose norm does NOT contain any seed stem — an alt handle / old stage name, not a `-tape`
@@ -969,6 +1153,11 @@ def main():
     # profile template — a site can file the creator under an alt handle it never LINKED while
     # still hosting her main handle, so productive sites need the new identity tried too. Results
     # on productive domains are MERGED (never replaced), so their pass-1 content is preserved.
+    by_dom_p1 = {r["domain"]: r for r in results}
+    uncovered_seed = {
+        d: dmap[d] for d, sl in seed_new_slugs.items()
+        if d in by_dom_p1 and not (sl <= set(by_dom_p1[d].get("slugs") or ()))
+    }
     if args.expand:
         seed_stems = {stem(a) for a in aliases}
         discovered = {s for r in results for s in r["slugs"]}
@@ -976,6 +1165,7 @@ def main():
                          if norm(s) and not any(st in norm(s) for st in seed_stems))
         rescan = {r["domain"]: dmap[r["domain"]] for r in results
                   if (not r["media"] and not r["pages"]) or profile_template(dmap[r["domain"]])}
+        rescan.update(uncovered_seed)
         if new_ids and rescan:
             # The pass-1 names stay in: a site that refused, timed out, answered empty or hit its budget in
             # pass 1 gets its second chance here. Posts that already gave media are not downloaded again.
@@ -986,9 +1176,14 @@ def main():
             domains_all, domains = domains, rescan
             # the whole current result set is the floor → run_pass merges the rescan hits into it and
             # keeps every other domain on the wall (no dip), returning the full merged set.
-            retry = run_pass(expanded, carry={r["domain"]: r for r in results})
+            retry = run_pass(expanded, carry={r["domain"]: r for r in results}, dur_hint=p1_dur or None)
             domains = domains_all
             results = retry
+            uncovered_seed = {}
+    if uncovered_seed:
+        domains_all, domains = domains, uncovered_seed
+        results = run_pass(aliases, carry={r["domain"]: r for r in results})
+        domains = domains_all
 
     results.sort(key=lambda r: -len(r["media"]))
     _write_json_atomic(f"{args.out}.json", results, indent=2, ensure_ascii=False)
@@ -1016,7 +1211,7 @@ def main():
             if r.get("slugs"):
                 slug_cache[r["domain"]] = sorted(set(slug_cache.get(r["domain"], [])) | set(r["slugs"]))
         try:
-            json.dump(slug_cache, open(args.slug_cache, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+            _write_json_atomic(args.slug_cache, slug_cache, indent=1, ensure_ascii=False)
             print(f"Slug cache updated: {sum(len(v) for v in slug_cache.values())} slugs "
                   f"across {len(slug_cache)} domains -> {args.slug_cache}", file=sys.stderr)
         except Exception as e:

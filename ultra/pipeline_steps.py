@@ -192,7 +192,9 @@ STEPS = [
     dict(id="scan", title="1 · Presence scan",
          desc="leak_scanner.py — which of the 375 known piracy domains host this creator",
          cmd=lambda c: [PY, "leak_scanner.py", "--names-file", c["aliases_file"],
-                        "--out", f"{c['prefix']}-scan"]),
+                        "--out", f"{c['prefix']}-scan"]
+                       + (["--stream-ready", "--ready-extra", ",".join(_major_sites())]
+                          if c.get("stream_ready") else [])),
     dict(id="linkcards", title="1a · Leak-index link cards",
          desc="build_linkcards.py — render the strongest confirmed-hit domains from the presence "
               "scan as a synthetic browser 'leak index' screenshot: the real per-site search/tag "
@@ -238,7 +240,8 @@ STEPS = [
                         "--per-domain-budget", "120", "--timeout", "8",
                         "--item-depth", "400",   # full per-slug post depth; per-site idx_max caps it
                         "--expand"]              # Q1 cross-site slug propagation (no-op w/o an alt identity)
-                       + (["--domains", c["domains"]] if c.get("domains") else [])
+                       + (["--domains-stdin"] if c.get("domains_stdin")
+                          else (["--domains", c["domains"]] if c.get("domains") else []))
                        # partial = the live two-wave FAST PREVIEW pass: first grid page only, tight
                        # budget, low politeness → the richest host (thothd) returns its first media in
                        # ~5-10s instead of ~120s at full depth. --fast also disables --expand. Last-wins
@@ -473,6 +476,8 @@ def build_ctx(args):
         "web": getattr(args, "web", False),
         "resume_crawl": getattr(args, "resume_crawl", False),
         "partial_crawl": getattr(args, "partial_crawl", False),
+        "stream_ready": getattr(args, "stream_ready", False),
+        "domains_stdin": getattr(args, "domains_stdin", False),
         "live_chat": args.live_chat,
         # Google-results capture mode: browser (always try Incogniton, legacy), cse (headless
         # synthetic strip only, no browser), auto (Incogniton if the app is up, else CSE strip).
@@ -557,7 +562,10 @@ def run(args):
         # partial-crawl preview waves) is honored verbatim. `_scan_hits` records whether the presence
         # scan itself found anything, so the web-mode DoS guard below still skips a genuine 0-hit run.
         if step["id"] == "crawl":
-            if ctx.get("domains"):
+            if ctx.get("domains_stdin"):
+                ctx["_scan_hits"] = True
+                ctx["domains"] = ""
+            elif ctx.get("domains"):
                 ctx["_scan_hits"] = True
             else:
                 hits = _hit_domains(ctx["prefix"])
@@ -628,6 +636,10 @@ def main():
                          "pass) instead of overwriting it — carries its productive domains forward and "
                          "skips re-crawling them, so the live wall never dips. Set by the live stream's "
                          "two-wave (partial→full) orchestration. No-op with no partial checkpoint.")
+    ap.add_argument("--stream-ready", action="store_true",
+                    help="Pass --stream-ready (+ MAJOR_SITES) to leak_scanner.py for live handoff.")
+    ap.add_argument("--domains-stdin", action="store_true",
+                    help="Pass --domains-stdin to leak_crawler.py so domains stream in over stdin.")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--list", action="store_true", help="Print the step list and exit.")
     args = ap.parse_args()

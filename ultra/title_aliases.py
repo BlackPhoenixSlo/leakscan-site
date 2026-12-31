@@ -33,6 +33,7 @@ import sys
 import urllib.parse
 
 from leak_crawler import fetch
+from netloc import registrable_domain
 
 # ---------------------------------------------------------------- title parsing
 # Words the aggregators glue onto the last alias / after the name — everything from
@@ -286,10 +287,17 @@ def harvest_aliases(urls=None, handle=None, name=None, seeds=None, campaign=None
             frontier += _candidate_urls(a, listing_only=True)
         frontier = list(dict.fromkeys(frontier))
     harvest_aliases.last_pages = len(fetched)      # how many pages were actually fetched (for messaging)
+    site_counts = {}
+    for u in fetched:
+        reg = registrable_domain(u)
+        if reg:
+            site_counts[reg] = site_counts.get(reg, 0) + 1
+    harvest_aliases.last_site_counts = site_counts
     return out
 
 
 harvest_aliases.last_pages = 0
+harvest_aliases.last_site_counts = {}
 
 
 def main():

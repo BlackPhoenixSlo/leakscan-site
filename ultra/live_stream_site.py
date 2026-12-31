@@ -1509,6 +1509,8 @@ class ScanJob:
         # so the scan chases every alias's leaks, not just the handle the operator typed. Best-effort:
         # a network hiccup here must never block a scan. "No variations" turns this off — the scan
         # then runs on exactly the names the operator typed.
+        title_counts = {}
+        title_end_t = 0.0
         if self._no_variations:
             self._log("  ↳ name variations OFF — scanning only the handle + aliases you typed "
                       "(no title-harvest of extra re-upload handles)")
@@ -1522,6 +1524,8 @@ class ScanJob:
                 extra = [a for a in (aliases or []) if a.strip()]
                 discovered = harvest_aliases(handle=handle, name=handle, seeds=extra,
                                              rounds=2, max_urls=48, timeout=12)
+                title_counts = dict(getattr(harvest_aliases, "last_site_counts", {}) or {})
+                title_end_t = time.monotonic()
                 fresh = [a for a in discovered if a.lower() not in {n.lower() for n in names}]
                 if fresh:
                     names += fresh
@@ -1549,16 +1553,13 @@ class ScanJob:
                   "--google-shots", "cse", "--no-live-chat"]
         # Phase 1 fans out into two concurrent tracks (presence scan + link cards ‖ CSE images);
         # phase 2 is the deep crawl. Show all three commands so the operator can reproduce the run.
-        p1_scan = common + ["--only", self.SCAN_STEPS]
+        p1_scan = common + ["--only", self.SCAN_STEPS, "--stream-ready"]
         p1_cse = common + ["--only", self.CSE_STEPS]
-        # No CSE → drop the Google-strip step too: build_google_shots reads {prefix}.cse.json, which
-        # this run never writes. (The pipeline would skip it anyway; leaving it out keeps --only honest.)
-        p2_steps = (",".join(s for s in self.PHASE2.split(",") if s != "gshots")
-                    if self._no_cse else self.PHASE2)
-        # --resume-crawl: the full deep crawl MERGES onto the partial pass's checkpoint (below) so the
-        # live count never dips. Harmless no-op if the partial never fired (scan too fast / too few hits).
-        phase2 = common + ["--only", p2_steps, "--resume-crawl"]
-        cmds = [p1_scan] + ([] if self._no_cse else [p1_cse]) + [phase2]
+        p1_crawl = common + ["--only", "crawl", "--domains-stdin"]
+        p2_steps = ",".join(s for s in self.PHASE2.split(",")
+                            if s not in ("seed", "crawl") and (s != "gshots" or not self._no_cse))
+        phase2 = common + ["--only", p2_steps]
+        cmds = [p1_scan] + ([] if self._no_cse else [p1_cse]) + [p1_crawl, phase2]
         self._set(cmd="\n".join(shlex.join(c) for c in cmds))
         off = [n for n, on in (("CSE", self._no_cse), ("variations", self._no_variations)) if on]
         self._log(f"▶ live deep scan for @{handle}  ({len(names)} alias(es)) — prefix {prefix}"
@@ -1574,117 +1575,119 @@ class ScanJob:
                 self._log("… queued — another deep scan is crawling; waiting for it to finish …")
                 _BIG_SCAN_LOCK.acquire()
             rc1 = rc2 = None
-            # ROLLING crawl pump: sniff `FOUND <domain>` off the presence scan and keep firing PARTIAL
-            # deep-crawl waves on the newly-found domains CONCURRENTLY with the still-running scan — so
-            # real leak media streams onto the wall THROUGHOUT the scan instead of only after the whole
-            # 375-domain scan finishes. Waves SERIALIZE (one crawl subprocess at a time, driven by the
-            # pump thread) so they never race on {prefix}.crawl.json / the slug cache; each wave after the
-            # first --resume-merges onto the prior checkpoint, so the live count only ever climbs. The
-            # scan writes neither the checkpoint nor the slug cache, so scan ‖ crawl is safe. The phase-2
-            # deep pass then --resume-merges a full-depth crawl over everything for authoritative depth.
-            found, found_set = [], set()
-            found_lock = threading.Lock()
-            crawled_set = set()                          # domains already dispatched to a wave
-            scan_running = {"on": True}                  # flipped off when the presence scan returns
-            pump = {"thread": None, "waves": 0, "t0": time.monotonic()}
-            FOUND_RE = re.compile(r"\bFOUND\s+([a-z0-9][a-z0-9.\-]*\.[a-z]{2,})", re.I)
+            import subprocess as _sp
+            import signal as _sig
+            sent_domains = set()
+            stdin_lk = threading.Lock()
+            crawl_holder = {"proc": None, "rc": None}
+            READY_RE = re.compile(r"^SITE_READY\s+([a-z0-9][a-z0-9.\-]*\.[a-z]{2,})(?:\s+(\d+))?$", re.I)
+
+            def _send_crawl(line: str):
+                with stdin_lk:
+                    p = crawl_holder["proc"]
+                    if p and p.stdin and not p.stdin.closed:
+                        try:
+                            p.stdin.write(line + "\n")
+                            p.stdin.flush()
+                        except OSError:
+                            pass
+
+            def _close_crawl_stdin():
+                with stdin_lk:
+                    p = crawl_holder["proc"]
+                    if p and p.stdin and not p.stdin.closed:
+                        try:
+                            p.stdin.close()
+                        except OSError:
+                            pass
 
             def _on_scan_line(s):
-                m = FOUND_RE.search(s)
+                m = READY_RE.match(s.strip())
                 if m:
                     d = m.group(1).lower()
-                    with found_lock:
-                        if d not in found_set:
-                            found_set.add(d)
-                            found.append(d)
+                    if d not in sent_domains:
+                        sent_domains.add(d)
+                        n_checks = int(m.group(2) or 0)
+                        # Reserve enough gap after leak_scanner so scan + crawl stay <= 26 reqs/10s
+                        # and >= 0.4s apart; sites also hit by title_aliases wait out its 10s window.
+                        wait_s = (max(1, n_checks - 1) * 0.4 + 0.1) if n_checks > 0 else 0.0
+                        if title_counts:
+                            from netloc import registrable_domain as _regdom
+                            reg = _regdom("http://" + d)
+                            if reg in title_counts:
+                                rem = 10.2 - (time.monotonic() - title_end_t)
+                                if rem > wait_s:
+                                    wait_s = rem
+                        _send_crawl(f"DOMAIN {d} {wait_s:.3f}" if wait_s > 0 else f"DOMAIN {d}")
 
-            def _crawl_pump():
-                # Waves fire back-to-back: each call blocks on the crawl subprocess, so new FOUND domains
-                # accumulate while a wave runs and the next wave picks up whatever landed — natural
-                # batching that self-regulates (slower crawl → bigger batches → fewer subprocess spawns).
-                first = True
-                while not self._cancelled:
-                    with found_lock:
-                        batch = [d for d in found if d not in crawled_set]
-                    if first:
-                        # first wave: same eager trigger as the old single wave (WAVE1_MIN found, or
-                        # WAVE1_WAIT elapsed with at least WAVE1_FLOOR) so first paint is just as fast.
-                        ready = len(batch) >= self.WAVE1_MIN or (
-                            (time.monotonic() - pump["t0"]) >= self.WAVE1_WAIT and len(batch) >= self.WAVE1_FLOOR)
-                        if not ready:
-                            if not scan_running["on"]:
-                                if not batch:
-                                    break
-                            else:
-                                time.sleep(0.5)
-                                continue
-                    elif not batch:
-                        if not scan_running["on"]:
-                            break                        # scan done + nothing left → hand off to phase 2
-                        time.sleep(0.5)
-                        continue
-                    with found_lock:
-                        batch = [d for d in found if d not in crawled_set]
-                        crawled_set.update(batch)
-                    if not batch:
-                        continue
-                    # --partial-crawl = ultra-shallow FAST PREVIEW (first grid page only); --resume-crawl
-                    # (every wave after the first) MERGES onto the prior waves' checkpoint so nothing is
-                    # lost and the count only climbs.
-                    argvp = (common + ["--only", "crawl", "--domains", ",".join(batch), "--partial-crawl"]
-                             + ([] if first else ["--resume-crawl"]))
-                    self._log(f"── live crawl wave {pump['waves'] + 1} · {len(batch)} new domain(s) "
-                              f"({len(crawled_set)} crawled so far) → leaks stream while the scan runs ──")
-                    self._run_pipeline(argvp)            # blocks until this wave's crawl finishes
-                    pump["waves"] += 1
-                    first = False
-                    # the wave just wrote a fresh {prefix}.crawl.json checkpoint — refresh the
-                    # Google-Images strip from it NOW so the grids fill mid-scan (single-flight, so
-                    # back-to-back waves don't pile up renders; each render overwrites the last).
-                    self._render_gshots_live(common)
+            def _run_stream_crawl():
+                proc = _sp.Popen(p1_crawl, cwd=HERE, stdin=_sp.PIPE, stdout=_sp.PIPE,
+                                 stderr=_sp.STDOUT, text=True, bufsize=1, start_new_session=True)
+                with stdin_lk:
+                    crawl_holder["proc"] = proc
+                with self.cv:
+                    self._procs.append(proc)
+                try:
+                    for ln in proc.stdout:
+                        self._log(ln.rstrip())
+                    crawl_holder["rc"] = proc.wait()
+                finally:
+                    with self.cv:
+                        if proc in self._procs:
+                            self._procs.remove(proc)
 
             try:
                 if not self._cancelled:
                     cse_rc = {}
                     t_cse = None
                     if self._no_cse:
-                        self._set(phase="scan", status="phase 1/2 · presence scan (CSE off)")
-                        self._log("── PHASE 1/2 · presence scan ‖ rolling crawl — Google/CSE evidence OFF ──")
+                        self._set(phase="scan", status="phase 1/2 · presence scan ‖ live deep crawl (CSE off)")
+                        self._log("── PHASE 1/2 · presence scan ‖ streaming deep crawl — Google/CSE evidence OFF ──")
                     else:
-                        self._set(phase="cse", status="phase 1/2 · Google & CSE evidence (concurrent)")
-                        self._log("── PHASE 1/2 · Google + CSE evidence ‖ presence scan ‖ rolling crawl (concurrent) ──")
-                        # run the CSE image evidence CONCURRENTLY with the presence scan so the Google
-                        # images render in seconds instead of after the whole 375-domain scan.
+                        self._set(phase="cse", status="phase 1/2 · Google & CSE ‖ presence scan ‖ deep crawl")
+                        self._log("── PHASE 1/2 · Google + CSE evidence ‖ presence scan ‖ streaming deep crawl ──")
                         t_cse = threading.Thread(target=lambda: cse_rc.__setitem__("rc", self._run_pipeline(p1_cse)),
                                                  daemon=True)
                         t_cse.start()
-                    # rolling crawl pump: fires partial-crawl waves on found domains AS the scan discovers
-                    # them, so leaks stream throughout — not after 375/375.
-                    pump["thread"] = threading.Thread(target=_crawl_pump, daemon=True)
-                    pump["thread"].start()
-                    # streams the presence scan + link cards; _on_scan_line feeds the pump's found-domain set
+                    t_crawl = threading.Thread(target=_run_stream_crawl, daemon=True)
+                    t_crawl.start()
+                    for _ in range(200):
+                        if crawl_holder["proc"] is not None or not t_crawl.is_alive():
+                            break
+                        time.sleep(0.01)
                     rc_scan = self._run_pipeline(p1_scan, line_cb=_on_scan_line)
-                    scan_running["on"] = False           # let the pump drain its last waves and exit
                     if t_cse:
                         t_cse.join()
-                    rc1 = rc_scan if rc_scan else cse_rc.get("rc", 0)   # scan is the core step
-                    # the last wave must FINISH before the full pass starts — both write the same
-                    # {prefix}.crawl.json / slug cache, so overlapping them would race. Bounded by the
-                    # crawler's shallow partial budget; the wall stays full while we wait.
-                    if pump["thread"]:
-                        self._log("  … finishing the last live crawl wave before the full deep pass (no data lost) …")
-                        pump["thread"].join()
-                if not self._cancelled:
-                    self._set(phase="crawl", status="phase 2/2 · deep crawl (live)")
-                    self._log("── PHASE 2/2 · deep crawl — full depth over every domain, real media streams in live, deduped ──")
-                    # let any in-flight mid-scan Google-Images render finish before phase-2 gshots
-                    # re-renders the same {prefix}_images/*.png (avoid two build_google_shots racing)
-                    for _ in range(120):
-                        with self._gshots_lk:
-                            if not self._gshots_busy:
-                                break
-                        time.sleep(0.5)
-                    rc2 = self._run_pipeline(phase2)
+                    rc1 = rc_scan if rc_scan else cse_rc.get("rc", 0)
+                    if self._cancelled or rc_scan != 0:
+                        _close_crawl_stdin()
+                        cp = crawl_holder["proc"]
+                        if cp and cp.poll() is None:
+                            try:
+                                os.killpg(os.getpgid(cp.pid), _sig.SIGTERM)
+                            except OSError:
+                                pass
+                        t_crawl.join(timeout=5)
+                        if cp and cp.poll() is None:
+                            try:
+                                os.killpg(os.getpgid(cp.pid), _sig.SIGKILL)
+                            except OSError:
+                                pass
+                            t_crawl.join(timeout=2)
+                    else:
+                        self._run_pipeline(common + ["--only", "seed"])
+                        seed_rel = f"{prefix}.seed_slugs.json"
+                        if os.path.exists(os.path.join(HERE, seed_rel)):
+                            _send_crawl(f"SEED {seed_rel}")
+                        _close_crawl_stdin()
+                        self._set(phase="crawl", status="phase 2/2 · deep crawl (live)")
+                        self._log("── PHASE 2/2 · deep crawl finishing + clean / triage / gallery / export ──")
+                        t_crawl.join()
+                        rc_crawl = crawl_holder["rc"]
+                        if not self._cancelled and rc_crawl == 0:
+                            rc2 = self._run_pipeline(phase2)
+                        else:
+                            rc2 = rc_crawl
             finally:
                 _BIG_SCAN_LOCK.release()
             rc = 1 if self._cancelled else (rc2 if rc2 is not None else (rc1 if rc1 is not None else 1))
