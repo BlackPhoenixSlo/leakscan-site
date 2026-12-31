@@ -38,10 +38,12 @@ def test_stub_host_model_covers_all_required_roles():
 
 
 def test_sitecustomize_blocks_connect_connect_ex_udp_dns_and_curl(tmp_path):
-    bench = _load_bench()
-    (tmp_path / "sitecustomize.py").write_text(bench.SITECUSTOMIZE_SRC, encoding="utf-8")
+    sys.path.insert(0, str(ROOT / "tools"))
+    import ultra_bench_common as common
+
+    (tmp_path / "sitecustomize.py").write_text(common.SITECUSTOMIZE_SRC, encoding="utf-8")
     bin_dir = tmp_path / "bin"
-    bench.install_failing_curl(bin_dir)
+    common.install_failing_curl(bin_dir)
     env = {
         "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
         "PYTHONPATH": str(tmp_path),
@@ -218,11 +220,11 @@ def test_shared_ultra_bench_common_used_by_both_benches(tmp_path):
     import ultra_bench_common as common
 
     assert nfo.SITECUSTOMIZE_CODE is common.SITECUSTOMIZE_SRC
-    assert noc.SITECUSTOMIZE_SRC is common.SITECUSTOMIZE_SRC
+    assert noc.write_sitecustomize is common.write_sitecustomize
     assert nfo.diff_outputs is common.diff_outputs
     assert noc.diff_outputs is common.diff_outputs
     assert nfo.free_port is common.free_port
-    assert noc.free_port is common.free_port
+    assert noc.start_ultra_server is common.start_ultra_server
 
     j_skin = common.make_synthetic_jpeg(seed=1, skin_tone=True, min_bytes=3600)
     j_draw = common.make_synthetic_jpeg(w=120, h=90, seed=1, skin_tone=False)

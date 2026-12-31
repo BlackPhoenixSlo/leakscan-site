@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import os
 import pathlib
 import shutil
@@ -367,9 +366,12 @@ def start_ultra_server(
         install_failing_curl(bin_dir)
         path_val = str(bin_dir) + os.pathsep + path_val
 
+    tmp_dir = ultra_dir / ".bench_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
     env = {
         "PATH": path_val,
         "HOME": str(ultra_dir),
+        "TMPDIR": str(tmp_dir),
         "HOST": "127.0.0.1",
         "PORT": str(port),
         "SCAN_ENABLED": "1" if scan_enabled else "0",

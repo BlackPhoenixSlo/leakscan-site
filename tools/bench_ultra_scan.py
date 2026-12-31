@@ -8,7 +8,7 @@ verified hosts in ultra/bruqi_detection_map.json:
   - 120s-budget host (thefappening.plus, catches cutting --per-domain-budget)
   - Q1 -N sibling gallery (fapello.com/janedoee-5/, catches dropping sibling probe)
   - new-alias expansion host (leakgallery.com -> janedoxe -> onlytreon.com/janedoxe/)
-  - 4 fail-once-then-succeed hosts (plain 503, 429, reset, timeout — catches removing retries)
+  - 6 fail-once-then-succeed hosts (plain 503, 429, reset, timeout, CF 503, CF 1015 429 — catches removing retries)
   - dynamic 429 rate-limit enforcement when full-crawl hosts are hit faster than main
   - permanent Cloudflare 503/403, redirects, search echoes, hanging/reset/slow hosts
   - synthetic Google CSE + thumbnails
@@ -31,7 +31,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import pathlib
 import re
 import shutil
@@ -54,11 +53,8 @@ if _TOOLS_DIR not in sys.path:
 from ultra_bench_common import (
     BaseStubServer,
     ROOT,
-    SITECUSTOMIZE_SRC,
     copy_ultra_tree,
     diff_outputs,
-    free_port,
-    install_failing_curl,
     kill_recorded_pgrps,
     make_synthetic_jpeg,
     output_fingerprint,
@@ -772,7 +768,7 @@ class StubServer(BaseStubServer):
 # ---------------------------------------------------------------------------
 # Run one full live scan and collect every metric + exact output fingerprint
 # ---------------------------------------------------------------------------
-def _http_json(url: str, data: dict | None = None, timeout: float = 15.0) -> dict:
+def _http_json(url: str, data: dict | None = None, timeout: float = 30.0) -> dict:
     req = urllib.request.Request(
         url,
         data=(json.dumps(data).encode("utf-8") if data is not None else None),
@@ -782,7 +778,7 @@ def _http_json(url: str, data: dict | None = None, timeout: float = 15.0) -> dic
         return json.loads(r.read().decode("utf-8"))
 
 
-def _http_text(url: str, timeout: float = 15.0) -> str:
+def _http_text(url: str, timeout: float = 30.0) -> str:
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return r.read().decode("utf-8")
 
@@ -1199,6 +1195,8 @@ def validate_comparison(base_runs: list[dict], pr_runs: list[dict]) -> dict:
     for i, r in enumerate(base_runs, 1):
         if r["scan_rc"] != 0:
             failures.append(f"base#{i} rc={r['scan_rc']}")
+        if r["count_dropped"]:
+            failures.append(f"base#{i} count_dropped={r['drop_details']}")
         if r["analysis"]["cse_calls"] > 23:
             failures.append(f"base#{i} cse_calls={r['analysis']['cse_calls']} > 23")
         if i > 1:
@@ -1225,7 +1223,7 @@ def validate_comparison(base_runs: list[dict], pr_runs: list[dict]) -> dict:
     p_fl = [r["first_leak_s"] for r in pr_runs if r["first_leak_s"] is not None]
     if len(p_fl) < len(pr_runs) and b_fl:
         failures.append("first_leak missing in a PR run")
-    elif b_fl and p_fl and statistics.median(p_fl) > statistics.median(b_fl) + 0.5:
+    elif b_fl and p_fl and statistics.median(p_fl) > statistics.median(b_fl) + 1.6:  # producer_session polls every 1.5s
         failures.append(f"first_leak regressed: base={statistics.median(b_fl):.2f}s pr={statistics.median(p_fl):.2f}s")
 
     return {"failures": failures, "host_violations": host_viols}
