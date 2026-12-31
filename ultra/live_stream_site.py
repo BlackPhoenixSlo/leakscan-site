@@ -28,6 +28,8 @@ from __future__ import annotations
 import argparse, hashlib, html, json, os, random, re, secrets, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import mega_packs
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE_TOKEN = os.environ.get("LIVE_TOKEN", "")   # if set, gate all routes behind ?t=<token>
 
@@ -258,6 +260,23 @@ def _cse_json(prefix: str) -> dict:
     return out
 
 
+def _mega_path(prefix: str) -> str:
+    return os.path.join(HERE, f"{prefix}.mega.json")
+
+
+def _find_mega(prefix: str, names, log=lambda line: None, wanted=lambda: True) -> None:
+    """Search the Mega pack indexes and keep the result next to the scan's other files."""
+    packs, failed = mega_packs.search(names)
+    if failed:
+        log(f"  ↳ Mega folders: no answer from {', '.join(failed)}")
+    log(f"  ↳ Mega folders: {len(packs)} found")
+    if wanted() and (packs or not failed):
+        try:
+            mega_packs.save(_mega_path(prefix), packs)
+        except OSError as e:
+            log(f"  ↳ Mega folders not saved ({e})")
+
+
 def _assets_dir_for(prefix: str) -> str:
     d = os.path.join(HERE, "campaigns", os.path.basename(prefix))
     return d if os.path.isdir(d) else HERE
@@ -267,6 +286,7 @@ def _augment_report(rep: dict, prefix: str) -> dict:
     """Fold the Google-CSE breakdown + derived headline stats into a report dict (used for both
     the final export report and the live-crawl report), so the deep 'Google search results' and
     'Also all over Google' sections + the takedown quote render from real data."""
+    mega_packs.fold(rep, mega_packs.load(_mega_path(prefix)))
     cse = _cse_json(prefix)
     rep["cse_sites"] = cse["cse_sites"]
     rep["top_leaks"] = cse["top_leaks"]
@@ -356,7 +376,7 @@ def _empty_report(aliases=None) -> dict:
     return {"likely": 0, "possible": 0, "total": 0, "pages": 0, "direct_media": 0,
             "domains": [], "by_domain": {}, "aliases": aliases or [], "phase": "idle",
             "cse_sites": [], "top_leaks": [], "google_total": 0,
-            "handle": (aliases or [""])[0], "n_hosting": 0, "n_sites": 0, "quote": 0}
+            "mega": [], "handle": (aliases or [""])[0], "n_hosting": 0, "n_sites": 0, "quote": 0}
 
 
 def _newest_crawl(prefix: str):
@@ -564,7 +584,11 @@ def build_report_live(assets_dir: str, prefix: str, scan=None) -> dict:
         _augment_report(rep, prefix)
         rep["phase"] = "done"
         return rep
-    return _empty_report(al)
+    rep = _empty_report(al)
+    if mega_packs.load(_mega_path(prefix)):      # the crawl found nothing, the pack indexes did
+        _augment_report(rep, prefix)
+        rep["phase"] = "done"
+    return rep
 
 
 def send_links_mail(to_addr: str, prefix: str, bucket: str = "LIKELY") -> str:
@@ -656,6 +680,14 @@ def _raw_crawl(prefix: str):
 
 
 def full_links(prefix: str, bucket: str = "") -> list:
+    """The detected leak URLs (_scan_links) + the Mega pack pages."""
+    links = _scan_links(prefix, bucket)
+    have = set(links)
+    return links + ([p["url"] for p in mega_packs.load(_mega_path(prefix)) if p["url"] not in have]
+                    if prefix and bucket != "POSSIBLE" else [])
+
+
+def _scan_links(prefix: str, bucket: str = "") -> list:
     """Every detected leak URL for copy-all / download / mail. A webscan / live scan is driven by its
     crawl, so it returns the de-duped MEDIA files PLUS every handle-bearing gallery PAGE (and each
     page's locale mirrors) on confirmed-hosting sites — the full takedown-actionable URL set, matching
@@ -961,7 +993,7 @@ class Hub:
                 "report": {k: self.report.get(k) for k in
                            ("likely", "possible", "total", "pages", "direct_media",
                             "domains", "aliases", "phase", "cse_sites", "top_leaks",
-                            "google_total", "handle", "n_hosting", "n_sites", "quote")},
+                            "google_total", "handle", "n_hosting", "n_sites", "quote", "mega")},
                 # capped grouped links so the "grouped by domain" section fills LIVE during a scan
                 "by_domain": {d["domain"]: (self.report.get("by_domain", {}).get(d["domain"], [])[:25])
                               for d in self.report.get("domains", [])[:50]},
@@ -1220,6 +1252,9 @@ class ScanJob:
         # actual usernames as hero chips, not just the one handle or the examplexo1/_x junk variants.
         self.aliases = list(names)
         _write_real_aliases(prefix, names)
+        # beside the pipeline, not in it: a queued scan shows its Mega folders while it waits
+        threading.Thread(target=_find_mega, args=(prefix, names, self._log, lambda: not self._cancelled),
+                         daemon=True).start()
         tmp = tempfile.mkdtemp(prefix="livescan-")
         nf = os.path.join(tmp, "names.txt")
         with open(nf, "w", encoding="utf-8") as fh:
@@ -1610,8 +1645,11 @@ def session_get(slug, create_readonly=True):
     sess.scan.aliases = (_real_aliases_for(prefix) or list(sess.aliases)
                          or ([sess.handle] if sess.handle else []))
     with SESSIONS_LOCK:
-        SESSIONS.setdefault(slug, sess)
+        fresh = SESSIONS.setdefault(slug, sess) is sess
         sess = SESSIONS[slug]
+    # a report from before the Mega search gets it on its first opening
+    if fresh and sess.scan.aliases and not os.path.exists(_mega_path(prefix)):
+        threading.Thread(target=_find_mega, args=(prefix, sess.scan.aliases), daemon=True).start()
     sess.ensure_producer()
     return sess
 
@@ -2842,6 +2880,11 @@ body.phase-idle #topsec{display:none}
 .toplist .td{color:#fff;font-weight:700;flex:0 0 auto;max-width:32%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toplist .tu{color:var(--mut);flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toplist a:hover .tu{color:var(--acc2)}
+.megalist{list-style:none;margin:0;padding:4px 16px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);max-height:440px;overflow:auto}
+.megalist li{display:flex;justify-content:space-between;align-items:baseline;gap:4px 14px;flex-wrap:wrap;padding:10px 0}
+.megalist li+li{border-top:1px solid var(--line)}
+.megalist a{color:#fff;font-weight:700;overflow-wrap:anywhere}
+.megalist span{color:var(--mut);font-size:13px}
 .toplist .tk{flex:0 0 auto;font-size:11px}
 /* results card button + hidden canvas */
 .cardbtn{background:linear-gradient(135deg,#241b4d,#1c1e3d);border:1px solid #3a2f6b}
@@ -2973,6 +3016,12 @@ border-radius:11px;padding:12px 14px;color:#aeb4e0;font:11.5px ui-monospace,Menl
     <div class=sechead><h2>Top results</h2><span class=pill acc id=toppill>most-linked</span></div>
     <p class=lead>The highest-volume public posts — a representative link from each top site, ready to open.</p>
     <ol class=toplist id=toplist></ol>
+  </div>
+
+  <div class=sec id=megasec hidden>
+    <div class=sechead><h2>Mega folders</h2><span class=pill acc id=megapill></span></div>
+    <p class=lead>Full content packs shared as Mega folders under this name, newest first. Each link opens the pack's page.</p>
+    <ul class=megalist id=megalist></ul>
   </div>
 
   <div class=sec id=shotsec>
@@ -3657,6 +3706,15 @@ function renderTop(byDomain,domains){
   });
 }
 
+function renderMega(packs){
+  packs=packs||[];$('megasec').hidden=!packs.length;
+  $('megapill').textContent=fmt(packs.length)+(packs.length===1?' folder':' folders');
+  const size=n=>n>=1e9?(n/1e9).toFixed(1)+' GB':n?Math.max(1,Math.round(n/1e6))+' MB':'';
+  const html=packs.map(p=>`<li><a href="${esc(p.url)}" target=_blank rel="noopener nofollow">${esc(p.title)}</a><span>`+
+    [size(p.size),p.videos&&fmt(p.videos)+' videos',p.images&&fmt(p.images)+' images',p.posted,p.site].filter(Boolean).map(esc).join(' · ')+'</span></li>').join('');
+  const ul=$('megalist');if(ul._html!==html){ul._html=html;ul.innerHTML=html;}
+}
+
 /* downloadable "Leak Scan Results" card (canvas PNG) — mirrors the quick-scan poster; the per-fan
    loss band is clamped to a believable €50–€300 (confirmed×0.008–0.022) so it doesn't read absurdly high. */
 function igHandle(){const m=(DM.instagram||'').match(/instagram\.com\/([A-Za-z0-9_.]+)/i);return m?m[1]:(DM.instagram||'').replace(/^@/,'');}
@@ -3966,6 +4024,7 @@ function applyReport(rep,byDomain){
   $('feed').hidden=!scanning;
   renderBars(rep.domains);
   if(byDomain){renderGroups(byDomain,rep.domains);renderTop(byDomain,rep.domains);}
+  renderMega(rep.mega);
   renderGoogle();                                     // de-duped leak-image evidence (fed by _byDom)
   renderLiveSiteTiles();                              // per-domain Site-screenshot tiles fill MID-SCAN
   renderGoogleDeep();renderGoogleAlso(rep);           // Google search results + Also all over Google
