@@ -2050,8 +2050,9 @@ _SCAN_SLOTS = threading.BoundedSemaphore(MAX_LIVE_SCANS)
 _MEGA_SLOTS = threading.BoundedSemaphore(4)
 _MEGA_INFLIGHT: set = set()
 _MEGA_INFLIGHT_LOCK = threading.Lock()
-_SIDECAR_CACHE: "collections.OrderedDict" = collections.OrderedDict()  # fname -> ((mtime_ns, size), parsed_item)
-_SESS_DIR_SIG_CACHE = [None, (), {}]                                   # [dir_sig, disk_tuple, disk_items_by_slug]
+_SIDECAR_CACHE: "collections.OrderedDict" = collections.OrderedDict()  # fname -> (stat sig, parsed_item)
+_SESS_DIR_SIG_CACHE = [None, (), {}, 0.0]                              # [dir_sig, disk_tuple, disk_items_by_slug, checked at]
+_SESS_RECHECK_S = 1.0
 _SESS_CACHE_LOCK = threading.Lock()
 _SESS_DISK_GEN = 0
 _EVICTED: "collections.OrderedDict" = collections.OrderedDict()        # slug -> (evicted at, total, finished ScanJob or None)
@@ -2212,14 +2213,16 @@ def _recover_slug(path: str):
 
 
 def _disk_sessions():
-    """Cached (disk_sig_tuple, {slug: item_dict}) for SESS_DIR (1 dir stat when steady, 0 scandir/opens)."""
+    """Cached (disk_sig_tuple, {slug: item_dict}) for SESS_DIR. The folder's mtime misses a file rewritten in
+    place, so the files are re-stat'ed once a second; unchanged ones are never opened again."""
+    now = time.monotonic()
     try:
         st_dir = os.stat(SESS_DIR)
         dir_sig = (SESS_DIR, _SESS_DISK_GEN, st_dir.st_mtime_ns, st_dir.st_ctime_ns, st_dir.st_size)
     except OSError:
         dir_sig = (SESS_DIR, _SESS_DISK_GEN, None, None, None)
     with _SESS_CACHE_LOCK:
-        if len(_SESS_DIR_SIG_CACHE) == 3 and _SESS_DIR_SIG_CACHE[0] == dir_sig:
+        if _SESS_DIR_SIG_CACHE[0] == dir_sig and now - _SESS_DIR_SIG_CACHE[3] < _SESS_RECHECK_S:
             return _SESS_DIR_SIG_CACHE[1], _SESS_DIR_SIG_CACHE[2]
     disk = []
     items = {}
@@ -2227,16 +2230,18 @@ def _disk_sessions():
     try:
         with os.scandir(SESS_DIR) as it:
             entries = [e for e in it if e.name.endswith(".json")]
-    except OSError:
+    except FileNotFoundError:
         entries = []
+    except OSError:                  # too many open files: keep the last good answer, never cache an empty one
+        with _SESS_CACHE_LOCK:
+            return _SESS_DIR_SIG_CACHE[1], _SESS_DIR_SIG_CACHE[2]
     for e in entries:
         seen_files.add(e.name)
         try:
             st = e.stat()
-            sig = (st.st_mtime_ns, st.st_size)
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
         except OSError:
             continue
-        disk.append((e.name, st.st_mtime_ns, st.st_size))
         with _SESS_CACHE_LOCK:
             cached = _SIDECAR_CACHE.get(e.name)
             if cached is not None:
@@ -2260,13 +2265,14 @@ def _disk_sessions():
                 while len(_SIDECAR_CACHE) > 2048:
                     _SIDECAR_CACHE.popitem(last=False)
         items[item["slug"]] = item
+        disk.append((e.name,) + sig)
     disk.sort()
     disk_t = tuple(disk)
     with _SESS_CACHE_LOCK:
         for k in list(_SIDECAR_CACHE):
             if k not in seen_files:
                 del _SIDECAR_CACHE[k]
-        _SESS_DIR_SIG_CACHE[:] = [dir_sig, disk_t, items]
+        _SESS_DIR_SIG_CACHE[:] = [dir_sig, disk_t, items, now]
     return disk_t, items
 
 

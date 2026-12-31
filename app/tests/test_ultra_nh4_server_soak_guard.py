@@ -378,3 +378,34 @@ def test_slow_reader_gets_the_whole_answer(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_session_list_sees_files_changed_in_place_and_survives_a_failed_read(tmp_path, monkeypatch):
+    """Fails on a cache keyed by the directory alone: a sidecar rewritten in place never shows, one failed read empties the list."""
+    L = _load_ultra()
+    _tmp_app(L, tmp_path, monkeypatch, cap=3)
+    monkeypatch.setattr(L, "_SIDECAR_CACHE", collections.OrderedDict())
+    monkeypatch.setattr(L, "_SESS_DIR_SIG_CACHE", [None, ()])
+    monkeypatch.setattr(L, "_SESS_RECHECK_S", 0, raising=False)
+    slugs = [_seed_done_report(tmp_path, i)[0] for i in range(1, 6)]
+    handles = lambda: {r["slug"]: r["handle"] for r in L._sessions_list()}
+    assert len(handles()) == 5
+
+    f = tmp_path / ".live_sessions" / f"{slugs[0]}.json"
+    good = f.read_text(encoding="utf-8")
+    f.write_text(good.replace("janedoee1", "janedoex1"), encoding="utf-8")
+    assert handles()[slugs[0]] == "janedoex1"
+    f.write_text("{broken", encoding="utf-8")
+    assert slugs[0] not in handles()
+    f.write_text(good, encoding="utf-8")
+    assert handles()[slugs[0]] == "janedoee1"
+
+    real_scandir = os.scandir
+
+    def failing(path="."):
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(os, "scandir", failing)
+    assert len(handles()) == 5
+    monkeypatch.setattr(os, "scandir", real_scandir)
+    assert len(handles()) == 5
