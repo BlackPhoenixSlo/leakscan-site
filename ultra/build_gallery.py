@@ -289,7 +289,17 @@ def main():
         if len(gallery) >= a.max:
             break
     lines = [f"{p}|{d}" for _, p, d in gallery]
-    open(a.out, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    tmp_out = f"{a.out}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_out, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.replace(tmp_out, a.out)
+    except Exception:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        raise
     n_g = sum(1 for _, _, d in gallery if not d)
     print(f"wrote {a.out}: {len(gallery)} images ({len(gallery)-n_g} crawl-site, {n_g} Google), "
           f"nude-first (top skin: {', '.join(f'{min(s, 1.0):.0%}' for s, _, _ in gallery[:6])})")

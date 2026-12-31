@@ -486,8 +486,10 @@ def _write_real_aliases(prefix: str, names) -> None:
     try:
         path = _real_aliases_path(prefix)
         os.makedirs(os.path.dirname(path) or HERE, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        tmp = f"{path}.tmp.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
             fh.write("\n".join(clean) + "\n")
+        os.replace(tmp, path)
     except OSError:
         pass
 
@@ -879,11 +881,12 @@ def load_crawl(path: str):
         if hit and hit[0] == mt:
             return hit[1]
     try:
-        d = json.load(open(path, encoding="utf-8"))
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
     except Exception:
-        return []
+        return hit[1] if hit else []
     if not isinstance(d, list):
-        return []
+        return hit[1] if hit else []
     out = []
     for r in d:
         if not isinstance(r, dict):
@@ -1501,9 +1504,12 @@ SESSIONS_LOCK = threading.Lock()
 def _persist_session(sess):
     try:
         os.makedirs(SESS_DIR, exist_ok=True)
-        with open(os.path.join(SESS_DIR, sess.slug + ".json"), "w", encoding="utf-8") as fh:
+        path = os.path.join(SESS_DIR, sess.slug + ".json")
+        tmp = f"{path}.tmp.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"slug": sess.slug, "handle": sess.handle, "aliases": sess.aliases,
                        "prefix": sess.prefix, "created": sess.created}, fh)
+        os.replace(tmp, path)
     except Exception:
         pass
 

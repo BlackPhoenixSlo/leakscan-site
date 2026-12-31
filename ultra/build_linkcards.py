@@ -147,9 +147,12 @@ def main():
 
     # a tiny manifest so callers can label the lead domain without re-parsing the PNG
     try:
-        json.dump([{"png": os.path.basename(w), "domain": host(hits[j]["url"]),
-                    "url": hits[j]["url"]} for j, w in enumerate(written)],
-                  open(os.path.join(a.out_dir, "linkcards.json"), "w"), indent=2)
+        lc_path = os.path.join(a.out_dir, "linkcards.json")
+        lc_tmp = f"{lc_path}.tmp.{os.getpid()}"
+        with open(lc_tmp, "w", encoding="utf-8") as fh:
+            json.dump([{"png": os.path.basename(w), "domain": host(hits[j]["url"]),
+                        "url": hits[j]["url"]} for j, w in enumerate(written)], fh, indent=2)
+        os.replace(lc_tmp, lc_path)
     except Exception:
         pass
     print(f"[linkcards] {len(written)} card(s) -> {a.out_dir}/")
