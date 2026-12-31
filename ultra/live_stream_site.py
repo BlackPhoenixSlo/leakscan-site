@@ -2536,16 +2536,519 @@ def _safe_inline_json(obj) -> bytes:
             .encode("utf-8"))
 
 
+_SPLIT_BLOCK_RE = re.compile(r"/\*@split:([a-z0-9_]+)\*/(.*?)/\*@end:\1\*/", re.S)
+_HEX6_RE = re.compile(r"#([0-9a-fA-F])\1([0-9a-fA-F])\2([0-9a-fA-F])\3\b")
+_STALE_STATIC_RE = re.compile(r"^([a-z_]+)\.[0-9a-f]{8,16}\.(js|css)$")
+
+
+def _extract_splits(src: str):
+    parts: dict[str, list[str]] = {}
+
+    def _take(m):
+        parts.setdefault(m.group(1), []).append(m.group(2))
+        return "\n"
+
+    base = _SPLIT_BLOCK_RE.sub(_take, src)
+    return base, {k: "\n".join(v) for k, v in parts.items()}
+
+
+def _minify_css(css: str) -> str:
+    s = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    # Protect quoted strings (e.g. content:'...') before whitespace compaction
+    strs: list[str] = []
+
+    def _hold(m):
+        strs.append(m.group(0))
+        return f"\x00S{len(strs) - 1}\x00"
+
+    s = re.sub(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", _hold, s)
+    s = re.sub(r"\s+", " ", s)
+    # Math functions need their spaces round + and - and the unit of 0px: calc(100% + 0px)
+    s = re.sub(r"\b(?:calc|clamp|min|max)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)", _hold, s)
+    # Never strip space BEFORE ':' in selectors (e.g. 'body.phase-idle :is(...)')!
+    s = re.sub(r"\s*([{};,>+~])\s*", r"\1", s)
+    s = re.sub(r":\s+", ":", s)
+
+    def _decl(m):
+        body = re.sub(r"\s*:\s*", ":", m.group(1))
+        return "{" + body.rstrip(";") + "}"
+
+    while True:
+        s2 = re.sub(r"\{([^{}]*)\}", _decl, s)
+        if s2 == s:
+            break
+        s = s2
+    s = _HEX6_RE.sub(r"#\1\2\3", s)
+    s = re.sub(r"(?<![\d.])0px\b", "0", s)
+    s = re.sub(r"(?<![\d.])0(\.\d+)", r"\1", s)
+    for idx, st in reversed(list(enumerate(strs))):
+        s = s.replace(f"\x00S{idx}\x00", st)
+    return s.strip()
+
+
+_JS_REGEX_BEFORE = set("=(,[!&|?:;{}~^+-*%<>")
+_JS_REGEX_KW = frozenset({
+    "return", "case", "throw", "in", "of", "typeof", "void",
+    "delete", "new", "yield", "await", "else", "do",
+})
+_JS_NO_SPACE = set("{}()[];,:?=<>!&|*/^~")
+_JS_STMT_START = frozenset({
+    "else", "catch", "finally", "while", "function", "async",
+    "const", "let", "var", "if", "for", "try", "switch", "return",
+})
+
+
+def _minify_js(code: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(code)
+    prev_tok = ""
+    while i < n:
+        c = code[i]
+        if c == "/" and i + 1 < n and code[i + 1] == "/":
+            i += 2
+            while i < n and code[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and code[i + 1] == "*":
+            j = code.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c in ("'", '"'):
+            q, j = c, i + 1
+            while j < n:
+                if code[j] == "\\":
+                    j += 2
+                elif code[j] == q:
+                    j += 1
+                    break
+                else:
+                    j += 1
+            tok = code[i:j]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+            continue
+        if c == "`":
+            j, depth = i + 1, 0
+            while j < n:
+                ch = code[j]
+                if ch == "\\":
+                    j += 2
+                elif ch == "`" and depth == 0:
+                    j += 1
+                    break
+                elif ch == "$" and j + 1 < n and code[j + 1] == "{":
+                    depth += 1
+                    j += 2
+                elif ch == "{" and depth > 0:
+                    depth += 1
+                    j += 1
+                elif ch == "}" and depth > 0:
+                    depth -= 1
+                    j += 1
+                elif ch in ("'", '"') and depth > 0:
+                    q2 = ch
+                    j += 1
+                    while j < n:
+                        if code[j] == "\\":
+                            j += 2
+                        elif code[j] == q2:
+                            j += 1
+                            break
+                        else:
+                            j += 1
+                else:
+                    j += 1
+            tok = code[i:j]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+            continue
+        if c == "/" and (not prev_tok or prev_tok in _JS_REGEX_KW or prev_tok[-1] in _JS_REGEX_BEFORE):
+            j, in_cls = i + 1, False
+            while j < n:
+                ch = code[j]
+                if ch == "\\":
+                    j += 2
+                elif ch == "[":
+                    in_cls = True
+                    j += 1
+                elif ch == "]":
+                    in_cls = False
+                    j += 1
+                elif ch == "/" and not in_cls:
+                    j += 1
+                    while j < n and code[j].isalpha():
+                        j += 1
+                    break
+                else:
+                    j += 1
+            tok = code[i:j]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+            continue
+        if c in " \t\r\n":
+            has_nl = False
+            while i < n and code[i] in " \t\r\n":
+                if code[i] == "\n":
+                    has_nl = True
+                i += 1
+            if out and out[-1] not in (" ", "\n"):
+                out.append("\n" if has_nl else " ")
+            elif out and out[-1] == " " and has_nl:
+                out[-1] = "\n"
+            continue
+        if c.isalnum() or c in "_$":
+            j = i + 1
+            while j < n and (code[j].isalnum() or code[j] in "_$"):
+                j += 1
+            tok = code[i:j]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+            continue
+        out.append(c)
+        prev_tok = c
+        i += 1
+
+    res: list[str] = []
+    for idx, tok in enumerate(out):
+        if tok == " ":
+            p = res[-1] if res else ""
+            nx = out[idx + 1] if idx + 1 < len(out) else ""
+            if not p or not nx:
+                continue
+            if p[-1] in _JS_NO_SPACE or nx[0] in _JS_NO_SPACE:
+                if not ((p[-1] == nx[0] and p[-1] in "+-/") or (p[-1] == "/" and nx[0] == "*")):
+                    continue
+            if p[-1] in "+-" and nx[0] not in "+-":
+                continue
+            if nx[0] in "+-" and p[-1] not in "+-":
+                continue
+        elif tok == "\n":
+            p = res[-1] if res else ""
+            nx = out[idx + 1] if idx + 1 < len(out) else ""
+            if not p or not nx:
+                continue
+            if p in ("{", ";", ",", "(", "[", ":", "?", "=") or nx in ("}", ")", "]", ";", ",", "."):
+                continue
+            if p == "}" and (nx in _JS_STMT_START or nx in (")", ";", ",")):
+                continue
+        if tok == ";":
+            k = idx + 1
+            while k < len(out) and out[k] in (" ", "\n"):
+                k += 1
+            if k < len(out) and out[k] == "}":
+                continue
+        res.append(tok)
+    return "".join(res)
+
+
+_JS_MANGLE_SYMS = (
+    "renderSiteShotGrids", "refreshAssetsIfGrew", "maybeShowCardPopup", "maybeAutoSaveCard",
+    "ensureReplayMedia", "renderDomainLinks", "renderGoogleDeep", "renderGoogleAlso",
+    "renderLiveSiteTiles", "resetReportTiles", "renderHeroFaces", "seedWallFromCSE",
+    "scheduleSiteShot", "loadDomainLinks", "renderCseShots", "renderSessions",
+    "gMasonryPanel", "buildWallTile", "evidenceTiles", "copyExportLinks",
+    "sendMailLinks", "copyShareLink", "renderGroups", "renderShots",
+    "renderBars", "renderTop", "renderMega", "renderChips", "renderDM",
+    "applyReport", "applyAssets", "feedSiteShot", "domFilesFor", "addWallTile",
+    "addWallImg", "renderedShots", "sendChatInto", "chatContext", "loadSessions",
+    "copyLinks", "loadExport", "renderCmd", "streamScan", "openStream",
+    "initFeatures", "onSnapshot", "onAssets", "onBatch", "wireExport",
+    "showShare", "shareLink", "setStatus", "setPhase", "enableDrag",
+    "gWebPanel", "gMobHead", "fillPanel", "cseTiles", "orgRows",
+    "topLinks", "cardThumbs", "showCardPop", "replayWants",
+    "maybeReplay", "pushWall", "pumpWall", "pushFeed", "wallKey",
+    "wallCount", "trimWall", "hostLink", "shortUrl", "checkMile",
+    "setNum", "loadImg", "favFor", "hostOf", "openScan", "initChat",
+    "copyText", "sessLink", "domRepImg", "addMsg", "sendChat",
+    "_replayFetching", "_ssChunkTimer", "_cardAutoSaved", "_realShotDoms",
+    "_assetsReady", "_exportWired", "_cardPopped", "_replayMedia",
+    "_replayDone", "_replayNext", "_wallSeeded", "_lastAssets", "_dropLiveTile",
+    "_makeLinkLi", "_liveTiles", "_donePolls", "_replayKey",
+    "_replayed", "_assetSig", "_gdeepSig", "_gdeepGen", "_heroSeen",
+    "_ssStamps", "_ssPool", "_ssSeen", "_ssTimer", "_relTiles",
+    "_addPanel", "_shotPill", "_wallSlot", "_wallPump", "_wallQ",
+    "_lastRep", "_hidePop", "_sessSig", "_chatWired", "_stale",
+    "_updProg", "domCount", "repPages", "featInit", "lastScan",
+    "lastPulse", "wallSeen", "mileIdx", "chatBusy", "SCAN_OPTS",
+    "HERO_FACES", "SS_MAXPANELS", "REPLAY_MEDIA_CAP", "WALL_MAX",
+    "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
+    "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
+    "_byDom", "_doms", "_ldCSS", "_ldJS", "_need", "_get", "_auto", "_form", "_idleForm", "_reload", "_restore", "_KEEP", "_RETRY", "_svg", "_BL", "_ld", "_rl",
+    "PHASE", "REPLAY", "PREFIX", "optOn", "buildCard", "assetSig",
+)
+
+
+def _mangle_js_idents(code: str, smap: dict) -> str:
+    """Token-aware internal identifier minifier; never rewrites strings, regexes, .props, or keys."""
+    out: list[str] = []
+    i, n = 0, len(code)
+    prev_tok = ""
+    while i < n:
+        c = code[i]
+        if c in ("'", '"'):
+            q, j = c, i + 1
+            while j < n:
+                if code[j] == "\\":
+                    j += 2
+                elif code[j] == q:
+                    j += 1
+                    break
+                else:
+                    j += 1
+            tok = code[i:j]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+            continue
+        if c == "`":
+            out.append("`")
+            i += 1
+            while i < n:
+                ch = code[i]
+                if ch == "\\":
+                    out.append(code[i:i + 2])
+                    i += 2
+                elif ch == "`":
+                    out.append("`")
+                    i += 1
+                    break
+                elif ch == "$" and i + 1 < n and code[i + 1] == "{":
+                    out.append("${")
+                    i += 2
+                    depth, j = 1, i
+                    while j < n and depth > 0:
+                        if code[j] == "\\":
+                            j += 2
+                        elif code[j] in ("'", '"'):
+                            q2 = code[j]
+                            j += 1
+                            while j < n:
+                                if code[j] == "\\":
+                                    j += 2
+                                elif code[j] == q2:
+                                    j += 1
+                                    break
+                                else:
+                                    j += 1
+                        elif code[j] == "{":
+                            depth += 1
+                            j += 1
+                        elif code[j] == "}":
+                            depth -= 1
+                            j += 1
+                        else:
+                            j += 1
+                    out.append(_mangle_js_idents(code[i:j - 1], smap))
+                    out.append("}")
+                    i = j
+                else:
+                    out.append(ch)
+                    i += 1
+            prev_tok = "`"
+            continue
+        if c == "/" and (not prev_tok or prev_tok in _JS_REGEX_KW or prev_tok[-1] in _JS_REGEX_BEFORE):
+            j, in_cls = i + 1, False
+            while j < n:
+                ch = code[j]
+                if ch == "\\":
+                    j += 2
+                elif ch == "[":
+                    in_cls = True
+                    j += 1
+                elif ch == "]":
+                    in_cls = False
+                    j += 1
+                elif ch == "/" and not in_cls:
+                    j += 1
+                    while j < n and code[j].isalpha():
+                        j += 1
+                    break
+                else:
+                    j += 1
+            tok = code[i:j]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+            continue
+        if c.isalpha() or c in "_$":
+            j = i + 1
+            while j < n and (code[j].isalnum() or code[j] in "_$"):
+                j += 1
+            tok = code[i:j]
+            nxt = code[j] if j < n else ""
+            if prev_tok != "." and not (nxt == ":" and prev_tok in ("{", ",")) and tok in smap:
+                tok = smap[tok]
+            out.append(tok)
+            prev_tok = tok
+            i = j
+            continue
+        out.append(c)
+        if c not in " \t\r\n":
+            prev_tok = c
+        i += 1
+    return "".join(out)
+
+
+# The landing page is dead without its two entry files: retry them 3 times, then reload once (new hashes after a deploy).
+_ENTRY_RETRY_JS = (
+    "<script>function _lf(e,n){n=n||0;if(n>2){try{if(sessionStorage.lk_lf)return;sessionStorage.lk_lf=1}catch(x){return}"
+    "return location.reload()}setTimeout(function(){var s=document.createElement(e.tagName);if(e.src)s.src=e.src;"
+    "else{s.rel='stylesheet';s.href=e.href}s.onload=function(){try{delete sessionStorage.lk_lf}catch(x){}};"
+    "s.onerror=function(){_lf(s,n+1)};document.head.appendChild(s)},400<<n)}</script>"
+)
+
+
+def _build_static_bundles(page_html: bytes) -> dict:
+    """Split PAGE CSS & JS into content-hashed, pre-minified, pre-gzipped /static bundles."""
+    text = page_html.decode("utf-8")
+    m_css = re.search(r"<style>(.*?)</style>", text, re.S)
+    m_js = re.search(r"<script>\n(.*?)\n</script>", text, re.S)
+    if not (m_css and m_js):
+        return {}
+    css_base, css_parts = _extract_splits(m_css.group(1))
+    js_core, js_parts = _extract_splits(m_js.group(1))
+
+    # Build consistent 2-char short-name map across all JS bundles (sorted by frequency)
+    all_js_raw = m_js.group(1)
+    freq = sorted(_JS_MANGLE_SYMS, key=lambda s: -all_js_raw.count(s))
+    _a = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    short_pool = [f"_{x}" for x in _a] + [f"${x}" for x in _a] + [f"_{x}{y}" for x in _a for y in _a]
+    smap = {sym: short_pool[i] for i, sym in enumerate(freq)}
+
+    files = {}
+    urls = {}
+
+    def _reg(name: str, ext: str, ctype: str, content: str):
+        raw = content.encode("utf-8")
+        h = hashlib.sha256(raw).hexdigest()[:8]
+        key = f"{name}.{h}.{ext}"
+        gz = gzip.compress(raw, compresslevel=9)
+        files[key] = {"ctype": ctype, "raw": raw, "gz": gz if len(gz) < len(raw) else None, "etag": f'"{h}"'}
+        urls[f"{ext}_{name}" if ext == "css" else name] = "/static/" + key
+
+    c_base = _minify_css(css_base)
+    c_parts = {k: _minify_css(v) for k, v in css_parts.items() if v.strip()}
+    j_core = _mangle_js_idents(_minify_js(js_core), smap)
+    j_parts = {k: _mangle_js_idents(_minify_js(v), smap) for k, v in js_parts.items() if v.strip()}
+
+    # Landing entry bundle is external/cacheable; report & running inline minified entry CSS+JS
+    # so cold /s/<slug> opens on slow-4G phones paint report + first image in 1 RTT (0 FOUC).
+    _reg("landing", "css", "text/css; charset=utf-8", c_base + c_parts.get("landing", ""))
+    _reg("landing", "js", "text/javascript; charset=utf-8", j_core + "\n" + j_parts.get("sessions", "") + "\n__boot()")
+
+    # Lazy content-hashed immutable chunks (loaded on demand / interaction / 1.5s card popup)
+    for k, v in c_parts.items():
+        _reg(f"{k}_ext" if k in ("landing", "report") else k, "css", "text/css; charset=utf-8", v)
+    for k, v in j_parts.items():
+        _reg(f"{k}_ext" if k == "report" else k, "js", "text/javascript; charset=utf-8", v)
+
+    def _umap(keys):
+        return json.dumps({k.replace("_ext", ""): urls[k][8:] for k in keys if k in urls}, separators=(",", ":"))
+
+    u_landing = _umap(("css_report_ext", "css_scan", "css_chat", "report_ext", "scan", "card", "actions", "chat"))
+    u_report = _umap(("css_landing_ext", "css_scan", "css_chat", "sessions", "scan", "card", "actions", "chat"))
+    u_running = _umap(("css_landing_ext", "css_chat", "sessions", "card", "actions", "chat"))
+
+    head_before_style = re.sub(
+        r"<script>if\(/\^\\/s\\//\.test\(location\.pathname\)\)document\.documentElement\.classList\.add\('is-report'\);</script>\n?",
+        "",
+        text[:m_css.start()],
+    )
+    head_report_before = head_before_style.replace("<html lang=en>", "<html lang=en class=is-report>", 1)
+    between_style_and_script = text[m_css.end():m_js.start()]
+    after_script = text[m_js.end():]
+    tail_end = after_script.replace("</body></html>", "", 1)
+
+    landing_html = (
+        head_before_style + _ENTRY_RETRY_JS
+        + f'<link rel=stylesheet href="{urls["css_landing"]}" onerror="_lf(this)">'
+        + f'<link rel=preload as=script href="{urls["landing"]}">'
+        + between_style_and_script
+        + f'<script>window.__U={u_landing}</script><script src="{urls["landing"]}" onerror="_lf(this)"></script>'
+        + "</body></html>" + tail_end
+    ).encode("utf-8")
+    landing_gz = gzip.compress(landing_html, compresslevel=9)
+
+    run_css = c_base + c_parts.get("report", "") + c_parts.get("scan", "")
+    run_js_body = j_core + "\n" + j_parts.get("report", "") + "\n" + j_parts.get("scan", "")
+    run_js = run_js_body + "\n__boot()"
+    running_html = (
+        head_report_before + f"<style>{run_css}</style>" + between_style_and_script
+        + f"<script>window.__U={u_running};{run_js}</script>"
+        + "</body></html>" + tail_end
+    ).encode("utf-8")
+    running_gz = gzip.compress(running_html, compresslevel=9)
+
+    u_prefix = _umap(("css_chat", "card", "actions", "chat"))
+    prefix_html = (
+        head_before_style
+        + f"<style>{run_css}</style>"
+        + f'<link rel=stylesheet href="{urls["css_landing_ext"]}">'
+        + between_style_and_script
+        + f'<script>window.__U={u_prefix};{run_js_body}</script>'
+        + f'<script src="{urls["sessions"]}"></script><script>__boot()</script>'
+        + "</body></html>" + tail_end
+    ).encode("utf-8")
+    prefix_gz = gzip.compress(prefix_html, compresslevel=9)
+
+    rep_css = c_base + c_parts.get("report", "")
+    rep_js = j_core + "\n" + j_parts.get("report", "") + "\n__boot()"
+    rep_head = (head_report_before + f"<style>{rep_css}</style>" + between_style_and_script).encode("utf-8")
+    boot_pre = rep_head + b'<script id="__init" type="application/json">'
+    boot_mid = f"</script>\n<script>window.__U={u_report};{rep_js}</script>".encode("utf-8")
+    boot_tail_plain = ("</body></html>" + tail_end).encode("utf-8")
+    boot_assets_pre = b'<script id="__assets" type="application/json">'
+    boot_assets_post = ("</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + tail_end).encode("utf-8")
+
+    names = {k.split(".", 1)[0] for k in files} | {"report", "running"}
+    return {
+        "files": files,
+        "names": names,
+        "urls": urls,
+        "landing_html": landing_html,
+        "landing_gz": landing_gz,
+        "running_html": running_html,
+        "running_gz": running_gz,
+        "prefix_html": prefix_html,
+        "prefix_gz": prefix_gz,
+        "boot_pre": boot_pre,
+        "boot_mid": boot_mid,
+        "boot_tail_plain": boot_tail_plain,
+        "boot_assets_pre": boot_assets_pre,
+        "boot_assets_post": boot_assets_post,
+    }
+
+
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 def make_handler(page_html: bytes):
-    page_html_gz = gzip.compress(page_html, compresslevel=6)
-    page_head, page_tail = page_html.split(b"<script>\n", 1)
-    page_body_tail, page_end = page_tail.rsplit(b"</body></html>", 1)
-    boot_pre = page_head + b'<script id="__init" type="application/json">'
-    boot_mid = b"</script>\n<script>\n" + page_body_tail
-    boot_tail_plain = b"</body></html>" + page_end
-    boot_assets_pre = b'<script id="__assets" type="application/json">'
-    boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
+    bundles = _build_static_bundles(page_html)
+    static_files = bundles.get("files", {})
+    static_names = bundles.get("names", set())
+    if bundles:
+        landing_html, landing_gz = bundles["landing_html"], bundles["landing_gz"]
+        running_html, running_gz = bundles["running_html"], bundles["running_gz"]
+        prefix_html, prefix_gz = bundles["prefix_html"], bundles["prefix_gz"]
+        boot_pre = bundles["boot_pre"]
+        boot_mid = bundles["boot_mid"]
+        boot_tail_plain = bundles["boot_tail_plain"]
+        boot_assets_pre = bundles["boot_assets_pre"]
+        boot_assets_post = bundles["boot_assets_post"]
+    else:
+        page_html_gz = gzip.compress(page_html, compresslevel=6)
+        landing_html, landing_gz = page_html, page_html_gz
+        running_html, running_gz = page_html, page_html_gz
+        prefix_html, prefix_gz = page_html, page_html_gz
+        page_head, page_tail = page_html.split(b"<script>\n", 1)
+        page_body_tail, page_end = page_tail.rsplit(b"</body></html>", 1)
+        boot_pre = page_head + b'<script id="__init" type="application/json">'
+        boot_mid = b"</script>\n<script>\n" + page_body_tail
+        boot_tail_plain = b"</body></html>" + page_end
+        boot_assets_pre = b'<script id="__assets" type="application/json">'
+        boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
     _assets_ser_lock = threading.Lock()
     _assets_ser_cache = [None, b"{}", None, None]   # [assets, raw_bytes, gz_bytes, etag]
     _json_cache_lock = threading.Lock()
@@ -2659,8 +3162,27 @@ def make_handler(page_html: bytes):
             # landing (/) and every shareable /s/<slug> serve the SAME page shell; the client reads
             # the slug from location.pathname and binds all its API calls to ?job=<slug>.
             is_share = path.startswith("/s/") and bool(SLUG_RE.match(path[3:]))
-            if path in ("/", "/index.html"):
-                self._send(200, "text/html; charset=utf-8", page_html, extra=set_cookie, pre_gz=page_html_gz)
+            if path.startswith("/static/"):
+                key = path[8:]
+                ent = static_files.get(key)
+                if ent is None:
+                    m_old = _STALE_STATIC_RE.match(key)
+                    if m_old and m_old.group(1) in static_names:
+                        self._send(410, "application/json", b'{"error":"stale_asset","reload":true}',
+                                   extra={"Cache-Control": "no-store", "X-Asset-Stale": "1"})
+                    else:
+                        self._send(404, "text/plain", b"not found")
+                    return
+                hdrs = {"Cache-Control": "public, max-age=31536000, immutable", "ETag": ent["etag"]}
+                if self.headers.get("If-None-Match") == ent["etag"]:
+                    self._send(304, ent["ctype"], b"", extra=hdrs)
+                    return
+                self._send(200, ent["ctype"], ent["raw"], extra=hdrs, pre_gz=ent["gz"])
+            elif path in ("/", "/index.html"):
+                if LANDING.prefix or not LANDING.auto:
+                    self._send(200, "text/html; charset=utf-8", prefix_html, extra=set_cookie, pre_gz=prefix_gz)
+                else:
+                    self._send(200, "text/html; charset=utf-8", landing_html, extra=set_cookie, pre_gz=landing_gz)
             elif is_share and _slug_known(path[3:]):
                 slug = path[3:]
                 sess = session_get(slug)
@@ -2693,7 +3215,7 @@ def make_handler(page_html: bytes):
                             _boot_cache[slug] = hit
                     self._send(200, "text/html; charset=utf-8", hit[2], extra=set_cookie, pre_gz=hit[3])
                 else:
-                    self._send(200, "text/html; charset=utf-8", page_html, extra=set_cookie, pre_gz=page_html_gz)
+                    self._send(200, "text/html; charset=utf-8", running_html, extra=set_cookie, pre_gz=running_gz)
             elif path.startswith("/s"):
                 # forgive a MISREAD /s/<slug> link — the thin second slash reads as l/1/I or drops
                 # out, so '.../s/zAbc…' arrives as '.../slzAbc…' or '.../szAbc…'. If it resolves to a
@@ -3205,19 +3727,83 @@ PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <title>Live leak report</title>
 <script>if(/^\/s\//.test(location.pathname))document.documentElement.classList.add('is-report');</script>
 <style>
-:root{--bg:#0f1020;--bg2:#171833;--card:#1c1e3d;--card2:#24264a;--tx:#eef0ff;--mut:#a3a7c9;
---acc:#7c5cff;--acc2:#38d9c7;--ok:#38d98a;--warn:#f5b74e;--bad:#ff6b6b;--line:#2c2e57;--r:16px}
+:root{--bg:#0f1020;--bg2:#171833;--card:#1c1e3d;--card2:#24264a;--tx:#eef0ff;--mut:#a3a7c9;--acc:#7c5cff;--acc2:#38d9c7;--ok:#38d98a;--warn:#f5b74e;--bad:#ff6b6b;--line:#2c2e57;--r:16px;--b:1px solid var(--line);--m:ui-monospace,Menlo,monospace;--g:linear-gradient(135deg,var(--acc),var(--acc2))}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;color:var(--tx);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
-background:radial-gradient(1200px 600px at 50% -10%,#241b4d 0%,var(--bg) 55%) fixed}
+body{margin:0;min-height:100vh;color:var(--tx);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:radial-gradient(1200px 600px at 50% -10%,#241b4d 0%,var(--bg) 55%) fixed}
 a{color:inherit;text-decoration:none}
 b,strong{color:#fff}
-code{font:12px ui-monospace,Menlo,monospace;color:#cbd0f5;background:rgba(124,92,255,.14);padding:1px 5px;border-radius:5px}
+code{font:12px var(--m);color:#cbd0f5;background:rgba(124,92,255,.14);padding:1px 5px;border-radius:5px}
 .wrap{max-width:1000px;margin:0 auto;padding:0 20px 70px;width:100%}
 .topbar{display:flex;align-items:center;gap:12px;max-width:1000px;margin:0 auto;padding:16px 20px;flex-wrap:wrap}
-/* live crawl-progress bar under the top bar — segmented into the 8 pipeline steps. Completed
-   steps glow in the accent gradient; the ACTIVE step fills in amber with its own sub-progress. */
+.brand{font-weight:800;font-size:19px;display:flex;align-items:center;gap:8px}.brand .lg{color:var(--acc2);font-size:22px}
+.live{display:inline-flex;align-items:center;gap:7px;font:700 11px var(--m);letter-spacing:.08em;color:var(--ok);border:1px solid rgba(56,217,138,.3);background:rgba(56,217,138,.08);padding:4px 10px;border-radius:999px}
+.live .d{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 0 rgba(56,217,138,.7);animation:pulse 1.6s infinite}
+.live.report .d{background:var(--acc2);box-shadow:0 0 0 0 rgba(56,217,199,.7)}
+.live.scanning{color:var(--warn);border-color:rgba(245,183,78,.4);background:rgba(245,183,78,.1)}
+.live.scanning .d{background:var(--warn);box-shadow:0 0 0 0 rgba(245,183,78,.7)}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(56,217,138,.5)}70%{box-shadow:0 0 0 9px rgba(56,217,138,0)}100%{box-shadow:0 0 0 0 rgba(56,217,138,0)}}
+.controls{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.toggle,.btn{display:inline-flex;align-items:center;gap:9px;cursor:pointer;user-select:none;background:var(--card);border:var(--b);padding:7px 13px;border-radius:999px;font-size:13px;color:var(--tx)}
+.toggle:hover,.btn:hover{border-color:var(--acc)}
+.toggle .dot{width:34px;height:19px;border-radius:999px;background:#33365e;position:relative;transition:.2s}
+.toggle .dot::after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;transition:.2s}
+body.revealed .toggle .dot{background:var(--ok)}body.revealed .toggle .dot::after{left:17px}
+.hero{text-align:center;padding:14px 0 6px}
+.badge{display:inline-block;font-size:12.5px;color:var(--acc2);background:rgba(56,217,199,.1);border:1px solid rgba(56,217,199,.25);padding:6px 13px;border-radius:999px;margin-bottom:14px}
+.hero h1{font-size:clamp(28px,6vw,46px);line-height:1.08;margin:6px 0 12px;letter-spacing:-.5px}
+.hl{color:transparent;background:linear-gradient(90deg,var(--acc),var(--acc2));-webkit-background-clip:text;background-clip:text}
+.hero .sub{color:var(--mut);font-size:16px;max-width:600px;margin:0 auto 16px}
+.sec{margin:26px 0}
+.sechead{display:flex;align-items:center;gap:12px;margin:0 0 4px;flex-wrap:wrap}
+.sec h2{margin:0;font-size:19px;flex:1}
+.lead{color:var(--mut);font-size:13.5px;margin:0 0 14px}
+.pill{font-size:11.5px;padding:4px 11px;border-radius:999px;border:var(--b);background:var(--card);color:var(--mut)}
+.pill.warn{color:var(--warn);border-color:rgba(245,183,78,.35);background:rgba(245,183,78,.1)}
+.pill.acc{color:var(--acc2);border-color:rgba(56,217,199,.3);background:rgba(56,217,199,.09)}
+.mut2{color:var(--mut);font-weight:400;font-size:15px}
+footer{color:var(--mut);font:11.5px var(--m);text-align:center;padding:10px 20px 30px}
+.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--acc2);color:#0f1020;font-weight:700;padding:11px 18px;border-radius:11px;z-index:40;opacity:0;transition:.3s;pointer-events:none}
+.toast.show{opacity:1}
+html.is-report #sessionssec,#scanpanel,#livewallsec,#scanconsole,.cardpop,body.phase-idle :is(#stats,#askbar,#chatsec,.ctabar,#barsec,#shotsec,#gsearchsec,#galsosec,#exportsec,#linksec,#topsec,.topbar .controls),body.phase-scanning .ctabar{display:none}
+body.phase-idle #scanpanel,:is(body.phase-scanning,body.scandone) :is(#livewallsec,#scanconsole),body.replaying #livewallsec{display:block}
+body.scanopen :is(#scanpanel,#scanintro){display:block!important}
+@media(prefers-reduced-motion:reduce){.live .d{animation:none!important}.shot,.row,.mile.show{animation-duration:.3s!important}}
+/*@split:landing*/
+.sesslist{display:flex;flex-direction:column;gap:8px}
+.sessgrouphd{font:700 12px var(--m);letter-spacing:.6px;text-transform:uppercase;color:var(--mut);margin:6px 2px 1px}
+.sessrow{display:flex;align-items:center;gap:12px;padding:11px 13px;border:var(--b);border-radius:11px;background:var(--bg2)}
+.sessrow.run{border-color:#2e7d5b;background:linear-gradient(90deg,rgba(38,201,143,.1),transparent 60%)}
+.sessrow.queue{border-color:#7a5a1e}
+.sessdot{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:#5b6081}
+.sessrow.run .sessdot{background:#26c98f;box-shadow:0 0 0 0 rgba(38,201,143,.6);animation:sesspulse 1.6s infinite}
+.sessrow.queue .sessdot{background:var(--warn)}
+@keyframes sesspulse{0%{box-shadow:0 0 0 0 rgba(38,201,143,.55)}70%{box-shadow:0 0 0 7px rgba(38,201,143,0)}100%{box-shadow:0 0 0 0 rgba(38,201,143,0)}}
+.sesshandle{font-weight:700;color:var(--tx)}.sesshandle .at{color:var(--mut)}
+.sessmeta{color:var(--mut);font:12px var(--m);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sessrow .grow{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+.sessbadge{flex:0 0 auto;font:700 11px var(--m);padding:3px 8px;border-radius:999px;letter-spacing:.4px}
+.sessbadge.run{color:#26c98f;background:rgba(38,201,143,.14)}
+.sessbadge.queue{color:var(--warn);background:rgba(245,183,78,.14)}
+.sessbadge.done{color:#9aa0c7;background:rgba(154,160,199,.12)}
+.sessopen,.sessdel{flex:0 0 auto;font:700 12px var(--m);border:var(--b);border-radius:9px}
+.sessopen{color:var(--acc2);padding:6px 11px}.sessopen:hover{border-color:var(--acc2)}
+.sessdel{cursor:pointer;background:transparent;color:#c77;padding:6px 10px}
+.sessdel:hover{border-color:#c55;background:rgba(200,80,80,.12);color:#f88}
+.sessdel:disabled{opacity:.4;cursor:default}
+.scanpanel{background:linear-gradient(135deg,#221a44,var(--card));border:1px solid #3a2f6b;border-radius:var(--r);padding:18px 20px;margin:0 0 22px;box-shadow:0 12px 40px -18px rgba(124,92,255,.5)}
+.btn.primary{background:var(--g);color:var(--bg);border:0;font-weight:800}
+.btn.primary:hover{filter:brightness(1.08)}
+.scanform{display:flex;gap:9px;flex-wrap:wrap;margin:12px 0 0}
+.scanform input{flex:1;min-width:170px;background:var(--bg2);border:var(--b);color:var(--tx);border-radius:11px;padding:11px 14px;font-size:14px;outline:none}
+.scanform input:focus{border-color:var(--acc)}
+.btn.opt{background:var(--bg2);color:var(--mut);font-weight:700;white-space:nowrap}
+.btn.opt:before{content:'○';font-size:14px;line-height:1}
+.btn.opt[aria-pressed=true]{background:rgba(255,107,107,.15);border-color:var(--bad);color:#ffc0c0}
+.btn.opt[aria-pressed=true]:before{content:'✕'}
+/*@end:landing*/
+/*@split:scan*/
 .progwrap{position:sticky;top:0;z-index:40;max-width:1000px;margin:0 auto;padding:0 20px 8px;display:flex;align-items:center;gap:10px}
+.progwrap[hidden]{display:none}
 .progwrap .progsteps{flex:1;display:flex;gap:4px;height:6px;align-items:stretch}
 .progwrap .seg{position:relative;flex:1;border-radius:999px;background:rgba(124,92,255,.14);overflow:hidden;transition:background .3s}
 .progwrap .seg.done{background:linear-gradient(90deg,var(--acc),var(--acc2));box-shadow:0 0 10px -3px var(--acc)}
@@ -3225,254 +3811,9 @@ code{font:12px ui-monospace,Menlo,monospace;color:#cbd0f5;background:rgba(124,92
 .progwrap .seg .fill{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:999px;background:linear-gradient(90deg,var(--warn),#ffd27a);box-shadow:0 0 10px -2px var(--warn);transition:width .5s ease}
 .progwrap .seg.active.indet .fill{width:45%;animation:segslide 1.25s ease-in-out infinite}
 @keyframes segslide{0%{left:-45%}100%{left:100%}}
-.progwrap .progtx{flex:0 0 auto;font:600 11px ui-monospace,monospace;color:var(--mut);white-space:nowrap}
-.brand{font-weight:800;font-size:19px;display:flex;align-items:center;gap:8px}.brand .lg{color:var(--acc2);font-size:22px}
-.live{display:inline-flex;align-items:center;gap:7px;font:700 11px ui-monospace,monospace;letter-spacing:.08em;
-color:var(--ok);border:1px solid rgba(56,217,138,.3);background:rgba(56,217,138,.08);padding:4px 10px;border-radius:999px}
-.live .d{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 0 rgba(56,217,138,.7);animation:pulse 1.6s infinite}
-.live.report .d{background:var(--acc2);box-shadow:0 0 0 0 rgba(56,217,199,.7)}
-.live.scanning{color:var(--warn);border-color:rgba(245,183,78,.4);background:rgba(245,183,78,.1)}
-.live.scanning .d{background:var(--warn);box-shadow:0 0 0 0 rgba(245,183,78,.7)}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(56,217,138,.5)}70%{box-shadow:0 0 0 9px rgba(56,217,138,0)}100%{box-shadow:0 0 0 0 rgba(56,217,138,0)}}
-.controls{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.toggle,.btn{display:inline-flex;align-items:center;gap:9px;cursor:pointer;user-select:none;background:var(--card);
-border:1px solid var(--line);padding:7px 13px;border-radius:999px;font-size:13px;color:var(--tx)}
-.toggle:hover,.btn:hover{border-color:var(--acc)}
-.toggle .dot{width:34px;height:19px;border-radius:999px;background:#33365e;position:relative;transition:.2s}
-.toggle .dot::after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;transition:.2s}
-body.revealed .toggle .dot{background:var(--ok)}body.revealed .toggle .dot::after{left:17px}
-.hero{text-align:center;padding:14px 0 6px}
-.badge{display:inline-block;font-size:12.5px;color:var(--acc2);background:rgba(56,217,199,.1);
-border:1px solid rgba(56,217,199,.25);padding:6px 13px;border-radius:999px;margin-bottom:14px}
-.hero h1{font-size:clamp(28px,6vw,46px);line-height:1.08;margin:6px 0 12px;letter-spacing:-.5px}
-.hl{color:transparent;background:linear-gradient(90deg,var(--acc),var(--acc2));-webkit-background-clip:text;background-clip:text}
-.hero .sub{color:var(--mut);font-size:16px;max-width:600px;margin:0 auto 16px}
-/* hero face row — overlapping avatar-stack of the model's own leaked thumbnails (blurred until
-   Reveal), so the report opens with a face, not just numbers. Fed live from the reliable image
-   sources (CSE Google-Images thumbs + vetted gallery); hidden until at least one loads. */
-.herofaces{display:flex;justify-content:center;align-items:center;margin:0 auto 16px;min-height:0}
-.herofaces:empty{display:none}
-.herofaces .hf{width:52px;height:52px;border-radius:50%;overflow:hidden;margin-left:-14px;
-  border:2px solid var(--bg);box-shadow:0 3px 10px rgba(0,0,0,.4);background:var(--card2);
-  transition:transform .25s,margin .25s;flex:0 0 auto}
-.herofaces .hf:first-child{margin-left:0}
-.herofaces .hf:hover{transform:translateY(-4px) scale(1.1);z-index:3}
-.herofaces .hf img{width:100%;height:100%;object-fit:cover;object-position:top center;display:block;
-  filter:blur(9px) brightness(.72);transition:filter .35s}
-body.revealed .herofaces .hf img{filter:none}
-.herofaces .hfmore{width:52px;height:52px;border-radius:50%;margin-left:-14px;border:2px solid var(--bg);
-  background:var(--card2);color:var(--mut);display:flex;align-items:center;justify-content:center;
-  font:700 14px -apple-system,system-ui,sans-serif;box-shadow:0 3px 10px rgba(0,0,0,.4);flex:0 0 auto}
-.chips{display:flex;flex-wrap:wrap;gap:7px;justify-content:center;margin:0 auto 6px;max-width:680px;min-height:28px}
-html.is-report #sessionssec{display:none}
-#gsearchsec,#galsosec,#linksec,#exportsec{content-visibility:auto;contain-intrinsic-size:auto 500px}
-.chip2{background:var(--card);border:1px solid var(--line);color:#c7cbf0;padding:4px 11px;border-radius:999px;font-size:12.5px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:13px;margin:22px 0}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:15px 17px}
-.stat .k{color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.06em}
-.stat .v{font-size:30px;font-weight:750;margin-top:5px;line-height:1;font-variant-numeric:tabular-nums}
-.stat .s{color:var(--mut);font-size:12px;margin-top:6px}
-.stat.q{background:linear-gradient(135deg,#241b4d,#1c1e3d);border-color:#3a2f6b}.stat.q .v{color:var(--acc2)}
-.stat.pulse{animation:spulse .6s ease}
-@keyframes spulse{0%{border-color:var(--acc)}100%{border-color:var(--line)}}
-.band{display:flex;align-items:center;gap:9px;margin-top:10px}
-.band .t{flex:1;height:7px;border-radius:999px;background:#2a2c55;position:relative;overflow:hidden}
-.band .t i{position:absolute;inset:0 auto 0 0;width:0;background:linear-gradient(90deg,var(--ok),var(--acc2),var(--acc));transition:width .8s ease}
-.band small{color:var(--mut);font-size:11px;white-space:nowrap}
-.spark{display:flex;align-items:flex-end;gap:2px;height:22px;margin-top:8px}
-.spark i{flex:1;background:var(--acc2);opacity:.8;border-radius:2px 2px 0 0;min-height:2px;transition:height .3s}
-.sec{margin:26px 0}
-.sechead{display:flex;align-items:center;gap:12px;margin:0 0 4px;flex-wrap:wrap}
-.sec h2{margin:0;font-size:19px;flex:1}
-.lead{color:var(--mut);font-size:13.5px;margin:0 0 14px}
-.pill{font-size:11.5px;padding:4px 11px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--mut)}
-.pill.warn{color:var(--warn);border-color:rgba(245,183,78,.35);background:rgba(245,183,78,.1)}
-.pill.acc{color:var(--acc2);border-color:rgba(56,217,199,.3);background:rgba(56,217,199,.09)}
-/* domain bars */
-.bars{display:flex;flex-direction:column;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:16px 18px}
-.bar{display:grid;grid-template-columns:170px 1fr 84px;align-items:center;gap:12px;font-size:13px}
-.bar .bl{color:#dfe3ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-.bar .bt{background:#22254a;border-radius:999px;height:12px;overflow:hidden}
-.bar .bt i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:999px;transition:width .9s cubic-bezier(.2,.7,.2,1)}
-.bar .bv{text-align:right;color:var(--mut);font-variant-numeric:tabular-nums;font-size:12.5px}
-.bar .bv b{color:#fff}
-.bar.hit .bt i{filter:brightness(1.3)}
-@media(max-width:560px){.bar{grid-template-columns:110px 1fr 64px}}
-/* screenshots */
-.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
-.shot{position:relative;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#0e131c;aspect-ratio:4/3;cursor:pointer;
-animation:rise .6s cubic-bezier(.16,1,.3,1) both}
-.shot img{width:100%;height:100%;object-fit:cover;display:block;filter:blur(17px) brightness(.72);transition:filter .35s}
-body.revealed .shot img,.shot.show img{filter:none}
-.shot .scan{position:absolute;left:0;right:0;top:0;height:26%;pointer-events:none;
-background:linear-gradient(180deg,rgba(56,217,199,.5),transparent);box-shadow:0 0 22px 4px rgba(56,217,199,.3);animation:sweep .9s ease-out forwards}
-.shot .cap{position:absolute;left:0;right:0;bottom:0;padding:16px 10px 7px;font-size:12.5px;font-weight:600;
-background:linear-gradient(transparent,rgba(0,0,0,.9));display:flex;justify-content:space-between;gap:8px;align-items:center}
-.shot .cap .c{color:var(--acc2);font-variant-numeric:tabular-nums}
-.shot .stamp{position:absolute;top:9px;left:9px;font:800 11px ui-monospace,monospace;letter-spacing:.5px;color:#fff;
-background:var(--bad);border-radius:6px;padding:3px 7px;transform:rotate(-7deg);box-shadow:0 4px 14px -4px rgba(255,107,107,.7);animation:thunk .5s cubic-bezier(.2,1.4,.3,1) both}
-.shot .rv{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;color:#e9eefc;text-shadow:0 1px 5px #000;pointer-events:none}
-body.revealed .shot .rv,.shot.show .rv{display:none}
-@keyframes rise{from{opacity:0;transform:translateY(16px) scale(.94)}to{opacity:1;transform:none}}
-@keyframes sweep{0%{top:-30%;opacity:0}12%{opacity:1}100%{top:120%;opacity:0}}
-@keyframes thunk{0%{transform:rotate(-7deg) scale(2.6);opacity:0}60%{opacity:1}100%{transform:rotate(-7deg) scale(1);opacity:1}}
-/* leak-index link cards — the 'useful links' scrape, shown below the image tiles (not blurred:
-   these are link lists, not media). Wide browser-window screenshots, one per column row. */
-.lcwrap{margin-top:20px}
-.lchead{display:flex;align-items:center;gap:10px;font-size:13.5px;font-weight:700;color:var(--ink,#e9eefc);
-margin:0 2px 11px;padding-top:15px;border-top:1px dashed var(--line)}
-.linkcards{display:grid;grid-template-columns:1fr;gap:16px}
-@media(min-width:1000px){.linkcards{grid-template-columns:repeat(auto-fill,minmax(440px,1fr))}}
-.linkcard{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#0e131c;
-box-shadow:0 14px 40px -20px rgba(0,0,0,.6);animation:rise .6s cubic-bezier(.16,1,.3,1) both}
-.linkcard img{width:100%;height:auto;display:block}
-/* google / search evidence */
-.gcard{position:relative;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#0e0f14;margin-bottom:14px}
-.gchrome{padding:10px 13px;border-bottom:1px solid #1c2230;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.glogo{font:700 16px Arial,sans-serif;letter-spacing:-1px}
-.glogo b:nth-child(1){color:#4285F4}.glogo b:nth-child(2){color:#EA4335}.glogo b:nth-child(3){color:#FBBC05}
-.glogo b:nth-child(4){color:#4285F4}.glogo b:nth-child(5){color:#34A853}.glogo b:nth-child(6){color:#EA4335}
-.gbar{flex:1;min-width:170px;display:flex;align-items:center;gap:8px;background:#1b1c20;border:1px solid #2a2d36;border-radius:20px;padding:7px 14px;color:#e8eaed;font:13px Arial}
-.gpills{display:flex;gap:12px;color:#9aa0ac;font:600 11px Arial;align-items:center}.gpills .on{color:#8ab4f8}
-.synbadge{font:700 10px ui-monospace,monospace;color:var(--warn);border:1px solid #4a3a1c;background:rgba(74,58,28,.25);padding:3px 8px;border-radius:6px}
-.gmason{column-count:6;column-gap:6px;padding:9px 11px}
-@media(max-width:760px){.gmason{column-count:4}}
-.evmore{height:48px}   /* lazy-load sentinel: scrolling it into view appends the next image chunk */
-.gmason img{width:100%;border-radius:5px;margin-bottom:6px;display:block;break-inside:avoid;animation:pop .5s ease both;filter:blur(11px) brightness(.8);transition:filter .3s}
-body.revealed .gmason img{filter:none}
-@keyframes pop{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
-.shimmer{position:absolute;top:0;bottom:0;width:36%;left:-40%;pointer-events:none;background:linear-gradient(90deg,transparent,rgba(56,217,199,.1),transparent);animation:shine 2.8s linear infinite}
-@keyframes shine{to{left:120%}}
-.dragrow{display:flex;align-items:flex-start;gap:14px;overflow-x:auto;padding:2px 2px 14px;cursor:grab;scroll-snap-type:x proximity}
-.dragrow.drag{cursor:grabbing;scroll-snap-type:none}
-.dragrow::-webkit-scrollbar{height:9px}.dragrow::-webkit-scrollbar-thumb{background:#33365e;border-radius:999px}
-.gt{position:relative;flex:0 0 auto;width:min(88vw,560px);height:min(56vh,420px);scroll-snap-align:start;border-radius:14px;overflow:hidden;border:1px solid var(--line);background:#0e131c}
-.gt img{width:100%;height:100%;object-fit:cover;object-position:top center;display:block;filter:blur(20px) brightness(.72);transition:filter .3s}
-body.revealed .gt img,.gt.show img{filter:none}
-.gt .gtag{position:absolute;top:9px;left:9px;background:rgba(0,0,0,.72);color:#ffd7a8;font:600 11px ui-monospace,monospace;padding:3px 9px;border-radius:999px}
-.gt .rv{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:13px;color:#e9eefc;text-shadow:0 1px 5px #000;pointer-events:none}
-body.revealed .gt .rv,.gt.show .rv{display:none}
-/* deep 'Google search results' — reconstructed variant panels (drag strip) */
-.gstrip{padding-bottom:16px}
-/* phone-resolution capture — the generated panels read like a real phone screenshot, not a huge desktop shot */
-.gspanel{position:relative;flex:0 0 auto;width:min(86vw,390px);scroll-snap-align:start;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#0e0f14}
-.gspanel.cseshot{background:#0b0e14}
-/* a real CSE capture is a tall full-page screenshot — crop it to a phone-ish height so the panel is
-   the SAME size as the generated ones (no giant image + black dead space below). */
-.gspanel .cseimg{width:100%;display:block;max-height:600px;object-fit:cover;object-position:top center;filter:blur(15px) brightness(.72);transition:filter .35s}
-body.revealed .gspanel .cseimg,.gspanel.revealed .cseimg{filter:none}
-.gspanel.cseshot .lock{position:absolute;bottom:9px;right:10px;inset:auto;font-size:16px;pointer-events:none}
-body.revealed .gspanel.cseshot .lock{display:none}
-.csebadge{font:700 9px ui-monospace,monospace;color:#ffd479;border:1px solid rgba(255,212,121,.42);background:rgba(255,212,121,.08);padding:2px 7px;border-radius:5px;letter-spacing:.4px}
-.gschrome{padding:9px 12px;border-bottom:1px solid #1c2230;display:flex;align-items:center;gap:9px;flex-wrap:wrap;background:#15161d}
-.gslogo b{font-weight:800;font-size:16px}
-.gslogo b:nth-child(1){color:#4285F4}.gslogo b:nth-child(2){color:#EA4335}.gslogo b:nth-child(3){color:#FBBC05}.gslogo b:nth-child(4){color:#4285F4}.gslogo b:nth-child(5){color:#34A853}.gslogo b:nth-child(6){color:#EA4335}
-.gsq{flex:1;min-width:80px;background:#0b0c11;border:1px solid #2a2f3d;border-radius:999px;padding:5px 12px;color:#cfd3e6;font-size:12.5px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-.gstabs{padding:5px 12px;display:flex;gap:12px;border-bottom:1px solid #1c2230;color:#8a90a6;font-size:11.5px;flex-wrap:wrap;align-items:center}
-.gstabs .on{color:#8ab4f8;border-bottom:2px solid #8ab4f8;padding-bottom:2px}
-.gscount{margin-left:auto;color:#8a90a6}
-.gsm{column-count:2;column-gap:7px;padding:9px 11px}
-.gscell{break-inside:avoid;margin-bottom:9px}
-/* VARIED heights (real Google-Images masonry look): the aspect-ratio is set per-tile inline on the
-   container, cropped to that shape so images fill it (no empty gaps) but tiles are no longer all
-   identical — some taller, some square — the way a real image search results page looks. */
-.gsthumb{position:relative;border-radius:7px;overflow:hidden;background:#0e131c;aspect-ratio:3/4}
-.gsthumb img{width:100%;height:100%;display:block;object-fit:cover;object-position:top center;
-filter:blur(12px) brightness(.78);transition:filter .3s}
-body.revealed .gsthumb img,.gspanel.revealed .gsthumb img{filter:none}
-.gsthumb .lock{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:19px;pointer-events:none}
-body.revealed .gsthumb .lock,.gspanel.revealed .gsthumb .lock{display:none}
-.gsct{font-size:12px;color:#dfe3f2;margin:5px 2px 1px;line-height:1.25}
-.gssrc{font-size:11px;color:#9aa0ac;display:flex;align-items:center;gap:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none}
-a.gssrc:hover{color:var(--acc2)}a.gssrc:hover .gsfav{background:var(--acc2)}
-/* whole image tile / whole web-result row are clickable links (keep the screenshot look) */
-a.gscell{display:block;color:inherit;text-decoration:none;cursor:pointer}
-a.gscell:hover .gsct{color:var(--acc2)}
-a.gwrow{cursor:pointer;text-decoration:none;color:inherit}
-a.gwrow:hover{background:rgba(255,255,255,.03)}
-a.gwrow:hover .gwtitle{text-decoration:underline}
-.gsfav{width:12px;height:12px;border-radius:50%;background:#333a4d;display:inline-block;flex:0 0 auto}
-/* ── generated panel styled as a realistic MOBILE Google-Images screenshot ── */
-/* FIXED one-phone-screen height so every panel is identical (padded to fill) and cuts off mid-image at the bottom */
-.gspanel.gsmob{background:#1b1b1d;border-color:#000;height:940px;overflow:hidden}
-.gsmob::after{content:'';position:absolute;left:0;right:0;bottom:0;height:70px;background:linear-gradient(180deg,transparent,#1b1b1d);pointer-events:none;z-index:6}
-.gsphone{position:relative;padding-bottom:14px}
-.gsstatus{display:flex;justify-content:space-between;align-items:center;padding:10px 17px 2px;color:#fff}
-.gsclock{font:600 15px -apple-system,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;gap:6px}
-.gsclock .moon{font-size:12px}
-.gssys{display:flex;align-items:center;gap:6px}.gssys svg{display:block}
-.gsbrand{position:relative;display:flex;justify-content:center;align-items:center;padding:10px 0 12px}
-.gsword b{font-weight:800;font-size:27px;line-height:1}
-.gsright{position:absolute;right:15px;display:flex;align-items:center;gap:13px}
-.gsright svg{display:block}
-.gsdot{position:absolute;left:12px;top:-1px;width:7px;height:7px;border-radius:50%;background:#ea4335}
-.gsava{width:27px;height:27px;border-radius:50%;flex:0 0 auto;background:conic-gradient(from 20deg,#f28b82,#fdd663,#81c995,#78d9ec,#c58af9,#f28b82)}
-.gssearch{display:flex;align-items:center;gap:11px;margin:0 15px;background:#303134;border-radius:999px;padding:12px 17px}
-.gssearch .gsqt{flex:1;color:#e8eaed;font-size:15.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gssearch svg{flex:0 0 auto}
-.gstabs2{display:flex;gap:19px;padding:13px 16px 0;color:#9aa0ac;font-size:14.5px;overflow:hidden;white-space:nowrap}
-.gstabs2 .on{color:#fff;font-weight:600;border-bottom:3px solid #8ab4f8;padding-bottom:9px}
-.gssafe{display:flex;align-items:center;gap:9px;padding:13px 15px;border-bottom:1px solid #2b2b2d;overflow:hidden;white-space:nowrap}
-.gssafe .sslabel{color:#e8eaed;font-weight:700;font-size:14px}
-.gssafe .sspill{color:#c7c7c9;font-size:14px;border:1px solid #48494b;border-radius:999px;padding:6px 15px}
-.gssafe .sspill.on{color:#a8c7fa;border-color:transparent;background:#1e3a5f;font-weight:600}
-.gssafe .sskebab{margin-left:auto;color:#c7c7c9;font-size:18px;letter-spacing:-1px}
-.gsm.gsmm{column-count:2;column-gap:6px;padding:9px 8px 0}
-.gsmob .gscell{margin-bottom:13px}
-/* natural image heights → genuine varied masonry (some tall, some short) like the real page */
-.gsmob .gsthumb{border-radius:13px;aspect-ratio:auto;background:#111}
-.gsmob .gsthumb img{height:auto}
-.gsstamp{position:absolute;left:7px;bottom:7px;background:rgba(0,0,0,.6);color:#fff;font:500 11px -apple-system,sans-serif;padding:2px 8px;border-radius:8px;pointer-events:none;z-index:2}
-.gsmob .gsct{font-size:14px;color:#e8eaed;margin:7px 4px 1px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
-.gsmob .gssrc{font-size:12.5px;color:#9aa0ac;margin:0 4px;display:block}
-.gsmob a.gssrc:hover{color:#8ab4f8}
-.gsmob .gssrc.mut{color:#70757f}
-.gsfloat{display:flex;align-items:center;justify-content:center;gap:9px;margin:12px auto 2px;width:max-content;max-width:82%;background:#303134;color:#e8eaed;border-radius:999px;padding:10px 20px;font-size:14.5px;box-shadow:0 8px 22px -8px #000}
-.gsfloat svg{flex:0 0 auto}
-/* pin the search pill to the bottom of the clipped panel so it floats over the cut-off images */
-.gsmob .gsfloat{position:absolute;left:50%;bottom:15px;transform:translateX(-50%);margin:0;z-index:8}
-/* ── mobile WEB-search ("All" tab) result rows + bottom nav bar ── */
-.gwlist{padding:2px 0 0}
-.gwrow{padding:16px 16px 17px;border-bottom:1px solid #2b2b2d}
-.gwtop{display:flex;align-items:center;gap:11px}
-.gwfav{width:30px;height:30px;border-radius:50%;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font:700 13px -apple-system,sans-serif;color:#15151a}
-.gwsite{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.25}
-.gwname{color:#e8eaed;font-size:14px}
-.gwurl{color:#9aa0ac;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gwkebab{color:#c7c7c9;font-size:18px;flex:0 0 auto;letter-spacing:-1px}
-.gwtitle{display:block;color:#a3c9ff;font-size:20px;line-height:1.25;margin:13px 0 9px;text-decoration:none;font-weight:400}
-.gwsnip{color:#bdc1c6;font-size:14px;line-height:1.42;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.gwnav{position:absolute;left:0;right:0;bottom:13px;display:flex;align-items:center;justify-content:center;gap:10px;padding:0 13px;z-index:8}
-.gwbtn{width:46px;height:46px;border-radius:50%;background:rgba(42,43,47,.94);color:#e8eaed;display:flex;align-items:center;justify-content:center;font-size:23px;flex:0 0 auto}
-.gwpill{flex:1;max-width:290px;display:flex;align-items:center;gap:11px;background:rgba(42,43,47,.94);border-radius:999px;padding:12px 19px;color:#e8eaed;font-size:15px}
-.gwpill svg{flex:0 0 auto}.gwpq{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gsweb{padding:6px 12px 12px}
-.gsrow{padding:9px 0;border-bottom:1px solid #171a24}
-.gsrow .gsurl{font-size:11px;color:#9aa0ac;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gsrow .gsh3{color:#8ab4f8;font-size:14.5px;text-decoration:none;display:block;margin:2px 0}
-.gsrow .gssnip{font-size:12px;color:#b9bed3;line-height:1.35}
-.revealall{font-size:12px;padding:5px 12px}
-/* 'Also all over Google' — two columns */
-.gtwo{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-@media(max-width:720px){.gtwo{grid-template-columns:1fr}}
-.gcol{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:15px 17px}
-.gcol h3{margin:0 0 11px;font-size:15px}
-.glist.gscroll{max-height:360px;overflow:auto}
-.grow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}
-.gdom{color:#c7cbf0;text-decoration:none;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gdom:hover{color:var(--acc2)}
-.gurls{flex:0 0 auto;font:700 11px ui-monospace,monospace;color:var(--warn);background:rgba(245,183,78,.1);border:1px solid rgba(245,183,78,.3);border-radius:999px;padding:2px 9px}
-.gtop{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:9px}
-.gtop li{font-size:12px}
-.gtop a{color:#8ab4f8;text-decoration:none;word-break:break-all}
-.gtop a:hover{text-decoration:underline}
-/* live feed + link groups */
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}@media(max-width:820px){.grid2{grid-template-columns:1fr}}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
-.panel .ph{padding:12px 15px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:14px}
-.panel .ph .mut{color:var(--mut);font:600 11px ui-monospace,monospace}
-.feed{max-height:420px;overflow:auto}
-.row{display:flex;align-items:center;gap:10px;padding:8px 15px;border-bottom:1px solid #23264d;font:12px ui-monospace,Menlo,monospace}
+.progwrap .progtx{flex:0 0 auto;font:600 11px var(--m);color:var(--mut);white-space:nowrap}
+.feed{max-height:180px;overflow:auto;border:var(--b);border-radius:11px;background:#0a0b16;margin:0 0 12px}
+.row{display:flex;align-items:center;gap:10px;padding:8px 15px;border-bottom:1px solid #23264d;font:12px var(--m)}
 .row.flash{animation:rowin .9s ease-out}
 @keyframes rowin{0%{background:rgba(124,92,255,.22);transform:translateX(12px)}100%{background:transparent;transform:none}}
 .row .ic{width:16px;flex:0 0 16px;text-align:center}
@@ -3480,194 +3821,202 @@ a.gwrow:hover .gwtitle{text-decoration:underline}
 .row .u{color:var(--mut);flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .b{font-size:9px;font-weight:700;padding:2px 6px;border-radius:5px;flex:0 0 auto}
 .b.LIKELY{color:var(--ok);border:1px solid rgba(56,217,138,.35)}.b.POSSIBLE{color:var(--warn);border:1px solid rgba(245,183,78,.35)}
-.lgwrap{max-height:420px;overflow:auto;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
-.lg{border:1px solid var(--line);border-radius:10px;background:var(--bg2);overflow:hidden}
-.lg summary{cursor:pointer;padding:9px 13px;font-weight:600;font-size:13px;display:flex;justify-content:space-between;gap:8px;list-style:none}
-.lg summary::-webkit-details-marker{display:none}
-.lg summary .mut{color:var(--mut);font:600 12px ui-monospace,monospace}
-/* keep the group its current compact size but scroll THROUGH every leak inside it (all N URLs) */
-.lg ul{margin:0;padding:6px 10px 10px 26px;display:flex;flex-direction:column;gap:5px;max-height:300px;overflow-y:auto;overscroll-behavior:contain}
-.lg ul::-webkit-scrollbar{width:8px}.lg ul::-webkit-scrollbar-thumb{background:#33365e;border-radius:999px}
-.lg li{font-family:ui-monospace,monospace;font-size:11px;line-height:1.7;min-height:1.7em;color:#aeb4e0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
-.lg li a{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lg a:hover{color:var(--acc2)}
-.sesslist{display:flex;flex-direction:column;gap:8px}
-.sessgrouphd{font:700 12px ui-monospace,monospace;letter-spacing:.6px;text-transform:uppercase;color:var(--mut);margin:6px 2px 1px}
-.sessrow{display:flex;align-items:center;gap:12px;padding:11px 13px;border:1px solid var(--line);border-radius:11px;background:var(--bg2)}
-.sessrow.run{border-color:#2e7d5b;background:linear-gradient(90deg,rgba(38,201,143,.10),transparent 60%)}
-.sessrow.queue{border-color:#7a5a1e}
-.sessdot{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:#5b6081}
-.sessrow.run .sessdot{background:#26c98f;box-shadow:0 0 0 0 rgba(38,201,143,.6);animation:sesspulse 1.6s infinite}
-.sessrow.queue .sessdot{background:#f5b74e}
-@keyframes sesspulse{0%{box-shadow:0 0 0 0 rgba(38,201,143,.55)}70%{box-shadow:0 0 0 7px rgba(38,201,143,0)}100%{box-shadow:0 0 0 0 rgba(38,201,143,0)}}
-.sesshandle{font-weight:700;color:#eef0ff}.sesshandle .at{color:var(--mut)}
-.sessmeta{color:var(--mut);font:12px ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sessrow .grow{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
-.sessbadge{flex:0 0 auto;font:700 11px ui-monospace,monospace;padding:3px 8px;border-radius:999px;letter-spacing:.4px}
-.sessbadge.run{color:#26c98f;background:rgba(38,201,143,.14)}
-.sessbadge.queue{color:#f5b74e;background:rgba(245,183,78,.14)}
-.sessbadge.done{color:#9aa0c7;background:rgba(154,160,199,.12)}
-.sessopen{flex:0 0 auto;font:700 12px ui-monospace,monospace;color:var(--acc2);text-decoration:none;padding:6px 11px;border:1px solid var(--line);border-radius:9px}
-.sessopen:hover{border-color:var(--acc2)}
-.sessdel{flex:0 0 auto;cursor:pointer;background:transparent;border:1px solid var(--line);color:#c77;border-radius:9px;padding:6px 10px;font:700 12px ui-monospace,monospace}
-.sessdel:hover{border-color:#c55;background:rgba(200,80,80,.12);color:#f88}
-.sessdel:disabled{opacity:.4;cursor:default}
-footer{color:var(--mut);font:11.5px ui-monospace,monospace;text-align:center;padding:10px 20px 30px}
-.mile{position:fixed;left:50%;top:14%;transform:translateX(-50%) scale(.7);z-index:30;font:800 28px ui-monospace,monospace;color:#0f1020;
-letter-spacing:.5px;padding:14px 26px;border-radius:14px;background:linear-gradient(135deg,var(--acc2),var(--acc));box-shadow:0 20px 60px -12px rgba(124,92,255,.6);opacity:0;pointer-events:none}
+.scanlog{background:#0a0b16;border:var(--b);border-radius:11px;padding:13px 14px;font:12px var(--m);color:#9fb0d8;max-height:min(56vh,440px);overflow:auto;white-space:pre-wrap;margin:0}
+.console{margin:26px 0}
+.consolehead{display:flex;align-items:center;gap:10px;margin:0 0 11px;flex-wrap:wrap}
+.consolehead .chead{font-weight:800;font-size:17px}
+.consolehead .pill,.cmdhead .pill{margin-left:auto}
+.cmdbox{margin:0 0 14px}
+.cmdhead{display:flex;align-items:center;gap:10px;margin:0 0 7px;flex-wrap:wrap}
+.cmdhead .ct{font-weight:700;font-size:13.5px}
+.cmdpre{background:#0a0b16;border:var(--b);border-radius:11px;padding:12px 14px;margin:0;font:11.5px var(--m);color:#9fe8d8;white-space:pre-wrap;word-break:break-all;max-height:160px;overflow:auto}
+.mile{position:fixed;left:50%;top:14%;transform:translateX(-50%) scale(.7);z-index:30;font:800 28px var(--m);color:var(--bg);letter-spacing:.5px;padding:14px 26px;border-radius:14px;background:linear-gradient(135deg,var(--acc2),var(--acc));box-shadow:0 20px 60px -12px rgba(124,92,255,.6);opacity:0;pointer-events:none}
 .mile.show{animation:mile 2.4s cubic-bezier(.2,1.2,.3,1) forwards}
 @keyframes mile{0%{opacity:0;transform:translateX(-50%) scale(.7)}12%{opacity:1;transform:translateX(-50%) scale(1)}80%{opacity:1}100%{opacity:0;transform:translateX(-50%) scale(1.05)}}
-body.present .topbar .controls,body.present .chips{opacity:.35}
-@media (prefers-reduced-motion: reduce){.shimmer,.live .d{animation:none!important}.shot,.gmason img,.row,.mile.show{animation-duration:.3s!important}}
-.ctabar{display:flex;flex-wrap:wrap;align-items:center;gap:14px;background:linear-gradient(135deg,#241b4d,#1c1e3d);border:1px solid #3a2f6b;border-radius:var(--r);padding:16px 20px;margin:22px 0}
+/*@end:scan*/
+/*@split:report*/
+.herofaces{display:flex;justify-content:center;align-items:center;margin:0 auto 16px;min-height:0}
+.herofaces:empty{display:none}
+.herofaces .hf,.herofaces .hfmore{width:52px;height:52px;border-radius:50%;margin-left:-14px;border:2px solid var(--bg);box-shadow:0 3px 10px rgba(0,0,0,.4);background:var(--card2);flex:0 0 auto}
+.herofaces .hf{overflow:hidden;transition:transform .25s,margin .25s}
+.herofaces .hf:first-child{margin-left:0}
+.herofaces .hf:hover{transform:translateY(-4px) scale(1.1);z-index:3}
+.herofaces .hf img{width:100%;height:100%;object-fit:cover;object-position:top center;display:block;filter:blur(9px) brightness(.72);transition:filter .35s}
+body.revealed .herofaces .hf img{filter:none}
+.herofaces .hfmore{color:var(--mut);display:flex;align-items:center;justify-content:center;font:700 14px -apple-system,system-ui,sans-serif}
+.chips{display:flex;flex-wrap:wrap;gap:7px;justify-content:center;margin:0 auto 6px;max-width:680px;min-height:28px}
+#gsearchsec,#galsosec,#linksec,#exportsec{content-visibility:auto;contain-intrinsic-size:auto 500px}
+.chip2{background:var(--card);border:var(--b);color:#c7cbf0;padding:4px 11px;border-radius:999px;font-size:12.5px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:13px;margin:22px 0}
+.stat{background:var(--card);border:var(--b);border-radius:14px;padding:15px 17px}
+.stat .k{color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.06em}
+.stat .v{font-size:30px;font-weight:750;margin-top:5px;line-height:1;font-variant-numeric:tabular-nums}
+.stat .s{color:var(--mut);font-size:12px;margin-top:6px}
+.stat.q,.cardbtn,.ctabar{background:linear-gradient(135deg,#241b4d,var(--card));border:1px solid #3a2f6b}.stat.q .v{color:var(--acc2)}
+.stat.pulse{animation:spulse .6s ease}
+@keyframes spulse{0%{border-color:var(--acc)}100%{border-color:var(--line)}}
+.band{display:flex;align-items:center;gap:9px;margin-top:10px}
+.band .t{flex:1;height:7px;border-radius:999px;background:#2a2c55;position:relative;overflow:hidden}
+.band .t i{position:absolute;inset:0 auto 0 0;width:0;background:linear-gradient(90deg,var(--ok),var(--acc2),var(--acc));transition:width .8s ease}
+.band small{color:var(--mut);font-size:11px;white-space:nowrap}
+.bars{display:flex;flex-direction:column;gap:8px;background:var(--card);border:var(--b);border-radius:var(--r);padding:16px 18px}
+.bar{display:grid;grid-template-columns:170px 1fr 84px;align-items:center;gap:12px;font-size:13px}
+.bar .bl{color:#dfe3ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.bar .bt{background:#22254a;border-radius:999px;height:12px;overflow:hidden}
+.bar .bt i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:999px;transition:width .9s cubic-bezier(.2,.7,.2,1)}
+.bar .bv{text-align:right;color:var(--mut);font-variant-numeric:tabular-nums;font-size:12.5px}
+.bar .bv b{color:#fff}
+@media(max-width:560px){.bar{grid-template-columns:110px 1fr 64px}}
+.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
+.shot,.wtile{position:relative;border:var(--b);border-radius:12px;overflow:hidden;background:#0e131c;cursor:pointer}
+.shot{aspect-ratio:4/3;animation:rise .6s cubic-bezier(.16,1,.3,1) both}
+.shot img,.wtile img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .35s}
+.shot img{filter:blur(17px) brightness(.72)}
+.wtile img{filter:blur(15px) brightness(.72)}
+body.revealed :is(.shot img,.wtile img,.gsthumb img),.shot.show img,.wtile.show img,.gspanel.revealed .gsthumb img{filter:none}
+.shot .scan{position:absolute;left:0;right:0;top:0;height:26%;pointer-events:none;background:linear-gradient(180deg,rgba(56,217,199,.5),transparent);box-shadow:0 0 22px 4px rgba(56,217,199,.3);animation:sweep .9s ease-out forwards}
+.shot .cap,.wtile .cap{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:space-between;align-items:center}
+.shot .cap{padding:16px 10px 7px;font-size:12.5px;font-weight:600;background:linear-gradient(transparent,rgba(0,0,0,.9));gap:8px}
+.shot .cap .c{color:var(--acc2);font-variant-numeric:tabular-nums}
+.shot .stamp,.wtile .stamp{position:absolute;font-family:var(--m);font-weight:800;letter-spacing:.5px;color:#fff;background:var(--bad);border-radius:6px;transform:rotate(-7deg);box-shadow:0 4px 14px -4px rgba(255,107,107,.7)}
+.shot .stamp{top:9px;left:9px;font-size:11px;padding:3px 7px;animation:thunk .5s cubic-bezier(.2,1.4,.3,1) both}
+.shot .rv,.wtile .rv,.gsthumb .lock{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+.shot .rv{font-size:12px;color:#e9eefc;text-shadow:0 1px 5px #000}
+body.revealed :is(.shot .rv,.wtile .rv,.gsthumb .lock),.shot.show .rv,.wtile.show .rv,.gspanel.revealed .gsthumb .lock{display:none}
+@keyframes rise{from{opacity:0;transform:translateY(16px) scale(.94)}to{opacity:1;transform:none}}
+@keyframes sweep{0%{top:-30%;opacity:0}12%{opacity:1}100%{top:120%;opacity:0}}
+@keyframes thunk{0%{transform:rotate(-7deg) scale(2.6);opacity:0}60%{opacity:1}100%{transform:rotate(-7deg) scale(1);opacity:1}}
+.dragrow{display:flex;align-items:flex-start;gap:14px;overflow-x:auto;padding:2px 2px 14px;cursor:grab;scroll-snap-type:x proximity}
+.dragrow.drag{cursor:grabbing;scroll-snap-type:none}
+.dragrow::-webkit-scrollbar{height:9px}.dragrow::-webkit-scrollbar-thumb,.lg ul::-webkit-scrollbar-thumb{background:#33365e;border-radius:999px}
+.gstrip{padding-bottom:16px}
+.gspanel{position:relative;flex:0 0 auto;width:min(86vw,390px);scroll-snap-align:start;border:1px solid #000;border-radius:14px;overflow:hidden;background:#1b1b1d;height:940px}
+.gspanel::after{content:'';position:absolute;left:0;right:0;bottom:0;height:70px;background:linear-gradient(180deg,transparent,#1b1b1d);pointer-events:none;z-index:6}
+.gp{position:relative;padding-bottom:14px}
+.gs{display:flex;justify-content:space-between;align-items:center;padding:10px 17px 2px;color:#fff}
+.gc{font:600 15px -apple-system,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;gap:6px}.gc i{font-style:normal;font-size:12px}
+.gy{display:flex;align-items:center;gap:6px}.gy svg,.gr svg{display:block}
+.gb{position:relative;display:flex;justify-content:center;align-items:center;padding:10px 0 12px}
+.gslogo b{font-weight:800;font-size:27px;line-height:1}
+.gslogo b:nth-child(1),.gslogo b:nth-child(4){color:#4285F4}.gslogo b:nth-child(2),.gslogo b:nth-child(6){color:#EA4335}.gslogo b:nth-child(3){color:#FBBC05}.gslogo b:nth-child(5){color:#34A853}
+.gr{position:absolute;right:15px;display:flex;align-items:center;gap:13px}
+.gd{position:absolute;left:12px;top:-1px;width:7px;height:7px;border-radius:50%;background:#ea4335}
+.ga{width:27px;height:27px;border-radius:50%;flex:0 0 auto;background:conic-gradient(from 20deg,#f28b82,#fdd663,#81c995,#78d9ec,#c58af9,#f28b82)}
+.gq{display:flex;align-items:center;gap:11px;margin:0 15px;background:#303134;border-radius:999px;padding:12px 17px}
+.gq span{flex:1;color:#e8eaed;font-size:15.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gq svg,.gl svg,.wi2 svg{flex:0 0 auto}
+.g2{display:flex;gap:19px;padding:13px 16px 0;color:#9aa0ac;font-size:14.5px;overflow:hidden;white-space:nowrap}
+.g2 .on{color:#fff;font-weight:600;border-bottom:3px solid #8ab4f8;padding-bottom:9px}
+.gf{display:flex;align-items:center;gap:9px;padding:13px 15px;border-bottom:1px solid #2b2b2d;overflow:hidden;white-space:nowrap}
+.gf b{color:#e8eaed;font-size:14px}
+.sp{color:#c7c7c9;font-size:14px;border:1px solid #48494b;border-radius:999px;padding:6px 15px}
+.sp.on{color:#a8c7fa;border-color:transparent;background:#1e3a5f;font-weight:600}
+.sk{margin-left:auto;color:#c7c7c9;font-size:18px;letter-spacing:-1px}
+.gsm{column-count:2;column-gap:6px;padding:9px 8px 0}
+.gscell{break-inside:avoid;margin-bottom:13px}
+.gsthumb{position:relative;border-radius:13px;overflow:hidden;background:#111}
+.gsthumb img{width:100%;height:auto;display:block;object-fit:cover;object-position:top center;filter:blur(12px) brightness(.78);transition:filter .3s}
+.gsthumb .lock{font-size:19px}
+.gm{position:absolute;left:7px;bottom:7px;background:rgba(0,0,0,.6);color:#fff;font:500 11px -apple-system,sans-serif;padding:2px 8px;border-radius:8px;pointer-events:none;z-index:2}
+.gx{font-size:14px;color:#e8eaed;margin:7px 4px 1px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
+.gu{font-size:12.5px;color:#9aa0ac;margin:0 4px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gu.mut{color:#70757f}
+a.gscell{display:block;cursor:pointer}a.gscell:hover .gx{color:var(--acc2)}
+a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:hover .wi{text-decoration:underline}
+.gl{position:absolute;left:50%;bottom:15px;transform:translateX(-50%);z-index:8;display:flex;align-items:center;justify-content:center;gap:9px;width:max-content;max-width:82%;background:#303134;color:#e8eaed;border-radius:999px;padding:10px 20px;font-size:14.5px;box-shadow:0 8px 22px -8px #000}
+.wl{padding:2px 0 0}
+.gwrow{padding:16px 16px 17px;border-bottom:1px solid #2b2b2d;display:block}
+.wt{display:flex;align-items:center;gap:11px}
+.wf{width:30px;height:30px;border-radius:50%;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font:700 13px -apple-system,sans-serif;color:#15151a}
+.ws{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.25}
+.wn{color:#e8eaed;font-size:14px}.wu{color:#9aa0ac;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wk{color:#c7c7c9;font-size:18px;flex:0 0 auto;letter-spacing:-1px}
+.wi{display:block;color:#a3c9ff;font-size:20px;line-height:1.25;margin:13px 0 9px;font-weight:400}
+.wp{color:#bdc1c6;font-size:14px;line-height:1.42;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.gn{position:absolute;left:0;right:0;bottom:13px;display:flex;align-items:center;justify-content:center;gap:10px;padding:0 13px;z-index:8}
+.wb{width:46px;height:46px;border-radius:50%;background:rgba(42,43,47,.94);color:#e8eaed;display:flex;align-items:center;justify-content:center;font-size:23px;flex:0 0 auto}
+.wi2{flex:1;max-width:290px;display:flex;align-items:center;gap:11px;background:rgba(42,43,47,.94);border-radius:999px;padding:12px 19px;color:#e8eaed;font-size:15px}
+.wi2 span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gtwo{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:720px){.gtwo{grid-template-columns:1fr}}
+.gcol{background:var(--card);border:var(--b);border-radius:14px;padding:15px 17px}
+.gcol h3{margin:0 0 11px;font-size:15px}
+.glist.gscroll{max-height:360px;overflow:auto}
+.grow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:var(--b)}
+.gdom{color:#c7cbf0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gdom:hover,.lg a:hover,.toplist a:hover .tu,.shot .cap a.hostln:hover{color:var(--acc2)}
+.gurls{flex:0 0 auto;font:700 11px var(--m);color:var(--warn);background:rgba(245,183,78,.1);border:1px solid rgba(245,183,78,.3);border-radius:999px;padding:2px 9px}
+.gtop,.toplist,.megalist{list-style:none;margin:0}
+.gtop{padding:0;display:flex;flex-direction:column;gap:9px}
+.gtop li{font-size:12px}.gtop a{color:#8ab4f8;word-break:break-all}.gtop a:hover{text-decoration:underline}
+.lg{border:var(--b);border-radius:10px;background:var(--bg2);overflow:hidden}
+.lg summary{cursor:pointer;padding:9px 13px;font-weight:600;font-size:13px;display:flex;justify-content:space-between;gap:8px;list-style:none}
+.lg summary::-webkit-details-marker{display:none}
+.lg summary .mut{color:var(--mut);font:600 12px var(--m)}
+.lg ul{margin:0;padding:6px 10px 10px 26px;display:flex;flex-direction:column;gap:5px;max-height:300px;overflow-y:auto;overscroll-behavior:contain}
+.lg ul::-webkit-scrollbar{width:8px}
+.lg li{font:11px/1.7 var(--m);min-height:1.7em;color:#aeb4e0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
+.lg li a{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ctabar{display:flex;flex-wrap:wrap;align-items:center;gap:14px;border-radius:var(--r);padding:16px 20px;margin:22px 0}
 .ctabar .ct{flex:1;min-width:200px}.ctabar .ct b{font-size:16px}.ctabar .ct span{display:block;color:var(--mut);font-size:13px;margin-top:2px}
 .dmrow{display:flex;gap:9px;flex-wrap:wrap}
 .dm{padding:9px 15px;border-radius:11px;font-weight:700;font-size:13px;color:#fff;display:inline-flex;gap:7px;align-items:center;cursor:pointer}
 .dm.ig{background:linear-gradient(135deg,#f58529,#dd2a7b,#8134af)}.dm.wa{background:#25d366;color:#043}.dm.tg{background:#2aabee}
 .linkactions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 12px}
-.mailin{background:var(--bg2);border:1px solid var(--line);color:var(--tx);border-radius:11px;padding:8px 13px;font-size:13px;outline:none;min-width:190px}
-.mailin:focus{border-color:var(--acc)}
+.mailin{background:var(--bg2);border:var(--b);color:var(--tx);border-radius:11px;padding:8px 13px;font-size:13px;outline:none;min-width:190px}
+.mailin:focus,.exportbox:focus{border-color:var(--acc)}
 .mailmsg{color:var(--mut);font-size:12.5px}
-.mut2{color:var(--mut);font-weight:400;font-size:15px}
 .lgfull{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:start}
 @media(max-width:760px){.lgfull{grid-template-columns:1fr}}
-.feed{max-height:180px;overflow:auto;border:1px solid var(--line);border-radius:11px;background:#0a0b16;margin:0 0 12px}
-.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--acc2);color:#0f1020;font-weight:700;padding:11px 18px;border-radius:11px;z-index:40;opacity:0;transition:.3s;pointer-events:none}
-.toast.show{opacity:1}
-.scanpanel{background:linear-gradient(135deg,#221a44,var(--card));border:1px solid #3a2f6b;border-radius:var(--r);padding:18px 20px;margin:0 0 22px;box-shadow:0 12px 40px -18px rgba(124,92,255,.5)}
-.btn.primary{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#0f1020;border:0;font-weight:800}
-.btn.primary:hover{filter:brightness(1.08)}
-.scanform{display:flex;gap:9px;flex-wrap:wrap;margin:12px 0 0}
-.scanform input{flex:1;min-width:170px;background:var(--bg2);border:1px solid var(--line);color:var(--tx);border-radius:11px;padding:11px 14px;font-size:14px;outline:none}
-.scanform input:focus{border-color:var(--acc)}
-/* opt-out switches: unpressed = the step runs (default); pressed = that step is skipped this scan */
-.btn.opt{background:var(--bg2);color:var(--mut);font-weight:700;white-space:nowrap}
-.btn.opt:before{content:'○';font-size:14px;line-height:1}
-.btn.opt[aria-pressed=true]{background:rgba(255,107,107,.15);border-color:var(--bad);color:#ffc0c0}
-.btn.opt[aria-pressed=true]:before{content:'✕'}
-.scanlog{background:#0a0b16;border:1px solid var(--line);border-radius:11px;padding:13px 14px;font:12px ui-monospace,monospace;color:#9fb0d8;max-height:min(56vh,440px);overflow:auto;white-space:pre-wrap;margin:0}
-/* console (scan log) — now a standalone block at the bottom, just above the chat */
-.console{margin:26px 0}
-.consolehead{display:flex;align-items:center;gap:10px;margin:0 0 11px;flex-wrap:wrap}
-.consolehead .chead{font-weight:800;font-size:17px}
-.consolehead .pill{margin-left:auto}
-/* live media wall — deduped crawl images streaming in */
 .livewall{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:9px;min-height:60px}
-.wtile{position:relative;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#0e131c;aspect-ratio:3/4;cursor:pointer;animation:rise .5s cubic-bezier(.16,1,.3,1) both}
-.wtile img{width:100%;height:100%;object-fit:cover;display:block;filter:blur(15px) brightness(.72);transition:filter .35s}
+.wtile{aspect-ratio:3/4;animation:rise .5s cubic-bezier(.16,1,.3,1) both}
 .wtile a.wlink{display:block;width:100%;height:100%}
-body.revealed .wtile img,.wtile.show img{filter:none}
-.wtile .cap{position:absolute;left:0;right:0;bottom:0;padding:15px 8px 6px;font:600 10.5px ui-monospace,monospace;
-background:linear-gradient(transparent,rgba(0,0,0,.92));display:flex;justify-content:space-between;gap:6px;align-items:center}
+.wtile .cap{padding:15px 8px 6px;font:600 10.5px var(--m);background:linear-gradient(transparent,rgba(0,0,0,.92));gap:6px}
 .wtile .cap span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wtile .cap a.hostln{color:inherit;text-decoration:none;position:relative;z-index:2;pointer-events:auto}
+.wtile .cap a.hostln,.shot .cap a.hostln{color:inherit;position:relative;z-index:2;pointer-events:auto}
 .wtile .cap a.hostln:hover{color:var(--acc);text-decoration:underline}
-.shot .cap a.hostln{color:inherit;text-decoration:none;position:relative;z-index:2;pointer-events:auto}
-.shot .cap a.hostln:hover{color:var(--acc2);text-decoration:underline}
+.shot .cap a.hostln:hover{text-decoration:underline}
 .wtile .cap .c{color:var(--acc2);flex:0 0 auto}
-.wtile .stamp{position:absolute;top:7px;left:7px;font:800 10px ui-monospace,monospace;letter-spacing:.5px;color:#fff;
-background:var(--bad);border-radius:6px;padding:2px 6px;transform:rotate(-7deg);box-shadow:0 4px 14px -4px rgba(255,107,107,.7)}
-.wtile .rv{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px;pointer-events:none}
-body.revealed .wtile .rv,.wtile.show .rv{display:none}
-.wtile.vid{display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#241b4d,#12152c)}
-.wtile .vidph{font-size:30px;color:var(--acc2);opacity:.9}
-.wallempty{grid-column:1/-1;color:var(--mut);font:13px ui-monospace,monospace;padding:14px 2px;text-align:center}
-/* ── phase-driven layout ── */
-/* default (unknown phase → finished-report look: full report, hide scan panel / wall / console) */
-#scanpanel,#livewallsec,#scanconsole{display:none}
-body.phase-idle #scanpanel{display:block}
-body.scanopen #scanpanel,body.scanopen #scanintro{display:block!important}  /* "New deep scan" from a done report */
-body.phase-scanning #livewallsec,body.phase-scanning #scanconsole{display:block}
-/* after a scan ENDS, keep the console (copyable log) + the streamed images in place — no refresh,
-   nothing lost. The CSE evidence sections (done-phase) render below them. */
-body.scandone #scanconsole,body.scandone #livewallsec{display:block}
-/* opening a finished /s/<slug> report → replay the leaks "flowing in" (see maybeReplay) — the wall
-   has no live SSE stream in the done phase, so surface it while the replay floods it with images. */
-body.replaying #livewallsec{display:block}
-/* idle = only stats + ask bar + start box + chat (clean 0-state). Hide CTA + every report section. */
-/* clean landing = just the deepscan box (hero + start form). Hide the empty stat cards, the ask
-   pill, the chat, and every report section until a scan actually starts producing results. */
-body.phase-idle #stats,
-body.phase-idle #askbar,
-body.phase-idle #chatsec,
-body.phase-idle .ctabar,
-body.phase-idle #barsec,
-body.phase-idle #shotsec,
-body.phase-idle #googlesec,
-body.phase-idle #gsearchsec,
-body.phase-idle #galsosec,
-body.phase-idle #exportsec,
-body.phase-idle #linksec{display:none}
-/* clean landing: the topbar carries no report controls — no Reveal, no Copy report link */
-body.phase-idle .topbar .controls{display:none}
-/* #googlesec retired — the two clean sections do the job: IMAGES = #gsearchsec (CSE Google-Images
-   thumbnails), TEXT links = #galsosec ('Also all over Google'). Hidden in every phase. */
-#googlesec{display:none!important}
-/* scanning keeps the full report visible (chart/screenshots/Google/links fill live); only the CTA
-   "up buttons" stay hidden. The console now sits at the bottom, just above the chat. */
-body.phase-scanning .ctabar{display:none}
-body.phase-idle #topsec{display:none}
-/* top results list (a representative link from each top site) */
-.toplist{list-style:none;margin:0;padding:14px 16px;display:flex;flex-direction:column;gap:7px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);counter-reset:tr}
-.toplist li{display:flex;align-items:center;gap:11px;font:12.5px ui-monospace,Menlo,monospace;min-width:0}
+.wtile .stamp{top:7px;left:7px;font-size:10px;padding:2px 6px}
+.wtile .rv{font-size:15px}
+.wallempty{grid-column:1/-1;color:var(--mut);font:13px var(--m);padding:14px 2px;text-align:center}
+.toplist{padding:14px 16px;display:flex;flex-direction:column;gap:7px;background:var(--card);border:var(--b);border-radius:var(--r);counter-reset:tr}
+.toplist li{display:flex;align-items:center;gap:11px;font:12.5px var(--m);min-width:0}
 .toplist li::before{counter-increment:tr;content:counter(tr);color:var(--acc2);font-weight:700;width:20px;flex:0 0 20px;text-align:right}
 .toplist .td{color:#fff;font-weight:700;flex:0 0 auto;max-width:32%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toplist .tu{color:var(--mut);flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.toplist a:hover .tu{color:var(--acc2)}
-.megalist{list-style:none;margin:0;padding:4px 16px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);max-height:440px;overflow:auto}
-.megalist li{display:flex;justify-content:space-between;align-items:baseline;gap:4px 14px;flex-wrap:wrap;padding:10px 0}
-.megalist li+li{border-top:1px solid var(--line)}
-.megalist a{color:#fff;font-weight:700;overflow-wrap:anywhere}
-.megalist span{color:var(--mut);font-size:13px}
 .toplist .tk{flex:0 0 auto;font-size:11px}
-/* results card button + hidden canvas */
-.cardbtn{background:linear-gradient(135deg,#241b4d,#1c1e3d);border:1px solid #3a2f6b}
-/* results-card popup — opens on every load of a finished report */
-.cardpop{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;
-  padding:20px;background:rgba(6,7,18,.86);backdrop-filter:blur(6px)}
+.megalist{padding:4px 16px;background:var(--card);border:var(--b);border-radius:var(--r);max-height:440px;overflow:auto}
+.megalist li{display:flex;justify-content:space-between;align-items:baseline;gap:4px 14px;flex-wrap:wrap;padding:10px 0}
+.megalist li+li{border-top:var(--b)}
+.megalist a{color:#fff;font-weight:700;overflow-wrap:anywhere}.megalist span{color:var(--mut);font-size:13px}
+.cardpop{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;padding:20px;background:rgba(6,7,18,.86);backdrop-filter:blur(6px)}
 .cardpop.show{display:flex}
-.cardbox{display:flex;flex-direction:column;gap:12px;max-width:min(430px,94vw);max-height:94vh;
-  padding:16px;background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:0 30px 90px rgba(0,0,0,.65)}
-.cardbox img{width:100%;max-height:72vh;object-fit:contain;border-radius:12px;background:#0f1020}
-.cardrow{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.cardrow .mut{font-size:12.5px}
-.cardrow .btn{flex:0 0 auto;white-space:nowrap}
-/* compact top "ask" bar — a quick DeepSeek question above the leaks, like the quick-scan */
-.askbar{max-width:none;margin:0 0 22px}   /* full section width — same as every other block, not narrower */
+.cardbox{display:flex;flex-direction:column;gap:12px;max-width:min(430px,94vw);max-height:94vh;padding:16px;background:var(--card);border:var(--b);border-radius:18px;box-shadow:0 30px 90px rgba(0,0,0,.65)}
+.cardbox img{width:100%;max-height:72vh;object-fit:contain;border-radius:12px;background:var(--bg)}
+.cardrow{display:flex;align-items:center;justify-content:space-between;gap:12px}.cardrow .mut{font-size:12.5px}.cardrow .btn{flex:0 0 auto;white-space:nowrap}
+.btn.share{background:var(--g);color:var(--bg);border:0;font-weight:800}.btn.share:hover{filter:brightness(1.08)}
+.exportbox{width:100%;height:320px;margin-top:10px;background:#0a0b16;border:var(--b);border-radius:11px;padding:12px 14px;color:#aeb4e0;font:11.5px var(--m);resize:vertical;outline:none}
+/*@end:report*/
+/*@split:chat*/
+.askbar{max-width:none;margin:0 0 22px}
 .askans{display:flex;flex-direction:column;gap:8px;max-height:0;overflow:hidden;transition:max-height .3s ease}
 .askans.on{max-height:280px;overflow:auto;margin-bottom:10px;padding:2px}
-.askpill{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:999px;padding:5px 5px 5px 17px}
-.askpill:focus-within{border-color:var(--acc)}
+.askpill{display:flex;align-items:center;gap:8px;background:var(--card);border:var(--b);border-radius:999px;padding:5px 5px 5px 17px}
+.askpill:focus-within,.cform input:focus{border-color:var(--acc)}
 .askpill input{flex:1;background:transparent;border:0;color:var(--tx);font-size:14px;outline:none;padding:9px 0}
-.askgo{flex:0 0 auto;width:40px;height:40px;border-radius:999px;border:0;cursor:pointer;color:#0f1020;font-size:17px;background:linear-gradient(135deg,var(--acc),var(--acc2))}
+.askgo{flex:0 0 auto;width:40px;height:40px;border-radius:999px;border:0;cursor:pointer;color:var(--bg);font-size:17px;background:var(--g)}
 .askans .msg{max-width:100%;font-size:13px;padding:8px 12px}
-.chat{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:13px 14px}
+.chat{background:var(--card);border:var(--b);border-radius:var(--r);padding:13px 14px}
 .clog{display:flex;flex-direction:column;gap:8px;max-height:200px;overflow:auto;padding:2px}
-#chatsec{max-width:720px}
-#chatsec .lead{display:none}
-#chatsec .msg{font-size:13px;padding:7px 11px}
+#chatsec{max-width:720px}#chatsec .lead{display:none}#chatsec .msg{font-size:13px;padding:7px 11px}
 .msg{max-width:84%;padding:9px 13px;border-radius:13px;font-size:14px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
-.msg.bot{background:var(--card2);border:1px solid var(--line);align-self:flex-start;border-bottom-left-radius:4px}
-.msg.me{background:var(--acc);color:#0f1020;align-self:flex-end;border-bottom-right-radius:4px;font-weight:500}
+.msg.bot{background:var(--card2);border:var(--b);align-self:flex-start;border-bottom-left-radius:4px}
+.msg.me{background:var(--acc);color:var(--bg);align-self:flex-end;border-bottom-right-radius:4px;font-weight:500}
 .qr{display:flex;flex-wrap:wrap;gap:7px;margin:10px 0 4px}
 .qr b{cursor:pointer;font:500 12.5px sans-serif;color:var(--acc2);background:rgba(56,217,199,.08);border:1px solid rgba(56,217,199,.28);padding:5px 11px;border-radius:999px}
 .cform{display:flex;gap:8px;margin-top:10px}
-.cform input{flex:1;background:var(--bg2);border:1px solid var(--line);color:var(--tx);border-radius:11px;padding:11px 14px;font-size:14px;outline:none}
-.cform input:focus{border-color:var(--acc)}
-.cform button{background:linear-gradient(135deg,var(--acc),var(--acc2));border:0;color:#0f1020;font-weight:700;border-radius:11px;padding:0 16px;cursor:pointer;font-size:16px}
-.btn.share{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#0f1020;border:0;font-weight:800}
-.btn.share:hover{filter:brightness(1.08)}
-/* persistent copyable "full run" command box */
-.cmdbox{margin:0 0 14px}
-.cmdhead{display:flex;align-items:center;gap:10px;margin:0 0 7px;flex-wrap:wrap}
-.cmdhead .ct{font-weight:700;font-size:13.5px}
-.cmdhead .pill{margin-left:auto}
-.cmdpre{background:#0a0b16;border:1px solid var(--line);border-radius:11px;padding:12px 14px;margin:0;
-font:11.5px ui-monospace,Menlo,monospace;color:#9fe8d8;white-space:pre-wrap;word-break:break-all;max-height:160px;overflow:auto}
-/* collected-links export (full list + diff-test download) */
-.exportbox{width:100%;box-sizing:border-box;height:320px;margin-top:10px;background:#0a0b16;border:1px solid var(--line);
-border-radius:11px;padding:12px 14px;color:#aeb4e0;font:11.5px ui-monospace,Menlo,monospace;resize:vertical;outline:none}
-.exportbox:focus{border-color:var(--acc)}
+.cform input{flex:1;background:var(--bg2);border:var(--b);color:var(--tx);border-radius:11px;padding:11px 14px;font-size:14px;outline:none}
+.cform button{background:var(--g);border:0;color:var(--bg);font-weight:700;border-radius:11px;padding:0 16px;cursor:pointer;font-size:16px}
+/*@end:chat*/
 </style></head><body>
 <div class=topbar>
   <a class=brand href="/" title="Back to the start page"><span class=lg>🛡</span> Live leak <b>report</b></a>
@@ -3765,22 +4114,6 @@ border-radius:11px;padding:12px 14px;color:#aeb4e0;font:11.5px ui-monospace,Menl
     <div class=shots id=shotgrid></div>
   </div>
 
-  <div class=sec id=googlesec>
-    <div class=sechead><h2>Google &amp; search evidence</h2><span class=pill warn>🔞 blurred · your de-duplicated leaks</span></div>
-    <p class=lead>Your actual de-duplicated leaked images — only verified matches (no ads / wrong-person / text tiles), shown the way they surface across Google Images. Scroll for more.</p>
-    <div class=gcard id=gcard>
-      <div class=gchrome>
-        <span class=glogo><b>G</b><b>o</b><b>o</b><b>g</b><b>l</b><b>e</b></span>
-        <span class=gbar><svg width=15 height=15 viewBox="0 0 24 24" fill="#9aa0ac"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 10-.7.7l.27.28v.79l5 5 1.5-1.5-5-5zm-6 0A4.5 4.5 0 1114 9.5 4.5 4.5 0 019.5 14z"/></svg><span id=gq>leaks</span></span>
-        <span class=gpills><span class=on>Images</span><span>News</span><span>SafeSearch <b class=on>off</b></span></span>
-        <div class=shimmer></div>
-      </div>
-      <div class=gmason id=gmason></div>
-      <div id=evmore class=evmore></div>
-    </div>
-    <div class=dragrow id=grids hidden></div>
-  </div>
-
   <div class=sec id=gsearchsec hidden>
     <div class=sechead><h2>Google search results</h2>
       <span class=pill warn>🔗 leak result links · drag to scroll</span></div>
@@ -3862,30 +4195,49 @@ border-radius:11px;padding:12px 14px;color:#aeb4e0;font:11.5px ui-monospace,Menl
 <div class=mile id=mile></div>
 <footer id=foot>—</footer>
 <script>
-const $=id=>document.getElementById(id);
-const fmt=n=>Math.round(n).toLocaleString('en-US');
-function shortUrl(u){try{const x=new URL(u);let s=x.hostname.replace(/^www\./,'')+x.pathname;return s.length>52?s.slice(0,50)+'…':s}catch(e){return u}}
-function icon(k){return k==='video'?'🎬':k==='image'?'🖼':k==='page'?'📄':'🔗'}
-function shuffle(a){a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
-function asset(src,w){return '/asset?p='+encodeURIComponent(src)+(w?'&w='+w:'')}
-/* ── multi-user: this page is bound to ONE scan/report by its slug (/s/<slug>). Every API call
-   carries ?job=<slug> so many people run their own scans at once; a fresh landing (/) has no job
-   until a scan is started (POST /api/scan mints the slug + shareable link). ── */
+const D=document,$=id=>D.getElementById(id),ce=t=>D.createElement(t),fmt=n=>Math.round(n).toLocaleString('en-US'),nw=s=>(s||'').replace(/^www\./,''),_BL='target=_blank rel="noopener nofollow"';
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
-// the bare-IP host shares through jackbase.me (its _redirects sends /leakscan/* back here)
-function shareLink(){return (location.host==='72.62.92.114:6767'?'https://jackbase.me/leakscan':location.origin)+'/s/'+JOB;}
-// navigator.clipboard only exists on https/localhost; execCommand still copies on plain http
-async function copyText(t){
-  try{await navigator.clipboard.writeText(t);return true;}catch(e){}
-  const a=document.createElement('textarea');a.value=t;a.readOnly=true;
-  a.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';document.body.appendChild(a);
-  a.focus();a.select();a.setSelectionRange(0,t.length);
-  let ok=false;try{ok=document.execCommand('copy');}catch(e){}
-  a.remove();return ok;}
-function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);
-  const qs=p.toString();return path+(qs?('?'+qs):'');}
+function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);const qs=p.toString();return path+(qs?('?'+qs):'');}
+let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_cardAutoSaved='',_cardPopped=false,es=null;
+const odo={},lastScan={running:false,handle:'',status:'',progress:''},_ld={},U=window.__U;
+let _rl=0;
+const _KEEP=['scanhandle','scanaliases','mailto','askinput','cin'],_RETRY='Could not load — check your connection and tap again';
+function _reload(){try{const now=Date.now();if(now-(+sessionStorage.lk_rl||0)<15000)return false;sessionStorage.lk_rl=now;
+    sessionStorage.lk_keep=JSON.stringify({p:location.pathname,v:_KEEP.map(i=>$(i).value||''),o:['optnocse','optnovar'].map(i=>$(i).getAttribute('aria-pressed'))});}catch(e){}
+  _rl=1;toast('App updated — reloading…');setTimeout(()=>location.reload(),600);return true;}
+function _restore(){try{const k=JSON.parse(sessionStorage.lk_keep||'null');delete sessionStorage.lk_keep;if(!k||k.p!==location.pathname)return;
+  _KEEP.forEach((i,n)=>{if(k.v[n]&&!$(i).value)$(i).value=k.v[n];});['optnocse','optnovar'].forEach((i,n)=>{if(k.o[n])$(i).setAttribute('aria-pressed',k.o[n]);});}catch(e){}}
+function _stale(u){return fetch('/static/'+u,{cache:'no-store'}).then(r=>r.status===410&&(!!_rl||_reload())).catch(()=>false);}
+// Failed load: one retry after 400 ms, then rejects (true = the page is being replaced, say nothing).
+function _get(c,u,mk){return _ld[c]||(_ld[c]=new Promise((r,j)=>{let n=0;const go=()=>{const e=mk();e.onload=()=>r(1);
+  e.onerror=()=>{e.remove();_stale(u).then(st=>{if(!st&&!n++)setTimeout(go,400);else{delete _ld[c];j(st);}});};D.head.appendChild(e);};go();}));}
+function _ldCSS(k){const u=U&&U['css_'+k];return u?_get('c'+k,u,()=>{const l=ce('link');l.rel='stylesheet';l.href='/static/'+u;return l;}).catch(()=>0):Promise.resolve(1);}
+function _ldJS(k){const u=U&&U[k];return u?_get(k,u,()=>{const s=ce('script');s.src='/static/'+u;return s;}):Promise.resolve(1);}
+function _need(k,f,quiet){return!U||!U[k]?f():_ldJS(k).then(f,st=>{if(!st&&!quiet)toast(_RETRY);});}
+function _auto(k,f){Promise.all([_ldCSS(k),_ldJS(k)]).then(a=>a[0]||Promise.reject(0)).then(f,st=>{if(!st)setTimeout(()=>_auto(k,f),8000);});}
+function _form(){return Promise.all([_ldCSS('landing'),_ldCSS('scan'),_ldJS('sessions'),_ldJS('scan')]).then(a=>a.every(Boolean)||Promise.reject(0));}
+function _idleForm(){const p=$('scanpanel');p.style.visibility='hidden';_form().then(()=>{p.style.visibility='';},st=>{if(!st)setTimeout(_idleForm,8000);});}
+function setPhase(p){if(p===PHASE)return;PHASE=p;
+  const cl=D.body.classList;cl.remove('phase-idle','phase-scanning','phase-done');cl.add('phase-'+p);
+  if(p!=='done')cl.remove('scanopen');
+  if(p==='scanning'){const w=$('livewall');
+    if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){
+      const d=ce('div');d.className='wallempty';d.textContent='◗ warming up — images appear here as the crawler pulls them…';w.appendChild(d);}}
+}
+function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>t.classList.remove('show'),2600)}
+function showShare(){if(JOB)$('sharebtn').hidden=false;}
+let _exportWired=false;
+function wireExport(){
+  const dl=api('/api/links',{fmt:'download'}),df=api('/api/links',{fmt:'download',diff:'1'});
+  $('exportdl').href=dl;$('exportdiff').href=df;
+  if($('dlall'))$('dlall').href=dl;if($('dldiff'))$('dldiff').href=df;
+  if(_exportWired)return;_exportWired=true;
+  $('exportload').onclick=()=>_need('actions',()=>loadExport());
+  $('exportcopy').onclick=()=>_need('actions',()=>copyExportLinks());
+}
 
-/* ── "Live scans on this server" panel — running / queued / history, open + delete ── */
+/*@split:sessions*/
 const TOK=new URLSearchParams(location.search).get('t')||'';
 function sessLink(slug){return '/s/'+slug+(TOK?('?t='+encodeURIComponent(TOK)):'');}
 function renderSessions(list){
@@ -3922,9 +4274,6 @@ function renderSessions(list){
 let _sessSig='';
 function loadSessions(force){
   const sec=$('sessionssec');
-  // LOBBY: the directory only makes sense on the home page. Inside a specific report — a /s/<slug>
-  // share link OR a scan you just started (both set JOB) — hide it and stop polling; you're already
-  // watching that one report.
   if(JOB){if(sec)sec.hidden=true;return;}
   if(sec)sec.hidden=false;
   if(!force&&typeof document!=='undefined'&&document.hidden)return;
@@ -3945,876 +4294,561 @@ document.addEventListener('click',e=>{
       else{b.disabled=false;b.textContent='✕';try{toast('Delete failed: '+((j&&j.error)||'?'))}catch(_){}}
     }).catch(()=>{b.disabled=false;b.textContent='✕';});
 });
-
-const odo={};
-function setNum(id,target,instant){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur||instant){odo[id]=target;el.textContent=fmt(target);return}
-  odo[id]=target;const from=cur,t0=performance.now(),dur=800;
-  (function step(t){const k=Math.max(0,Math.min(1,(t-t0)/dur));el.textContent=fmt(from+(target-from)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(performance.now());}
-
-/* reveal + present + milestone */
-$('reveal').addEventListener('change',e=>document.body.classList.toggle('revealed',e.target.checked));
-const MILES=[100,500,1000,2500,5000,10000,25000,50000];let mileIdx=0;
-function checkMile(t){while(mileIdx<MILES.length&&t>=MILES[mileIdx]){const m=MILES[mileIdx++],el=$('mile');
-  el.textContent='🚨 '+fmt(m)+' leaks detected';el.classList.remove('show');requestAnimationFrame(()=>el.classList.add('show'));}}
-
-/* domain map for screenshot counts */
-let domCount={};
-function renderBars(domains){
-  const wrap=$('bars');if(!wrap)return;const max=domains.length?domains[0].n:1;
-  // LOG scale for the bar LENGTH — when one site dwarfs the rest (fapello 2,000 vs others 200 / 20)
-  // a linear bar makes every small site a 1% sliver. Log keeps them all visible; the label still
-  // shows the true count. width = log(n+1)/log(max+1), so the biggest = 100%, a 10x-smaller site
-  // still reads ~70-80% instead of vanishing. Falls back to plain when everything is small/equal.
-  const lmax=Math.log(max+1)||1;
-  const barW=n=>Math.max(4,Math.round(Math.log(n+1)/lmax*100));
-  const keepD=new Set(domains.slice(0,22).map(d=>d.domain));
-  [...wrap.children].forEach(c=>{if(c.dataset&&c.dataset.d&&!keepD.has(c.dataset.d))c.remove();});
-  const seen={};[...wrap.children].forEach(c=>seen[c.dataset.d]=c);
-  const top22=domains.slice(0,22);
-  const frag=document.createDocumentFragment?document.createDocumentFragment():null;
-  top22.forEach(d=>{
-    let el=seen[d.domain];
-    const w=barW(d.n)+'%',lbl=fmt(d.n);
-    if(!el){el=document.createElement('div');el.className='bar';el.dataset.d=d.domain;el.dataset.n=String(d.n);
-      el.innerHTML=`<span class=bl>${d.domain}</span><span class=bt><i style="width:${w}"></i></span><span class=bv><b>${lbl}</b> files</span>`;
-      if(frag)frag.appendChild(el);else wrap.appendChild(el);}
-    else{
-      const bi=el.querySelector('.bt>i');if(bi&&bi.style.width!==w)bi.style.width=w;
-      if(el.dataset.n!==String(d.n)){el.dataset.n=String(d.n);el.querySelector('.bv').innerHTML=`<b>${lbl}</b> files`;}
-    }
-  });
-  if(frag&&frag.childNodes.length)wrap.appendChild(frag);
-  const kids=[...wrap.children];
-  let sorted=true;
-  for(let i=1;i<kids.length;i++){if((+kids[i-1].dataset.n||0)<(+kids[i].dataset.n||0)){sorted=false;break;}}
-  if(!sorted){kids.sort((a,b)=>(+b.dataset.n||0)-(+a.dataset.n||0)).forEach(n=>wrap.appendChild(n));}
+const SCAN_OPTS={no_cse:'optnocse',no_variations:'optnovar'};
+const optOn=id=>$(id).getAttribute('aria-pressed')==='true';
+if(!window._sfWired){
+  window._sfWired=1;
+  $('scanhandle').addEventListener('keydown',e=>{if(e.key==='Enter')$('scango').click()});
+  $('scanaliases').addEventListener('keydown',e=>{if(e.key==='Enter')$('scango').click()});
+  $('scanhandle').addEventListener('input',()=>{['css_report','css_scan','report','scan'].forEach(k=>{if(U&&U[k]){const l=ce('link');l.rel='preload';l.as=k[3]==='_'?'style':'script';l.href='/static/'+U[k];D.head.appendChild(l);}});},{once:true});
+  Object.values(SCAN_OPTS).forEach(id=>{const b=$(id);
+    b.onclick=()=>{const on=!optOn(id);b.setAttribute('aria-pressed',String(on));
+      toast(on?(id==='optnocse'?'Google CSE evidence off for this scan':'Alias variations off — typed names only')
+             :(id==='optnocse'?'Google CSE evidence on':'Alias variations on'));};});
+  $('scango').onclick=async()=>{
+    const h=$('scanhandle').value.trim();if(!h)return toast('Enter a handle');
+    const aliases=$('scanaliases').value.split(',').map(s=>s.trim()).filter(Boolean);
+    const opts={no_cse:optOn('optnocse'),no_variations:optOn('optnovar')};
+    $('scango').disabled=true;
+    // The scan runs on the server once posted: a stale or failed bundle must open its page, never reload '/' or say it failed.
+    if(_rl)return;_rl=1;
+    const mods=Promise.all([_ldCSS('report'),_ldCSS('scan'),_ldJS('report'),_ldJS('scan')]).then(a=>a.every(Boolean),()=>false);
+    let j,ok;
+    try{const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({handle:h,aliases},opts))});j=await r.json();ok=!j.ok||await mods;}
+    catch(e){return toast('Could not start the scan');}
+    finally{if(ok!==false){_rl=0;$('scango').disabled=false;}}
+    if(!j.ok)return toast(j.error==='busy'?(j.msg||'All scan slots are busy — try again shortly'):(j.error||'Could not start'));
+    if(!ok){location.href=j.share||('/s/'+j.slug);return;}
+    JOB=j.slug;history.pushState({},'',j.share||('/s/'+JOB));showShare();wireExport();
+    {const _ss=$('sessionssec');if(_ss)_ss.hidden=true;}
+    lastScan.running=true;lastScan.handle=h;resetReportTiles();$('scanlog').textContent='';$('scancmd').hidden=true;
+    document.body.classList.remove('scandone');
+    setPhase('scanning');
+    setTimeout(()=>{const t=$('stats')||$('livewallsec');if(t)t.scrollIntoView({behavior:'smooth',block:'start'});},120);
+    openStream();
+    streamScan();
+  };
 }
-function domFilesFor(dom){ // match gallery domain to a report domain (exact or suffix)
+/*@end:sessions*/
+
+/*@split:report*/
+function shortUrl(u){try{const x=new URL(u),s=nw(x.hostname)+x.pathname;return s.length>52?s.slice(0,50)+'…':s}catch(e){return u}}
+function icon(k){return k==='video'?'🎬':k==='image'?'🖼':k==='page'?'📄':'🔗'}
+function asset(src,w){return '/asset?p='+encodeURIComponent(src)+(w?'&w='+w:'')}
+function cap1(s){s=String(s||'');return s?s[0].toUpperCase()+s.slice(1):''}
+function hostOf(u){try{return nw(new URL(u).hostname)}catch(e){return ''}}
+function hostLink(dom,url){const d=nw(dom),h=url||(d?'https://'+d:'');return h?`<a class=hostln href="${h}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${d||h}</a>`:'';}
+function shareLink(){return (location.host==='72.62.92.114:6767'?'https://jackbase.me/leakscan':location.origin)+'/s/'+JOB;}
+// Safari only copies inside the tap itself, so these two are not lazy.
+async function copyText(t){
+  try{await navigator.clipboard.writeText(t);return true;}catch(e){}
+  const a=document.createElement('textarea');a.value=t;a.readOnly=true;
+  a.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';document.body.appendChild(a);
+  a.focus();a.select();a.setSelectionRange(0,t.length);
+  let ok=false;try{ok=document.execCommand('copy');}catch(e){}
+  a.remove();return ok;
+}
+async function copyShareLink(){if(!JOB)return;const url=shareLink();
+  toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);}
+function renderDM(dm){
+  const row=$('dmrow');row.innerHTML='';
+  [['instagram','ig','Instagram','📸'],['whatsapp','wa','WhatsApp','💬'],['telegram','tg','Telegram','✈']]
+    .forEach(([k,cls,lb,ic])=>{if(dm[k]){const a=ce('a');a.className='dm '+cls;a.href=dm[k];a.target='_blank';a.rel='noopener';a.textContent=ic+' '+lb;row.appendChild(a)}});
+}
+if(featInit)renderDM(DM);
+[['copyall','actions',()=>copyLinks('')],['mailbtn','actions',()=>sendMailLinks()],['sharebtn','',()=>copyShareLink()],['cardbtn','card',()=>buildCard()]].forEach(([id,k,f])=>{$(id).onclick=()=>_need(k,f);});
+const _hidePop=()=>$('cardpop').classList.remove('show');
+$('cardclose').onclick=_hidePop;$('cardpop').onclick=e=>{if(e.target===$('cardpop'))_hidePop()};
+D.addEventListener('keydown',e=>{if(e.key==='Escape')_hidePop()});
+$('newscanbtn').onclick=()=>{if(!U)return openScan();_form().then(()=>openScan(),st=>{if(!st)toast(_RETRY);});};
+function setNum(id,target,instant){const el=$(id);if(!el)return;const cur=odo[id]||0;if(target===cur||instant){odo[id]=target;el.textContent=fmt(target);return}
+  odo[id]=target;const t0=performance.now();
+  (function step(t){const k=Math.max(0,Math.min(1,(t-t0)/800));el.textContent=fmt(cur+(target-cur)*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(step)})(t0);}
+
+$('reveal').addEventListener('change',e=>D.body.classList.toggle('revealed',e.target.checked));
+
+function renderBars(domains){
+  const wrap=$('bars');if(!wrap)return;
+  const top=domains.slice(0,22),lmax=Math.log((domains.length?domains[0].n:1)+1)||1,keep=new Set(top.map(d=>d.domain)),seen={},frag=D.createDocumentFragment();
+  [...wrap.children].forEach(c=>{const d=c.dataset&&c.dataset.d;if(d&&!keep.has(d))c.remove();else if(d)seen[d]=c;});
+  top.forEach(d=>{
+    let el=seen[d.domain];
+    const w=Math.max(4,Math.round(Math.log(d.n+1)/lmax*100))+'%',lbl=fmt(d.n),ns=String(d.n);
+    if(!el){el=ce('div');el.className='bar';el.dataset.d=d.domain;el.dataset.n=ns;
+      el.innerHTML=`<span class=bl>${d.domain}</span><span class=bt><i style="width:${w}"></i></span><span class=bv><b>${lbl}</b> files</span>`;frag.appendChild(el);}
+    else{const bi=el.querySelector('.bt>i');if(bi&&bi.style.width!==w)bi.style.width=w;
+      if(el.dataset.n!==ns){el.dataset.n=ns;el.querySelector('.bv').innerHTML=`<b>${lbl}</b> files`;}}
+  });
+  if(frag.childNodes.length)wrap.appendChild(frag);
+  const kids=[...wrap.children];
+  if(kids.some((c,i)=>i&&(+kids[i-1].dataset.n||0)<(+c.dataset.n||0)))kids.sort((a,b)=>(+b.dataset.n||0)-(+a.dataset.n||0)).forEach(n=>wrap.appendChild(n));
+}
+function domFilesFor(dom){
   if(domCount[dom]!=null)return domCount[dom];
-  for(const k in domCount){if(k.endsWith(dom)||dom.endsWith(k))return domCount[k]}
+  for(const k in domCount)if(k.endsWith(dom)||dom.endsWith(k))return domCount[k];
   return null;
 }
 
-/* screenshots — incremental: only render tiles we haven't seen, so the section can grow LIVE
-   during a scan as the gallery step produces page captures (re-called each asset refresh). */
 const renderedShots=new Set();
-/* Per-domain "Site screenshots" tiles. Real page captures land LATE (the gallery step runs in
-   phase 2), so mid-scan we synthesize a tile per confirmed domain from a real crawled leak image +
-   the clickable domain + its file count — the section fills DURING the scan instead of staying empty
-   until the end. When a real capture for a domain arrives it SUPERSEDES that domain's live tile. */
-const _liveTiles={};                                     // domain -> synthesized live tile element
-const _realShotDoms=new Set();                           // domains that already got a real capture
+function _shotPill(){const g=$('shotgrid');if(g&&$('shotpill'))$('shotpill').textContent=g.querySelectorAll('.shot').length+' captured';}
+/*@end:report*/
+/*@split:scan*/
+const MILES=[100,500,1000,2500,5000,10000,25000,50000];let mileIdx=0;
+function checkMile(t){while(mileIdx<MILES.length&&t>=MILES[mileIdx]){const m=MILES[mileIdx++],el=$('mile');
+  el.textContent='🚨 '+fmt(m)+' leaks detected';el.classList.remove('show');requestAnimationFrame(()=>el.classList.add('show'));}}
+const _liveTiles={},_realShotDoms=new Set();
 function _dropLiveTile(dom){
   _realShotDoms.add(dom);
   Object.keys(_liveTiles).forEach(k=>{
     if(k===dom||k.endsWith(dom)||dom.endsWith(k)){_liveTiles[k].remove();delete _liveTiles[k];}});
 }
-function _shotPill(){const g=$('shotgrid');if(g&&$('shotpill'))$('shotpill').textContent=g.querySelectorAll('.shot').length+' captured';}
-function domRepImg(dom){                                  // representative leak IMAGE url for the thumbnail
+function domRepImg(dom){
   const list=(_byDom&&_byDom[dom])||[];
   for(const r of list){if(r&&r.kind==='image'&&r.url)return r.url;}
   for(const r of list){if(r&&r.url&&/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(r.url))return r.url;}
   return '';
 }
-function domFirstUrl(dom){const l=(_byDom&&_byDom[dom])||[];return (l[0]&&l[0].url)||(dom?'https://'+dom:'');}
 function renderLiveSiteTiles(){
   if(PHASE!=='scanning')return;
   const grid=$('shotgrid');if(!grid)return;
   ((_lastRep&&_lastRep.domains)||[]).forEach(d=>{
     const dom=d.domain;if(!dom||_realShotDoms.has(dom)||_liveTiles[dom])return;
-    const img=domRepImg(dom);if(!img)return;             // need a real leak image to show a thumbnail
+    const img=domRepImg(dom);if(!img)return;
     const c=domFilesFor(dom);
     const el=document.createElement('div');el.className='shot';
     el.innerHTML=`<img loading=lazy decoding=async src="/media?u=${encodeURIComponent(img)}&w=520">`+
       `<div class=scan></div><div class=stamp>LEAK</div><div class=rv>🔒 click to reveal</div>`+
-      `<div class=cap>${hostLink(dom,'')}${c!=null?`<span class=c>${fmt(c)} files</span>`:''}</div>`;   // link the SITE root, not a single leak
-    el.querySelector('img').onerror=()=>{el.remove();delete _liveTiles[dom];_shotPill();};   // hotlink-blocked → drop
+      `<div class=cap>${hostLink(dom,'')}${c!=null?`<span class=c>${fmt(c)} files</span>`:''}</div>`;
+    el.querySelector('img').onerror=()=>{el.remove();delete _liveTiles[dom];_shotPill();};
     el.onclick=()=>el.classList.toggle('show');
-    grid.insertBefore(el,grid.firstChild);_liveTiles[dom]=el;_shotPill();   // NEW tiles on the LEFT so they're seen
+    grid.insertBefore(el,grid.firstChild);_liveTiles[dom]=el;_shotPill();
     const sec=grid.closest('.sec');if(sec)sec.hidden=false;
   });
 }
+/*@end:scan*/
+/*@split:report*/
 function renderShots(gallery){
   const grid=$('shotgrid');let i=0;
   gallery.forEach(g=>{
     if(renderedShots.has(g.src))return;renderedShots.add(g.src);
     setTimeout(()=>{
-      _dropLiveTile(g.domain);                           // real capture supersedes the synthesized tile
-      const c=domFilesFor(g.domain);
-      const d=document.createElement('div');d.className='shot';
-      d.innerHTML=`<img loading=lazy decoding=async src="${asset(g.src,520)}">`+
-        `<div class=scan></div><div class=stamp>LEAK</div><div class=rv>🔒 click to reveal</div>`+
-        `<div class=cap>${hostLink(g.domain,'')}${c!=null?`<span class=c>${fmt(c)} files</span>`:''}</div>`;   // link the SITE root, not a single leak
+      if(typeof _dropLiveTile==='function')_dropLiveTile(g.domain);
+      const c=domFilesFor(g.domain),d=ce('div');d.className='shot';
+      d.innerHTML=`<img loading=lazy decoding=async src="${asset(g.src,520)}"><div class=scan></div><div class=stamp>LEAK</div><div class=rv>🔒 click to reveal</div><div class=cap>${hostLink(g.domain,'')}${c!=null?`<span class=c>${fmt(c)} files</span>`:''}</div>`;
       d.querySelector('img').onerror=()=>{d.remove();_shotPill();};
       d.onclick=()=>d.classList.toggle('show');
-      grid.insertBefore(d,grid.firstChild);_shotPill();   // NEW captures on the LEFT so they're seen first
+      grid.insertBefore(d,grid.firstChild);_shotPill();
     },(i++)*130);
   });
 }
-
-
-/* ---- CORRECT leak images for the Google "Images" section ----
-   Source order: (1) the CSE Google-Images thumbnails — REAL, Google-INDEXED leak images (base64,
-   from cse.json img_meta: xxbrits / leakgallery / fapello / internetchicks … — they load instantly
-   and are relevance-matched by Google), then (2) the vetted build_gallery images. NEVER the raw
-   crawl media: that only ever surfaced junk-site chrome (picazor flags / mascots / stripes) that
-   happened not to be hotlink-blocked, while the real leaks silently failed to load. */
-function tileSrc(t){return t.src;}
 function evidenceTiles(max){
   const out=[],seen=new Set();max=max||120;
-  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(function(m){
-    if(m.src&&!seen.has(m.src)){seen.add(m.src);out.push({src:m.src,host:m.host||''});}
-  });
-  ((_lastAssets&&_lastAssets.gallery)||[]).forEach(function(g){
-    const s=g.src?asset(g.src,520):'';
-    if(s&&!seen.has(s)){seen.add(s);out.push({src:s,host:g.domain||''});}
-  });
+  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m.src&&!seen.has(m.src)){seen.add(m.src);out.push({src:m.src,host:m.host||''});}});
+  ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,520):'';if(s&&!seen.has(s)){seen.add(s);out.push({src:s,host:g.domain||''});}});
   return out.slice(0,max);
 }
-/* #googlesec is retired (superseded by the two clean sections below: IMAGES = #gsearchsec, TEXT =
-   #galsosec). Kept as a no-op guard so old calls are harmless. */
-let _evQueue=[],_evObs=null;const _evSeen=new Set();
-function renderGoogle(){}
-/* hero face row — an overlapping avatar-stack of the model's own leaked thumbnails (blurred until
-   Reveal), so the report leads with a face instead of just a number. Fed from the reliable image
-   sources (CSE Google-Images thumbs + vetted gallery); grows live and is incremental (never
-   re-creates existing faces). A "+N" chip stands for the thousands more behind the stack. */
-const HERO_FACES=8;const _heroSeen=new Set();
+const HERO_FACES=8,_heroSeen=new Set();
 function renderHeroFaces(){
   const el=$('herofaces');if(!el)return;
-  const tiles=evidenceTiles(HERO_FACES+1);
-  let shown=el.querySelectorAll('.hf').length;
-  const more=el.querySelector('.hfmore');
-  for(const t of tiles){
-    if(shown>=HERO_FACES)break;
-    if(!t.src||_heroSeen.has(t.src))continue;_heroSeen.add(t.src);
-    const d=document.createElement('div');d.className='hf';
-    const im=document.createElement('img');im.loading='lazy';im.decoding='async';im.src=t.src;
-    im.onerror=()=>{d.remove();_heroSeen.delete(t.src);};
-    d.appendChild(im);
-    if(more)el.insertBefore(d,more);else el.appendChild(d);
-    shown++;
+  let shown=el.querySelectorAll('.hf').length;const more=el.querySelector('.hfmore');
+  for(const t of evidenceTiles(HERO_FACES+1)){
+    if(shown>=HERO_FACES)break;if(!t.src||_heroSeen.has(t.src))continue;_heroSeen.add(t.src);
+    const d=ce('div'),im=ce('img');d.className='hf';im.loading='lazy';im.decoding='async';im.src=t.src;
+    im.onerror=()=>{d.remove();_heroSeen.delete(t.src);};d.appendChild(im);
+    if(more)el.insertBefore(d,more);else el.appendChild(d);shown++;
   }
-  // "+N" chip for the rest of the haul once the stack is full
-  const extra=Math.max(0,((_lastRep&&(_lastRep.direct_media||_lastRep.total))||0)-shown);
+  const ex=Math.max(0,((_lastRep&&(_lastRep.direct_media||_lastRep.total))||0)-shown);
   let m=el.querySelector('.hfmore');
-  if(shown>=HERO_FACES&&extra>0){
-    if(!m){m=document.createElement('div');m.className='hfmore';el.appendChild(m);}
-    m.textContent='+'+fmt(extra);
-  }else if(m){m.remove();}
+  if(shown>=HERO_FACES&&ex>0){if(!m){m=ce('div');m.className='hfmore';el.appendChild(m);}m.textContent='+'+fmt(ex);}else if(m)m.remove();
 }
-/* apply a (possibly grown) visual catalog + reveal the sections once they have content */
-let _lastAssets=null,_assetsReady=false;
-function applyAssets(assets){
-  if(!assets)return;
-  _lastAssets=assets;
-  _assetsReady=true;
-  seedWallFromCSE();                                    // CSE thumbs → live wall (reliable, always-load leak images)
-  const gal=assets.gallery||[];
-  renderGoogle();                                       // de-duped leak-image evidence (lazy-loaded)
-  const shotsec=$('shotgrid').closest('.sec'),gsec=$('gcard').closest('.sec');
-  // reveal the Site-screenshots section as soon as we have ANYTHING to show — including the real CSE
-  // captures alone (they land in phase 1, before the crawl wall fills), so they surface live.
-  const hasGrids=evidenceTiles(1).length>0||wallSeen.size>0||cseTiles().length>0||!!$('siteshotgrids').querySelector('.gspanel');
-  if(shotsec)shotsec.hidden=!(gal.length||hasGrids);    // show if tiles OR generated grids OR CSE captures
-  if(gsec)gsec.hidden=!evidenceTiles(1).length;         // show only when we have REAL de-duped images
-  renderHeroFaces();                                    // overlapping thumbnail stack under the hero title
-  if(gal.length)renderShots(gal);
-  maybeReplay();                                        // Stage 1: instant 20-tile reliable wall batch; Stage 2 once /api/replay-media lands
-  setTimeout(()=>{
-    if(_lastAssets!==assets)return;
-    renderSiteShotGrids();
-    setTimeout(()=>{if(_lastAssets===assets)renderGoogleDeep();},0);
-  },0);
+function applyAssets(a){
+  if(!a)return;_lastAssets=a;_assetsReady=true;seedWallFromCSE();
+  const gal=a.gallery||[],ss=$('shotgrid').closest('.sec');
+  if(ss)ss.hidden=!(gal.length||evidenceTiles(1).length||wallSeen.size||cseTiles().length||$('siteshotgrids').querySelector('.gspanel'));
+  renderHeroFaces();if(gal.length)renderShots(gal);maybeReplay();
+  setTimeout(()=>{if(_lastAssets!==a)return;renderSiteShotGrids();setTimeout(()=>{if(_lastAssets===a)renderGoogleDeep();},0);},0);
 }
 
-/* Generated Google-Images-style screenshots that LEAD the Site-screenshots section — built from a
-   GROWING pool of real de-duped leak images: CSE thumbs + vetted gallery + the LIVE crawl images as
-   they stream onto the wall. New panels APPEND as more leaks come in during the scan (12 tiles per
-   panel, capped), so the section keeps filling with fresh generated evidence throughout the crawl. */
-const _ssPool=[],_ssSeen=new Set();const SS_PER=12,SS_MIN=5,SS_MAXPANELS=18;
+const _ssPool=[],_ssSeen=new Set(),SS_PER=12,SS_MIN=5,SS_MAXPANELS=18;
 function feedSiteShot(t){if(t&&t.src&&!_ssSeen.has(t.src)){_ssSeen.add(t.src);_ssPool.push(t);}}
-let _ssTimer=null;
-function scheduleSiteShot(){if(_ssTimer)return;_ssTimer=setTimeout(()=>{_ssTimer=null;renderSiteShotGrids();},1200);}
-/* a phone screenshot is ALWAYS the same height — so every panel must be filled to a full screen.
-   `lead` (this domain's / the CSE tiles) come first; if there aren't SS_PER of them, top up with images
-   from the rest of the pool (other domains) so the masonry always fills. Real Google Images mixes many
-   sources anyway, so the padded tiles (which show their OWN source under them) look authentic. */
+let _ssTimer=null,_ssChunkTimer=null;
+function scheduleSiteShot(){if(!_ssTimer)_ssTimer=setTimeout(()=>{_ssTimer=null;renderSiteShotGrids();},1200);}
 function fillPanel(lead,pool){
-  let out=lead.slice(0,SS_PER);
+  const out=lead.slice(0,SS_PER);
   if(out.length<SS_PER){
-    // pad HOST-DIVERSELY: pull one image per host per pass so no single site (leakgallery has by far
-    // the most photos) fills every empty slot. When only one host has images left it naturally fills
-    // the remainder — that's abundance, not bias, so we leave it.
-    const more=(pool||[]).filter(t=>out.indexOf(t)<0),byHost={},order=[];
-    more.forEach(t=>{const h=(t.host||'').replace(/^www\./,'')||'?';if(!byHost[h]){byHost[h]=[];order.push(h);}byHost[h].push(t);});
-    let progressed=true;
-    while(out.length<SS_PER && progressed){progressed=false;
-      for(const h of order){const q=byHost[h];if(q&&q.length){out.push(q.shift());progressed=true;if(out.length>=SS_PER)break;}}}
+    const bh={},ord=[];
+    (pool||[]).forEach(t=>{if(out.indexOf(t)<0){const h=nw(t.host)||'?';(bh[h]||(ord.push(h),bh[h]=[])).push(t);}});
+    let ok=1;while(out.length<SS_PER&&ok){ok=0;for(const h of ord){if(bh[h].length){out.push(bh[h].shift());ok=1;if(out.length>=SS_PER)break;}}}
   }
-  if(out.length<SS_PER && lead.length){for(let i=0;out.length<SS_PER;i++)out.push(lead[i%lead.length]);}  // last resort: repeat so height still fills
+  for(let i=0;out.length<SS_PER&&lead.length;i++)out.push(lead[i%lead.length]);
   return out;
 }
-/* CSE evidence panels — rendered in the SAME clean tile-masonry style as the generated per-domain
-   panels (NOT the raw full-page screenshot PNG, which read as a junky screenshot-of-a-screenshot).
-   Built from the individual Google-indexed leak thumbnails (cse.json img_meta + saved CSE images),
-   so a CSE panel looks exactly like "the rest". */
-const _cseSeen=new Set();
-function _cseCount(strip){return strip.querySelectorAll('.gspanel.cseshot').length;}
 function cseTiles(){
   const out=[],seen=new Set();
-  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{
-    if(m.src&&!seen.has(m.src)){seen.add(m.src);
-      out.push({src:m.src,host:(m.host||'').replace(/^www\./,''),page:m.page||(m.host?'https://'+m.host:'')});}});
-  ((_lastAssets&&_lastAssets.cse)||[]).forEach(c=>{const s=c.src?asset(c.src,300):'';
-    if(s&&!seen.has(s)){seen.add(s);out.push({src:s,host:'',page:''});}});
+  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m.src&&!seen.has(m.src)){seen.add(m.src);out.push({src:m.src,host:nw(m.host),page:m.page||(m.host?'https://'+m.host:'')});}});
+  ((_lastAssets&&_lastAssets.cse)||[]).forEach(c=>{const s=c.src?asset(c.src,300):'';if(s&&!seen.has(s)){seen.add(s);out.push({src:s,host:'',page:''});}});
   return out;
 }
+function _addPanel(strip,html,attr,val,cls){
+  const d=ce('div');d.innerHTML=html;const p=d.firstElementChild;
+  if(cls)p.classList.add(cls);p.setAttribute(attr,val);
+  if(D.body.classList.contains('revealed'))p.classList.add('revealed');
+  strip.insertBefore(p,strip.firstChild);strip.hidden=false;
+}
 function renderCseShots(strip){
-  if(!strip)return;
-  const tiles=cseTiles();
-  // NOTE: the live "Leaks coming in" wall is fed SOLELY by seedWallFromCSE() (direct base64 render).
-  // The old cseToWall() used a new-Image()/onload preload that silently dropped data: URIs yet still
-  // marked wallSeen — poisoning the dedup so seedWallFromCSE skipped them. Removed to end the collision.
-  if(!tiles.length)return;
-  const handle=(_lastRep&&_lastRep.handle)||'';
-  const total=(_lastRep&&_lastRep.google_total)?fmt(_lastRep.google_total)
-              :fmt(((_lastRep&&_lastRep.domains)||[]).length);
-  const qv=[handle+' leaked',handle+' nudes',handle+' leaks'];
-  for(let i=0;i<2 && i*SS_PER<tiles.length;i++){
-    const key='cse'+i;
-    if(strip.querySelector('.gspanel[data-cse="'+key+'"]'))continue;
-    const slice=tiles.slice(i*SS_PER,i*SS_PER+SS_PER);
-    if(slice.length<Math.min(SS_MIN,tiles.length))break;
-    const div=document.createElement('div');
-    // fill to a full phone screen (pad from the rest of the CSE tiles + the crawl pool)
-    div.innerHTML=gMasonryPanel(qv[i%qv.length],fillPanel(slice,tiles.concat(_ssPool)),total,handle,'CSE · Google Images');
-    const p=div.firstElementChild;p.classList.add('cseshot');p.setAttribute('data-cse',key);
-    if(document.body.classList.contains('revealed'))p.classList.add('revealed');
-    strip.insertBefore(p,strip.firstChild);             // NEW panels start on the LEFT
-    strip.hidden=false;
+  if(!strip)return;const tiles=cseTiles();if(!tiles.length)return;
+  const h=(_lastRep&&_lastRep.handle)||'',qv=[h+' leaked',h+' nudes',h+' leaks'];
+  for(let i=0;i<2&&i*SS_PER<tiles.length;i++){
+    const k='cse'+i,sl=tiles.slice(i*SS_PER,i*SS_PER+SS_PER);
+    if(strip.querySelector('.gspanel[data-cse="'+k+'"]'))continue;
+    if(sl.length<Math.min(SS_MIN,tiles.length))break;
+    _addPanel(strip,gMasonryPanel(qv[i%3],fillPanel(sl,tiles.concat(_ssPool)),h),'data-cse',k,'cseshot');
   }
 }
-/* send CSE leak thumbnails into the live "Leaks coming in" wall too (stamped CSE so they're distinct) */
-function cseToWall(tiles){
-  if(PHASE!=='scanning')return;
-  (tiles||cseTiles()).slice(0,12).forEach(t=>{
-    const k='cse:'+t.src;
-    if(!t.src||wallSeen.has(k))return;wallSeen.add(k);
-    const im=new Image();im.decoding='async';
-    im.onload=()=>{if(PHASE!=='scanning')return;
-      const tl=document.createElement('div');tl.className='wtile';im.className='wimg';tl.appendChild(im);
-      tl.insertAdjacentHTML('beforeend',
-        `<div class=stamp>CSE</div><div class=rv>🔒</div><div class=cap><span>${hostLink(t.host,t.page)||(t.host||'Google Images')}</span></div>`);
-      addWallTile(tl);};
-    im.onerror=()=>{wallSeen.delete(k);};
-    im.src=t.src;
-  });
-}
-let _ssChunkTimer=null;
 function renderSiteShotGrids(){
   const strip=$('siteshotgrids');if(!strip)return;
-  const _before=strip.children.length;                 // detect NEW panels this pass → snap focus left
-  renderCseShots(strip);                               // #3: lead/anchor with real CSE captures
-  if(strip.children.length>_before){
+  const before=strip.children.length;
+  renderCseShots(strip);
+  if(strip.children.length>before){
     strip.hidden=false;enableDrag(strip);strip.scrollLeft=0;
     if(!renderedShots.size)$('shotpill').textContent=strip.querySelectorAll('.gspanel').length+' generated';
     if(_ssPool.length>=SS_PER&&!_ssChunkTimer)_ssChunkTimer=setTimeout(()=>{_ssChunkTimer=null;renderSiteShotGrids();},0);
     return;
   }
   const handle=(_lastRep&&_lastRep.handle)||'';
-  const total=(_lastRep&&_lastRep.google_total)?fmt(_lastRep.google_total)
-              :fmt(((_lastRep&&_lastRep.domains)||[]).length);
-  if(_ssPool.length<SS_PER){if(strip.querySelector('.gspanel')){strip.hidden=false;}return;}
-  const byHost={};
-  _ssPool.forEach(t=>{const h=(t.host||'').replace(/^www\./,'');if(!h)return;(byHost[h]=byHost[h]||[]).push(t);});
-  const PREF_DOMS=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','nudogram.com','leakgallery.com','thefappening.plus','fapeza.com','fapexy.com'];
-  const _reg=h=>{const p=(h||'').replace(/^www\./,'').split('.');return p.length>=2?p.slice(-2).join('.'):(h||'');};
-  const _prefIx=h=>PREF_DOMS.indexOf(_reg(h));
-  const _ready=h=>byHost[h] && byHost[h].length>=SS_MIN && !strip.querySelector('.gspanel[data-host="'+CSS.escape(h)+'"]');
-  const prefQ=Object.keys(byHost).filter(h=>_prefIx(h)>=0&&_ready(h)).sort((a,b)=>_prefIx(a)-_prefIx(b));
-  const restQ=Object.keys(byHost).filter(h=>_prefIx(h)<0&&_ready(h)).sort((a,b)=>byHost[b].length-byHost[a].length);
-  let have=strip.querySelectorAll('.gspanel:not(.cseshot)').length;
-  const room=Math.max(0,SS_MAXPANELS-have);
-  const order=restQ.slice(0,Math.max(0,room-prefQ.length)).concat(prefQ);
-  const batch=order.slice(0,1);
-  batch.forEach(h=>{
-    const own=byHost[h];
-    const q=handle+' '+h.split('.')[0];
-    const tiles=fillPanel(own,_ssPool.filter(t=>((t.host||'').replace(/^www\./,''))!==h));
-    const div=document.createElement('div');
-    div.innerHTML=gMasonryPanel(q,tiles,total,handle);
-    const p=div.firstElementChild;p.setAttribute('data-host',h);
-    if(document.body.classList.contains('revealed'))p.classList.add('revealed');
-    strip.insertBefore(p,strip.firstChild);
-    have++;
-  });
-  if(order.length>batch.length&&!_ssChunkTimer){
-    _ssChunkTimer=setTimeout(()=>{_ssChunkTimer=null;renderSiteShotGrids();},0);
+  if(_ssPool.length<SS_PER){if(strip.querySelector('.gspanel'))strip.hidden=false;return;}
+  const bh={};_ssPool.forEach(t=>{const h=nw(t.host);if(h)(bh[h]=bh[h]||[]).push(t);});
+  const PREF=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','nudogram.com','leakgallery.com','thefappening.plus','fapeza.com','fapexy.com'];
+  const ix=h=>{const p=nw(h).split('.');return PREF.indexOf(p.length>=2?p.slice(-2).join('.'):h);};
+  const ok=h=>bh[h].length>=SS_MIN&&!strip.querySelector('.gspanel[data-host="'+CSS.escape(h)+'"]');
+  const ks=Object.keys(bh),pref=ks.filter(h=>ix(h)>=0&&ok(h)).sort((a,b)=>ix(a)-ix(b)),rest=ks.filter(h=>ix(h)<0&&ok(h)).sort((a,b)=>bh[b].length-bh[a].length);
+  const room=Math.max(0,SS_MAXPANELS-strip.querySelectorAll('.gspanel:not(.cseshot)').length);
+  const order=rest.slice(0,Math.max(0,room-pref.length)).concat(pref);
+  if(order.length){
+    const h=order[0];
+    _addPanel(strip,gMasonryPanel(handle+' '+h.split('.')[0],fillPanel(bh[h],_ssPool.filter(t=>nw(t.host)!==h)),handle),'data-host',h);
   }
-  if(strip.querySelector('.gspanel')){strip.hidden=false;enableDrag(strip);}
-  else{strip.hidden=true;return;}
-  if(strip.children.length>_before)strip.scrollLeft=0;
+  if(order.length>1&&!_ssChunkTimer)_ssChunkTimer=setTimeout(()=>{_ssChunkTimer=null;renderSiteShotGrids();},0);
+  if(strip.querySelector('.gspanel')){strip.hidden=false;enableDrag(strip);}else{strip.hidden=true;return;}
+  if(strip.children.length>before)strip.scrollLeft=0;
   if(!renderedShots.size)$('shotpill').textContent=strip.querySelectorAll('.gspanel').length+' generated';
 }
 
-/* ---- deep 'Google search results' + 'Also all over Google' (parity w/ the :8080 deepscan) ---- */
-function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-function cap1(s){s=String(s||'');return s?s[0].toUpperCase()+s.slice(1):''}
-function hostOf(u){try{return new URL(u).hostname.replace(/^www\./,'')}catch(e){return ''}}
-const G_LOGO='<b>G</b><b>o</b><b>o</b><b>g</b><b>l</b><b>e</b>';
-/* varied-but-bounded tile shapes → real masonry look (no giant gaps: images crop to fill each shape) */
-const _ssAspects=['3 / 4','1 / 1','4 / 5','5 / 6','2 / 3','4 / 5','3 / 4','1 / 1','5 / 6','3 / 4'];
-const _ssStamps=['','7 hours ago','','a day ago','','','5 hours ago','2 days ago','','','12 hours ago','3 days ago'];
-/* phone status-bar / chrome icons (inline SVG so the panel reads like a REAL mobile screenshot) */
-const _IC_SIG='<svg width=18 height=12 viewBox="0 0 18 12" fill="#fff"><rect x=0 y=8.5 width=3.2 height=3.5 rx=.6/><rect x=4.9 y=5.5 width=3.2 height=6.5 rx=.6/><rect x=9.8 y=2.8 width=3.2 height=9.2 rx=.6/><rect x=14.7 y=0 width=3.2 height=12 rx=.6/></svg>';
-const _IC_WIFI='<svg width=17 height=12 viewBox="0 0 17 12" fill="#fff"><path d="M8.5 9.4a1.6 1.6 0 100 3.2 1.6 1.6 0 000-3.2z"/><path d="M8.5 4.8c1.9 0 3.6.8 4.9 2l1.5-1.6A9 9 0 008.5 2.6 9 9 0 002.1 5.2l1.5 1.6a6.9 6.9 0 014.9-2z"/><path d="M8.5.2A12 12 0 00.2 3.5l1.5 1.6A9.7 9.7 0 018.5 2.4c2.6 0 5 1 6.8 2.7l1.5-1.6A12 12 0 008.5.2z"/></svg>';
-const _IC_BATT='<svg width=26 height=13 viewBox="0 0 26 13"><rect x=.5 y=.5 width=22 height=12 rx=3.2 fill=none stroke="#fff" stroke-opacity=".45"/><rect x=2 y=2 width=19 height=9 rx=1.8 fill="#fff"/><rect x=23.5 y=4 width=2 height=5 rx=1 fill="#fff" fill-opacity=".5"/></svg>';
-const _IC_MAG='<svg width=17 height=17 viewBox="0 0 24 24" fill="#9aa0ac"><path d="M15.5 14h-.8l-.3-.3a6.5 6.5 0 10-.7.7l.3.3v.8l5 5 1.5-1.5-5-5zm-6 0A4.5 4.5 0 1114 9.5 4.5 4.5 0 019.5 14z"/></svg>';
-const _IC_MIC='<svg width=14 height=18 viewBox="0 0 24 24" fill="#e8eaed"><path d="M12 14a3 3 0 003-3V5a3 3 0 00-6 0v6a3 3 0 003 3zm5-3a5 5 0 01-10 0H5a7 7 0 006 6.9V21h2v-3.1A7 7 0 0019 11h-2z"/></svg>';
-const _IC_LENS='<svg width=17 height=17 viewBox="0 0 24 24" fill=none stroke="#e8eaed" stroke-width=2><circle cx=12 cy=12 r=3.1/><path d="M4 8V6a2 2 0 012-2h2M20 8V6a2 2 0 00-2-2h-2M4 16v2a2 2 0 002 2h2M20 16v2a2 2 0 01-2 2h-2"/></svg>';
-const _IC_BELL='<svg width=19 height=19 viewBox="0 0 24 24" fill="#e8eaed"><path d="M12 22a2 2 0 002-2h-4a2 2 0 002 2zm6-6v-5a6 6 0 00-5-5.9V4a1 1 0 00-2 0v1.1A6 6 0 006 11v5l-2 2v1h16v-1l-2-2z"/></svg>';
-function gMobHead(query,active){
-  active=active||'Images';
-  const tabs=['AI Mode','All','Images','Videos','News','Short vid…']
-    .map(t=>`<span class="${t===active?'on':''}">${t}</span>`).join('');
-  return `<div class=gsstatus><span class=gsclock>13:33 <span class=moon>🌙</span></span>`+
-    `<span class=gssys>${_IC_SIG}${_IC_WIFI}${_IC_BATT}</span></div>`+
-    `<div class=gsbrand><span class="gslogo gsword">${G_LOGO}</span>`+
-    `<span class=gsright>${_IC_BELL}<span class=gsdot></span><span class=gsava></span></span></div>`+
-    `<div class=gssearch>${_IC_MAG}<span class=gsqt>${esc(query)}</span>${_IC_MIC}${_IC_LENS}</div>`+
-    `<div class=gstabs2>${tabs}</div>`+
-    `<div class=gssafe><span class=sslabel>SafeSearch</span><span class="sspill on">&#10003; Off</span>`+
-    `<span class=sspill>Blur</span><span class=sspill>Filter</span><span class=sskebab>&#8942;</span></div>`;
+const G_LOGO='<b>G</b><b>o</b><b>o</b><b>g</b><b>l</b><b>e</b>',_ssStamps=['','7 hours ago','','a day ago','','','5 hours ago','2 days ago','','','12 hours ago','3 days ago'];
+const _svg=(w,h,v,b)=>`<svg width=${w} height=${h} viewBox="0 0 ${v}" ${b}</svg>`;
+const _IC_SIG=_svg(18,12,'18 12','fill=#fff><path d="M0 8.5h3v3.5H0zm5-3h3V12H5zm5-2.7h3V12h-3zM15 0h3v12h-3z"/>');
+const _IC_WIFI=_svg(17,12,'17 12','fill=#fff><path d="M8.5 9.4a1.6 1.6 0 100 3.2 1.6 1.6 0 000-3.2zm0-4.6c1.9 0 3.6.8 4.9 2L14.9 5A9 9 0 002.1 5l1.5 1.8a7 7 0 014.9-2zm0-4.6A12 12 0 00.2 3.5l1.5 1.6A9.7 9.7 0 0115.3 5l1.5-1.6A12 12 0 008.5.2z"/>');
+const _IC_BATT=_svg(26,13,'26 13','><rect x=.5 y=.5 width=22 height=12 rx=3 fill=none stroke=#fff stroke-opacity=.45 /><path fill=#fff d="M2 2h19v9H2zm21.5 2h2v5h-2z"/>');
+const _IC_MAG=_svg(17,17,'24 24','fill=#9aa0ac><path d="M15.5 14h-.8l-.3-.3a6.5 6.5 0 10-.7.7l.3.3v.8l5 5 1.5-1.5-5-5zm-6 0a4.5 4.5 0 110-9 4.5 4.5 0 010 9z"/>');
+const _IC_MIC=_svg(14,18,'24 24','fill=#e8eaed><path d="M12 14a3 3 0 003-3V5a3 3 0 00-6 0v6a3 3 0 003 3zm5-3a5 5 0 01-10 0H5a7 7 0 006 6.9V21h2v-3.1A7 7 0 0019 11h-2z"/>');
+const _IC_LENS=_svg(17,17,'24 24','fill=none stroke=#e8eaed stroke-width=2><circle cx=12 cy=12 r=3 /><path d="M4 8V6a2 2 0 012-2h2m12 4V6a2 2 0 00-2-2h-2M4 16v2a2 2 0 002 2h2m12-4v2a2 2 0 01-2 2h-2"/>');
+const _IC_BELL=_svg(19,19,'24 24','fill=#e8eaed><path d="M12 22a2 2 0 002-2h-4a2 2 0 002 2zm6-6v-5a6 6 0 00-5-5.9V4h-2v1.1A6 6 0 006 11v5l-2 2v1h16v-1z"/>');
+function gMobHead(q,act){
+  act=act||'Images';
+  const tabs=['AI Mode','All','Images','Videos','News','Short vid…'].map(t=>`<span class="${t===act?'on':''}">${t}</span>`).join('');
+  return `<div class=gs><span class=gc>13:33 <i>🌙</i></span><span class=gy>${_IC_SIG}${_IC_WIFI}${_IC_BATT}</span></div>`+
+    `<div class=gb><span class=gslogo>${G_LOGO}</span><span class=gr>${_IC_BELL}<span class=gd></span><span class=ga></span></span></div>`+
+    `<div class=gq>${_IC_MAG}<span>${esc(q)}</span>${_IC_MIC}${_IC_LENS}</div><div class=g2>${tabs}</div>`+
+    `<div class=gf><b>SafeSearch</b><span class="sp on">&#10003; Off</span><span class=sp>Blur</span><span class=sp>Filter</span><span class=sk>&#8942;</span></div>`;
 }
-function favFor(dom){const d=(dom||'x').replace(/^www\./,'');
-  const pal=['#8ab4f8','#f28b82','#fdd663','#81c995','#c58af9','#78d9ec','#ff8bcb','#f6ae5c'];
-  return {c:pal[[...d].reduce((a,ch)=>a+ch.charCodeAt(0),0)%pal.length],l:(d[0]||'x').toUpperCase()};}
-function gMasonryPanel(query,tiles,total,handle,badge){
-  const name=cap1(handle),caps=[name+' Leaks',name+' Nudes',name+' Panty Strip Tease',name+' Showing Full Body',
-    name+' OnlyFans Sextape',name+' Nude Pics',name+' Leaked',name+' tiktok Porn Video'];
+function favFor(dom){const d=nw(dom||'x'),pal=['#8ab4f8','#f28b82','#fdd663','#81c995','#c58af9','#78d9ec','#ff8bcb','#f6ae5c'];
+  return {c:pal[[...d].reduce((a,ch)=>a+ch.charCodeAt(0),0)%8],l:(d[0]||'x').toUpperCase()};}
+function gMasonryPanel(q,tiles,handle){
+  const nm=cap1(handle),caps=['Leaks','Nudes','Panty Strip Tease','Showing Full Body','OnlyFans Sextape','Nude Pics','Leaked','tiktok Porn Video'];
   const cells=tiles.map((t,i)=>{
-    const src=(t.host||'').replace(/^www\./,'');
-    const link=t.page||t.src||'';                       // source line opens the actual leak page/screenshot
-    const stamp=_ssStamps[i%_ssStamps.length];
-    // whole tile (image + caption + source) opens the leak page/screenshot — a real <a> so the
-    // IMAGE and the TEXT are both clickable (de-nested: no inner <a>, which would be invalid).
-    const open=link?`<a class="gscell gsclick" href="${esc(link)}" target=_blank rel="noopener nofollow">`:`<div class=gscell>`;
-    const close=link?`</a>`:`</div>`;
-    return open+`<div class=gsthumb>`+
-      `<img loading=lazy decoding=async src="${tileSrc(t)}"><span class=lock>🔒</span>`+
-      (stamp?`<span class=gsstamp>${stamp}</span>`:'')+`</div>`+
-      `<div class=gsct>${esc(caps[i%caps.length])}</div>`+
-      (src?`<div class=gssrc>${esc(cap1(src))}</div>`:`<div class="gssrc mut">${esc(name)}</div>`)+close;
+    const src=nw(t.host),lk=t.page||t.src||'',st=_ssStamps[i%12];
+    return (lk?`<a class=gscell href="${esc(lk)}" ${_BL}>`:`<div class=gscell>`)+`<div class=gsthumb><img loading=lazy decoding=async src="${t.src}"><span class=lock>🔒</span>`+
+      (st?`<span class=gm>${st}</span>`:'')+`</div><div class=gx>${esc(nm+' '+caps[i%8])}</div>`+
+      (src?`<div class=gu>${esc(cap1(src))}</div>`:`<div class="gu mut">${esc(nm)}</div>`)+(lk?'</a>':'</div>');
   }).join('');
-  // badge kept as an argument for callers but NOT rendered — a visible tag would break the real-screenshot look
-  return `<div class="gspanel gsmob"><div class=gsphone>`+gMobHead(query)+
-    `<div class="gsm gsmm">${cells}</div>`+
-    `<div class=gsfloat>${_IC_MAG}<span>${esc(query)}</span></div></div></div>`;
+  return `<div class="gspanel gsmob"><div class=gp>${gMobHead(q)}<div class=gsm>${cells}</div><div class=gl>${_IC_MAG}<span>${esc(q)}</span></div></div></div>`;
 }
-/* web-search panel = realistic MOBILE Google "All"-tab screenshot: favicon + site + url, blue title,
-   grey snippet, divider between results, and the phone bottom-nav bar floating over the cut-off. */
-function gWebPanel(query,rows,total){
-  const rr=rows.map(r=>{
-    const dom=(r.dom||'').replace(/^www\./,'');const f=favFor(dom);
-    // whole result row (favicon + site + url + title + snippet) is one clickable link to the page
-    return `<a class="gwrow gwclick" href="${esc(r.url)}" target=_blank rel="noopener nofollow">`+
-      `<div class=gwtop><span class=gwfav style="background:${f.c}">${f.l}</span>`+
-      `<div class=gwsite><span class=gwname>${esc(cap1(dom.split('.')[0]))}</span>`+
-      `<span class=gwurl>https://www.${esc(dom)}</span></div><span class=gwkebab>&#8942;</span></div>`+
-      `<span class=gwtitle>${esc(r.title)}</span>`+
-      `<div class=gwsnip>${esc(r.snip)}</div></a>`;
+function gWebPanel(q,rows){
+  const rr=rows.map(r=>{const d=nw(r.dom),f=favFor(d);
+    return `<a class=gwrow href="${esc(r.url)}" ${_BL}><div class=wt><span class=wf style="background:${f.c}">${f.l}</span>`+
+      `<div class=ws><span class=wn>${esc(cap1(d.split('.')[0]))}</span><span class=wu>https://www.${esc(d)}</span></div><span class=wk>&#8942;</span></div>`+
+      `<span class=wi>${esc(r.title)}</span><div class=wp>${esc(r.snip)}</div></a>`;
   }).join('');
-  return `<div class="gspanel gsmob gswebm"><div class=gsphone>`+gMobHead(query,'All')+
-    `<div class=gwlist>${rr}</div>`+
-    `<div class=gwnav><span class=gwbtn>&#8249;</span>`+
-    `<div class=gwpill>${_IC_MAG}<span class=gwpq>${esc(query)}</span>${_IC_MIC}</div>`+
-    `<span class=gwbtn>&#8943;</span></div></div></div>`;
+  return `<div class="gspanel gsmob"><div class=gp>${gMobHead(q,'All')}<div class=wl>${rr}</div>`+
+    `<div class=gn><span class=wb>&#8249;</span><div class=wi2>${_IC_MAG}<span>${esc(q)}</span>${_IC_MIC}</div><span class=wb>&#8943;</span></div></div></div>`;
 }
 function orgRows(rep){
-  const handle=rep.handle||'',out=[],seenDom=new Set();
-  const push=(url,dom,title,occ,snip)=>{if(!url||!dom||seenDom.has(dom))return;seenDom.add(dom);
-    let path='search';if(!/\/search\//i.test(url)){try{path=(new URL(url).pathname||'/').slice(0,40)||'/'}catch(e){path='/'}}
-    out.push({url,dom,path,title,snip:(occ?fmt(occ)+' items indexed · ':'')+snip})};
-  (rep.top_leaks||[]).forEach(u=>{const d=hostOf(u);push(u,d,handle+' leaks — '+d,0,'Explicit leaked content of @'+handle+' surfaced on '+d+' — view the full set …')});
-  (rep.cse_sites||[]).forEach(s=>push(s.url||('https://'+s.domain),s.domain,handle+' leaked photos & videos — '+s.domain,s.occ,'Indexed page hosting @'+handle+"'s leaked content on "+s.domain+' …'));
-  // every crawl-confirmed domain as a text result too, so the web panels cover ALL the sites (not
-  // just the CSE-indexed few) — real representative URL pulled from the report's by_domain.
-  (rep.domains||[]).forEach(d=>{const dom=d.domain;if(!dom)return;
-    const bd=(rep.by_domain||{})[dom]||[];
-    const pg=bd.find(x=>x&&x.kind==='page'),any=bd[0];
-    const u=(pg&&pg.url)||(any&&any.url)||('https://'+dom);
-    push(u,dom,handle+' leaks — '+dom,d.n,'@'+handle+"'s leaked content indexed on "+dom+' — '+fmt(d.n||0)+' files …')});
+  const h=rep.handle||'',out=[],seen=new Set();
+  const push=(url,dom,title,occ,snip)=>{if(!url||!dom||seen.has(dom))return;seen.add(dom);out.push({url,dom,title,snip:(occ?fmt(occ)+' items indexed · ':'')+snip});};
+  (rep.top_leaks||[]).forEach(u=>{const d=hostOf(u);push(u,d,h+' leaks — '+d,0,'Explicit leaked content of @'+h+' surfaced on '+d+' — view the full set …');});
+  (rep.cse_sites||[]).forEach(s=>push(s.url||'https://'+s.domain,s.domain,h+' leaked photos & videos — '+s.domain,s.occ,'Indexed page hosting @'+h+"'s leaked content on "+s.domain+' …'));
+  (rep.domains||[]).forEach(d=>{const dm=d.domain;if(!dm)return;const bd=(rep.by_domain||{})[dm]||[],pg=bd.find(x=>x&&x.kind==='page')||bd[0];
+    push((pg&&pg.url)||'https://'+dm,dm,h+' leaks — '+dm,d.n,'@'+h+"'s leaked content indexed on "+dm+' — '+fmt(d.n||0)+' files …');});
   return out;
 }
 let _gdeepSig='',_gdeepGen=0;
 function renderGoogleDeep(){
   const box=$('gsearchsec'),strip=$('gstrip');if(!box||!strip||!_lastRep)return;
-  const rep=_lastRep,handle=rep.handle||'';
-  const total=rep.google_total?fmt(rep.google_total):fmt((rep.domains||[]).length);
-  const rows=orgRows(rep);
+  const rep=_lastRep,h=rep.handle||'',rows=orgRows(rep);
   if(!rows.length){box.hidden=true;return;}
-  const sig=handle+'|'+total+'|'+rows.length+'|'+(rows[rows.length-1]?rows[rows.length-1].dom:'');
+  const sig=h+'|'+(rep.google_total||0)+'|'+rows.length+'|'+(rows[rows.length-1]?rows[rows.length-1].dom:'');
   if(sig===_gdeepSig&&strip.children.length>0)return;
-  _gdeepSig=sig;
-  const gen=++_gdeepGen;
-  const webVar=[handle+' leaks',handle+' onlyfans leaked',handle+' nudes',handle+' leaked video',
-                handle+' gallery',handle+' sextape',handle+' xxx',handle+' porn'];
-  const nPanels=Math.min(24,Math.ceil(rows.length/7));
-  $('gslead').innerHTML='Reconstructed from Google’s live index (Custom Search) — every public page where @'+esc(handle)+' surfaces, as search-result links. Drag sideways to browse all '+nPanels+'.';
-  const panelAt=wi=>gWebPanel(webVar[wi%webVar.length],rows.slice(wi*7,wi*7+7),total);
-  const have=strip.children.length;
+  _gdeepSig=sig;const gen=++_gdeepGen,nP=Math.min(24,Math.ceil(rows.length/7));
+  const wv=['leaks','onlyfans leaked','nudes','leaked video','gallery','sextape','xxx','porn'];
+  $('gslead').innerHTML='Reconstructed from Google’s live index (Custom Search) — every public page where @'+esc(h)+' surfaces, as search-result links. Drag sideways to browse all '+nP+'.';
+  const at=wi=>gWebPanel(h+' '+wv[wi%8],rows.slice(wi*7,wi*7+7)),have=strip.children.length;
   let next=have;
-  if(have>nPanels){strip.innerHTML='';next=0;}
-  else if(have>0){strip.children[have-1].outerHTML=panelAt(have-1);}
-  const pump=()=>{
-    if(gen!==_gdeepGen)return;
-    const end=Math.min(nPanels,next+2);
-    let chunk='';
-    for(;next<end;next++)chunk+=panelAt(next);
-    if(chunk)strip.insertAdjacentHTML('beforeend',chunk);
-    if(next<nPanels)setTimeout(pump,0);
-  };
-  pump();
-  enableDrag(strip);
-  box.hidden=false;
+  if(have>nP){strip.innerHTML='';next=0;}else if(have>0)strip.children[have-1].outerHTML=at(have-1);
+  (function pump(){if(gen!==_gdeepGen)return;const end=Math.min(nP,next+2);let ch='';for(;next<end;next++)ch+=at(next);
+    if(ch)strip.insertAdjacentHTML('beforeend',ch);if(next<nP)setTimeout(pump,0);})();
+  enableDrag(strip);box.hidden=false;
 }
-let _gdeepT=null;
-function scheduleGoogleDeep(){if(_gdeepT)return;_gdeepT=setTimeout(()=>{_gdeepT=null;renderGoogleDeep();},0);}
 function renderGoogleAlso(rep){
   const box=$('galsosec');if(!box)return;
-  const sites=rep.cse_sites||[],top=rep.top_leaks||[];
-  if(!sites.length&&!top.length){box.hidden=true;return;}
-  const handle=esc(rep.handle||''),total=rep.google_total?'~'+fmt(rep.google_total):'';
-  $('galead').innerHTML=total
-    ?'Google is indexing <b>'+total+' results</b> for your name across <b>'+sites.length+'+ sites</b> — the public pages anyone finds just by searching. We get them delisted from Google too.'
-    :'Public pages indexing your name across <b>'+sites.length+'+ sites</b>.';
-  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom href="${esc(s.url||('https://'+s.domain))}" target=_blank rel="noopener nofollow">${esc(s.domain)}</a>`+
-    `<span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
-  $('gtop').innerHTML=top.map(u=>`<li><a href="${esc(u)}" target=_blank rel="noopener nofollow">${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
+  const sites=rep.cse_sites||[],top=rep.top_leaks||[];if(!sites.length&&!top.length){box.hidden=true;return;}
+  const tot=rep.google_total?'~'+fmt(rep.google_total):'';
+  $('galead').innerHTML=tot?'Google is indexing <b>'+tot+' results</b> for your name across <b>'+sites.length+'+ sites</b> — the public pages anyone finds just by searching. We get them delisted from Google too.':'Public pages indexing your name across <b>'+sites.length+'+ sites</b>.';
+  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom href="${esc(s.url||'https://'+s.domain)}" ${_BL}>${esc(s.domain)}</a><span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
+  $('gtop').innerHTML=top.map(u=>`<li><a href="${esc(u)}" ${_BL}>${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
   box.hidden=false;
 }
-let _assetSig='';
 function assetSig(c){return c?(c.gallery||0)+'/'+(c.cse||0)+'/'+(c.grids||0)+'/'+(c.linkcards||0)+'/'+(c.gimages||0):'';}
-function refreshAssetsIfGrew(counts){
-  if(!counts)return;
-  const sig=assetSig(counts);
-  if(sig===_assetSig)return;_assetSig=sig;
-  if(counts.gallery||counts.cse||counts.grids||counts.linkcards||counts.gimages)   // gimages = CSE thumbs
-    fetch(api('/api/assets')).then(r=>r.json()).then(applyAssets).catch(()=>{});
+function refreshAssetsIfGrew(c){
+  if(!c)return;const sig=assetSig(c);if(sig===_assetSig)return;_assetSig=sig;
+  if(c.gallery||c.cse||c.grids||c.linkcards||c.gimages)fetch(api('/api/assets')).then(r=>r.json()).then(applyAssets).catch(()=>{});
 }
 function enableDrag(el){
-  if(el._dragOn)return;el._dragOn=true;                 // idempotent — renderGoogle re-runs on every asset refresh
-  let down=false,sx=0,sl=0;
-  el.addEventListener('mousedown',e=>{down=true;el.classList.add('drag');sx=e.pageX;sl=el.scrollLeft});
-  addEventListener('mouseup',()=>{down=false;el.classList.remove('drag')});
-  el.addEventListener('mousemove',e=>{if(down){el.scrollLeft=sl-(e.pageX-sx)}});
+  if(el._dragOn)return;el._dragOn=1;let dn=0,sx=0,sl=0;
+  el.addEventListener('mousedown',e=>{dn=1;el.classList.add('drag');sx=e.pageX;sl=el.scrollLeft});
+  addEventListener('mouseup',()=>{dn=0;el.classList.remove('drag')});
+  el.addEventListener('mousemove',e=>{if(dn)el.scrollLeft=sl-(e.pageX-sx)});
 }
 
-/* link groups — full width, top domain first, populated lazily when expanded */
-let _grpSig='';
-function _makeLinkLi(l){
-  const li=document.createElement('li');li.dataset.u=l.url;
-  const a=document.createElement('a');a.href=l.url;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);
-  li.appendChild(a);return li;
-}
+function _makeLinkLi(l){const li=ce('li'),a=ce('a');li.dataset.u=l.url;a.href=l.url;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);li.appendChild(a);return li;}
 function renderDomainLinks(ul,links){
-  const list=(links||[]).slice(0,800);
-  ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
-  if(!list.length){
-    ul.innerHTML='<li class=mut data-status>…</li>';
-    return;
-  }
-  const existing=new Map();
-  [...ul.children].forEach(li=>{
-    const u=li.dataset.u||(li.querySelector('a')&&li.querySelector('a').getAttribute('href'));
-    if(u)existing.set(u,li);else li.remove();
-  });
-  const wanted=new Set(list.map(l=>l.url));
-  existing.forEach((li,u)=>{if(!wanted.has(u))li.remove();});
-  const frag=document.createDocumentFragment(),seen=new Set(existing.keys());
+  const list=(links||[]).slice(0,800);ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
+  if(!list.length){ul.innerHTML='<li class=mut data-status>…</li>';return;}
+  const ex=new Map();[...ul.children].forEach(li=>{const u=li.dataset.u||(li.querySelector('a')&&li.querySelector('a').getAttribute('href'));if(u)ex.set(u,li);else li.remove();});
+  const want=new Set(list.map(l=>l.url));ex.forEach((li,u)=>{if(!want.has(u))li.remove();});
+  const frag=D.createDocumentFragment(),seen=new Set(ex.keys());
   list.forEach(l=>{if(l&&l.url&&!seen.has(l.url)){seen.add(l.url);frag.appendChild(_makeLinkLi(l));}});
   if(frag.childNodes.length)ul.appendChild(frag);
 }
 function loadDomainLinks(det){
-  const dom=det.getAttribute('data-dom'),ul=det.querySelector('[data-ul]');
-  if(!dom||!ul)return;
-  const want=+(det.dataset.want||0);
-  if(det.dataset.loaded===String(want)&&ul.querySelector('a'))return;
-  const preview=_byDom[dom]||[];
-  if(preview.length>=want&&preview.length){det.dataset.loaded=String(want);renderDomainLinks(ul,preview);return;}
-  if(det._fetching){det._dirty=true;return;}
+  const dom=det.getAttribute('data-dom'),ul=det.querySelector('[data-ul]');if(!dom||!ul)return;
+  const want=+(det.dataset.want||0),ws=String(want);
+  if(det.dataset.loaded===ws&&ul.querySelector('a'))return;
+  const prev=_byDom[dom]||[];
+  if(prev.length>=want&&prev.length){det.dataset.loaded=ws;renderDomainLinks(ul,prev);return;}
+  if(det._fetching){det._dirty=1;return;}
   clearTimeout(det._retryT);det._retryT=null;
   if(!ul.querySelector('a'))ul.innerHTML='<li class=mut data-status>loading…</li>';
-  det._fetching=true;det._dirty=det._inv=false;
-  fetch(api('/api/domain-links',{d:dom})).then(r=>{
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    return r.json();
-  }).then(j=>{
-    if(!j||!Array.isArray(j.links))throw new Error('bad payload');
-    det._fetching=false;det._retryN=0;
-    clearTimeout(det._retryT);det._retryT=null;
-    det.dataset.loaded=det._inv?'':String(want);
-    renderDomainLinks(ul,j.links);
-    if(det._dirty){det._dirty=false;if(det.open&&det.dataset.loaded!==det.dataset.want)loadDomainLinks(det);}
+  det._fetching=1;det._dirty=det._inv=0;
+  fetch(api('/api/domain-links',{d:dom})).then(r=>{if(!r.ok)throw 0;return r.json();}).then(j=>{
+    if(!j||!Array.isArray(j.links))throw 0;
+    det._fetching=0;det._retryN=0;clearTimeout(det._retryT);det._retryT=null;
+    det.dataset.loaded=det._inv?'':ws;renderDomainLinks(ul,j.links);
+    if(det._dirty){det._dirty=0;if(det.open&&det.dataset.loaded!==det.dataset.want)loadDomainLinks(det);}
   }).catch(()=>{
-    det._fetching=false;
-    if(!ul.querySelector('a')&&preview.length)renderDomainLinks(ul,preview);
+    det._fetching=0;if(!ul.querySelector('a')&&prev.length)renderDomainLinks(ul,prev);
     ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
-    const errLi=document.createElement('li');
-    errLi.className='mut';errLi.setAttribute('data-status','err');
-    errLi.textContent="couldn't load all, retrying";
-    ul.appendChild(errLi);
-    clearTimeout(det._retryT);
-    const n=(det._retryN||0)+1;det._retryN=n;
-    if(det.open&&n<=5){
-      det._retryT=setTimeout(()=>{det._retryT=null;if(det.open)loadDomainLinks(det);},Math.min(1000*n,4000));
-    }else if(det._dirty){det._dirty=false;}
+    const li=ce('li');li.className='mut';li.setAttribute('data-status','err');li.textContent="couldn't load all, retrying";ul.appendChild(li);
+    clearTimeout(det._retryT);const n=(det._retryN||0)+1;det._retryN=n;
+    if(det.open&&n<=5)det._retryT=setTimeout(()=>{det._retryT=null;if(det.open)loadDomainLinks(det);},Math.min(1000*n,4000));
+    else if(det._dirty)det._dirty=0;
   });
 }
 function renderGroups(byDomain,domains){
   const wrap=$('groups');if(!wrap)return;
   [...wrap.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&domCount[dm]==null){clearTimeout(c._retryT);c._retryT=null;c.remove();}});
-  const frag=document.createDocumentFragment?document.createDocumentFragment():null;
+  const frag=D.createDocumentFragment();
   domains.forEach((d,i)=>{
     let det=wrap.querySelector('details[data-dom="'+CSS.escape(d.domain)+'"]');
+    const ns=String(d.n);
     if(!det){
-      det=document.createElement('details');det.className='lg';det.setAttribute('data-dom',d.domain);
-      det.dataset.want=String(d.n);
+      det=ce('details');det.className='lg';det.setAttribute('data-dom',d.domain);det.dataset.want=ns;
       det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
-      det.addEventListener('toggle',()=>{
-        if(det.open){det._retryN=0;loadDomainLinks(det);}
-        else{clearTimeout(det._retryT);det._retryT=null;}
-      });
-      if(frag)frag.appendChild(det);else wrap.appendChild(det);
+      det.addEventListener('toggle',()=>{if(det.open){det._retryN=0;loadDomainLinks(det);}else{clearTimeout(det._retryT);det._retryT=null;}});
+      frag.appendChild(det);
     }else{
-      det.dataset.want=String(d.n);
-      const nEl=det.querySelector('[data-n]');if(nEl)nEl.textContent='· '+fmt(d.n);
-      if(det.open&&det.dataset.loaded!==String(d.n))loadDomainLinks(det);
+      det.dataset.want=ns;const nEl=det.querySelector('[data-n]');if(nEl)nEl.textContent='· '+fmt(d.n);
+      if(det.open&&det.dataset.loaded!==ns)loadDomainLinks(det);
     }
     det.style.order=i;
   });
-  if(frag&&frag.childNodes.length)wrap.appendChild(frag);
+  if(frag.childNodes.length)wrap.appendChild(frag);
 }
-
-/* top results — one representative (media-first) link from each of the top sites */
-let _topSig='';
 function topLinks(byDomain,domains){
   const out=[];
-  domains.forEach(d=>{
-    const links=(byDomain[d.domain]||[]);
-    const pick=links.find(l=>l.kind!=='page')||links[0];
-    if(pick)out.push({domain:d.domain,url:pick.url,kind:pick.kind,n:d.n});
-  });
+  domains.forEach(d=>{const ls=byDomain[d.domain]||[],pk=ls.find(l=>l.kind!=='page')||ls[0];if(pk)out.push({domain:d.domain,url:pk.url,kind:pk.kind,n:d.n});});
   return out.sort((a,b)=>b.n-a.n).slice(0,14);
 }
 function renderTop(byDomain,domains){
-  const rows=topLinks(byDomain,domains);
-  const ol=$('toplist');if(!ol)return;
+  const rows=topLinks(byDomain,domains),ol=$('toplist');if(!ol)return;
   $('toppill').textContent=rows.length?fmt(rows.length)+' sites':'most-linked';
-  const keep=new Set(rows.map(r=>r.domain));
+  const keep=new Set(rows.map(r=>r.domain)),frag=D.createDocumentFragment();
   [...ol.children].forEach(c=>{const dm=c.getAttribute&&c.getAttribute('data-dom');if(dm&&!keep.has(dm))c.remove();});
-  const frag=document.createDocumentFragment?document.createDocumentFragment():null;
   rows.forEach(r=>{
     let li=ol.querySelector('li[data-dom="'+CSS.escape(r.domain)+'"]');
     if(!li){
-      li=document.createElement('li');li.setAttribute('data-dom',r.domain);
-      li.innerHTML=`<span class=tk>${icon(r.kind)}</span><span class=td>${r.domain}</span>`+
-        `<a class=tu href="${r.url}" target=_blank rel=noopener>${shortUrl(r.url)}</a>`+
-        `<span class=mut style="flex:0 0 auto" data-n>${fmt(r.n)}</span>`;
-      if(frag)frag.appendChild(li);else ol.appendChild(li);
+      li=ce('li');li.setAttribute('data-dom',r.domain);
+      li.innerHTML=`<span class=tk>${icon(r.kind)}</span><span class=td>${r.domain}</span><a class=tu href="${r.url}" target=_blank rel=noopener>${shortUrl(r.url)}</a><span class=mut style="flex:0 0 auto" data-n>${fmt(r.n)}</span>`;
+      frag.appendChild(li);
     }else{
-      const kEl=li.querySelector('.tk');if(kEl&&kEl.textContent!==icon(r.kind))kEl.textContent=icon(r.kind);
-      const aEl=li.querySelector('a.tu');
-      if(aEl){
-        if(aEl.getAttribute('href')!==r.url){aEl.setAttribute('href',r.url);aEl.href=r.url;}
-        const su=shortUrl(r.url);if(aEl.textContent!==su)aEl.textContent=su;
-      }
-      const nEl=li.querySelector('[data-n]');if(nEl&&nEl.textContent!==fmt(r.n))nEl.textContent=fmt(r.n);
+      const k=li.querySelector('.tk'),a=li.querySelector('a.tu'),n=li.querySelector('[data-n]'),ic=icon(r.kind),su=shortUrl(r.url),nf=fmt(r.n);
+      if(k&&k.textContent!==ic)k.textContent=ic;
+      if(a){if(a.getAttribute('href')!==r.url){a.setAttribute('href',r.url);a.href=r.url;}if(a.textContent!==su)a.textContent=su;}
+      if(n&&n.textContent!==nf)n.textContent=nf;
     }
   });
-  if(frag&&frag.childNodes.length)ol.appendChild(frag);
+  if(frag.childNodes.length)ol.appendChild(frag);
 }
-
 function renderMega(packs){
   packs=packs||[];$('megasec').hidden=!packs.length;
   $('megapill').textContent=fmt(packs.length)+(packs.length===1?' folder':' folders');
-  const size=n=>n>=1e9?(n/1e9).toFixed(1)+' GB':n?Math.max(1,Math.round(n/1e6))+' MB':'';
-  const html=packs.map(p=>`<li><a href="${esc(p.url)}" target=_blank rel="noopener nofollow">${esc(p.title)}</a><span>`+
-    [size(p.size),p.videos&&fmt(p.videos)+' videos',p.images&&fmt(p.images)+' images',p.posted,p.site].filter(Boolean).map(esc).join(' · ')+'</span></li>').join('');
+  const sz=n=>n>=1e9?(n/1e9).toFixed(1)+' GB':n?Math.max(1,Math.round(n/1e6))+' MB':'';
+  const html=packs.map(p=>`<li><a href="${esc(p.url)}" ${_BL}>${esc(p.title)}</a><span>${[sz(p.size),p.videos&&fmt(p.videos)+' videos',p.images&&fmt(p.images)+' images',p.posted,p.site].filter(Boolean).map(esc).join(' · ')}</span></li>`).join('');
   const ul=$('megalist');if(ul._html!==html){ul._html=html;ul.innerHTML=html;}
 }
 
-/* downloadable "Leak Scan Results" card (canvas PNG) — mirrors the quick-scan poster; the per-fan
-   loss band is clamped to a believable €50–€300 (confirmed×0.008–0.022) so it doesn't read absurdly high. */
-function igHandle(){const m=(DM.instagram||'').match(/instagram\.com\/([A-Za-z0-9_.]+)/i);return m?m[1]:(DM.instagram||'').replace(/^@/,'');}
-function cardThumbs(max){const out=[];['#gstrip .gsthumb img','#gmason img','#shotgrid .shot img','#livewall .wtile img'].forEach(sel=>
-  [...document.querySelectorAll(sel)].forEach(im=>{if(im.src&&out.length<max&&!out.includes(im.src))out.push(im.src);}));return out.slice(0,max);}
-function loadImg(src){return new Promise(res=>{const im=new Image();
-  // request CORS so the pixels are canvas-safe: same-origin (/media,/asset) and data: URIs always
-  // pass; a cross-origin thumbnail without CORS simply fails to load and is skipped — either way the
-  // canvas never TAINTS, so toBlob() can't throw SecurityError and silently kill the auto-download.
-  im.crossOrigin='anonymous';
-  im.onload=()=>res(im);im.onerror=()=>res(null);im.src=src;});}
+/*@end:report*/
+/*@split:card*/
+function cardThumbs(max){const out=[];['#gstrip .gsthumb img','#shotgrid .shot img','#livewall .wtile img'].forEach(sel=>
+  [...D.querySelectorAll(sel)].forEach(im=>{if(im.src&&out.length<max&&!out.includes(im.src))out.push(im.src);}));return out.slice(0,max);}
+function loadImg(src){return new Promise(res=>{const im=new Image();im.crossOrigin='anonymous';im.onload=()=>res(im);im.onerror=()=>res(null);im.src=src;});}
 async function buildCard(opts){
-  // opts.done forces the finished-report look (no "scan in progress" stamp) even if the main
-  // report stream hasn't yet flipped PHASE off 'scanning' — the scan's own 'end' event is the
-  // authoritative "it's done" signal, so the auto-saved card must read as a completion card.
-  const forceDone=opts&&opts.done===true;
-  const btn=$('cardbtn');if(!btn||btn.disabled)return;const old=btn.textContent;btn.textContent='building…';btn.disabled=true;
+  const fd=opts&&opts.done===true,btn=$('cardbtn');if(!btn||btn.disabled)return;
+  const old=btn.textContent;btn.textContent='building…';btn.disabled=true;
   try{
-    const F="-apple-system,'Segoe UI',Roboto,Arial,sans-serif";
-    const MONO="ui-monospace,'SF Mono',Menlo,Consolas,'Roboto Mono',monospace";   // URL → fixed-width so /s/ can't be misread as /sl
-    const handle=((_lastRep&&_lastRep.handle)||lastScan.handle||PREFIX||'creator').replace(/^@/,'').replace(/.*\//,'').replace(/^webscan_/,'');
-    const running=!forceDone&&((PHASE==='scanning')||(lastScan&&lastScan.running));
-    // use the LIVE headline total (media + pages + locale mirrors) — the same big number the report
-    // shows — not the media-only figure, so a card built mid-scan reads 18k, never the 2k media subset.
-    const confirmed=(_lastRep&&_lastRep.total)||odo.s_total||0,sites=(_lastRep&&_lastRep.domains&&_lastRep.domains.length)||odo.h_sites||0,mediaN=(_lastRep&&_lastRep.direct_media)||odo.s_dm||0;
-    const quote=(_lastRep&&_lastRep.quote)||Math.min(500,Math.max(250,Math.round(confirmed*0.13)));
-    const monthly=(_lastRep&&_lastRep.monthly)||Math.min(250,Math.max(200,200+Math.round((quote-250)/250*50)));
-    const lossLo=Math.min(150,Math.max(50,confirmed*0.008)),lossHi=Math.min(300,Math.max(120,confirmed*0.022));
-    const doms=Object.entries(domCount).sort((a,b)=>b[1]-a[1]).slice(0,8);
-    const tops=topLinks(_byDom,_doms).slice(0,5).map(r=>r.url);
-    const thumbs=(await Promise.all(cardThumbs(10).map(loadImg))).filter(Boolean);
-    const shareUrl=(typeof JOB!=='undefined'&&JOB)?shareLink():'';
-    const qrImg=shareUrl?await loadImg('/qr?u='+encodeURIComponent(shareUrl)+'&sz=8'):null;   // scannable report link (server-rendered)
-    const yieldTask=()=>new Promise(r=>setTimeout(r,0));
-    const W=1080,H=2400,P=64,IW=W-2*P;
-    const pX=P,pY=running?300:290,pW=IW,pH=470;
-    let estY=pY+pH+72+42+58+doms.length*47+20;
-    if(tops.length)estY+=44+tops.length*35+22;
-    estY+=18+74+44+30;
-    if(shareUrl)estY+=26+94+16;
-    if(qrImg)estY+=8+210+16+34+16;
-    const finalH=Math.min(H,Math.round(estY+P));
-    const cv=document.createElement('canvas');cv.width=W;cv.height=finalH;const c=cv.getContext('2d');
-    const rr=(x,y,w,h,r)=>{c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath();};
-    const fit=(t,wt,mx,mw)=>{let s=mx;c.font=wt+' '+s+'px '+F;while(s>14&&c.measureText(t).width>mw){s-=2;c.font=wt+' '+s+'px '+F;}return s;};
-    const trunc=(t,mw)=>{if(c.measureText(t).width<=mw)return t;let lo=4,hi=t.length;
-      while(lo<hi){const mid=(lo+hi+1)>>1;if(c.measureText(t.slice(0,mid)+'…').width<=mw)lo=mid;else hi=mid-1;}
-      return t.slice(0,lo)+'…';};
-    // the ramp is pinned to 1920, not H, so the extra headroom doesn't stretch the purple fade
-    const bg=c.createLinearGradient(0,0,0,1920);bg.addColorStop(0,'#191138');bg.addColorStop(.35,'#0f1020');bg.addColorStop(1,'#0f1020');c.fillStyle=bg;c.fillRect(0,0,W,finalH);
-    c.textAlign='center';c.fillStyle='#eef0ff';fit('Leak Scan Results','800',60,IW-(thumbs.length?300:0));c.fillText('Leak Scan Results',W/2,150);
-    c.fillStyle='#38d9c7';c.font='700 46px '+F;c.fillText(trunc('@'+handle,IW-(thumbs.length?260:0)),W/2,208);
-    // cute: a tilted "photo sticker" of a real leak thumbnail flanking each side of the title
-    if(thumbs.length){
-      const sticker=(im,cx,cy,sz,ang)=>{if(!im)return;c.save();c.translate(cx,cy);c.rotate(ang);
-        c.shadowColor='rgba(0,0,0,.45)';c.shadowBlur=14;c.shadowOffsetY=5;
-        c.fillStyle='#fff';rr(-sz/2-7,-sz/2-7,sz+14,sz+22,11);c.fill();c.shadowColor='transparent';
-        c.save();rr(-sz/2,-sz/2,sz,sz,7);c.clip();
-        const s=Math.max(sz/im.width,sz/im.height);c.drawImage(im,-im.width*s/2,-im.height*s/2,im.width*s,im.height*s);
-        c.restore();c.restore();};
-      sticker(thumbs[0],P+56,158,98,-0.13);
-      sticker(thumbs[thumbs.length>1?1:0],W-P-56,158,98,0.13);
+    const F="-apple-system,'Segoe UI',Roboto,Arial,sans-serif",M="ui-monospace,'SF Mono',Menlo,Consolas,'Roboto Mono',monospace",mn=Math.min,mx=Math.max,fn=(w,s,f)=>w+' '+s+'px '+(f||F);
+    const h=((_lastRep&&_lastRep.handle)||lastScan.handle||PREFIX||'creator').replace(/^@/,'').replace(/.*\//,'').replace(/^webscan_/,'');
+    const run=!fd&&(PHASE==='scanning'||(lastScan&&lastScan.running));
+    const n=(_lastRep&&_lastRep.total)||odo.s_total||0,st=(_lastRep&&_lastRep.domains&&_lastRep.domains.length)||odo.h_sites||0,md=(_lastRep&&_lastRep.direct_media)||odo.s_dm||0;
+    const q=(_lastRep&&_lastRep.quote)||mn(500,mx(250,Math.round(n*.13))),mo=(_lastRep&&_lastRep.monthly)||mn(250,mx(200,200+Math.round((q-250)/5)));
+    const l0=mn(150,mx(50,n*.008)),l1=mn(300,mx(120,n*.022)),doms=Object.entries(domCount).sort((a,b)=>b[1]-a[1]).slice(0,8);
+    const tops=topLinks(_byDom,_doms).slice(0,5).map(r=>r.url),th=(await Promise.all(cardThumbs(10).map(loadImg))).filter(Boolean);
+    const su=JOB?shareLink():'',qr=su?await loadImg('/qr?u='+encodeURIComponent(su)+'&sz=8'):null,yieldTask=()=>new Promise(r=>setTimeout(r,0));
+    const W=1080,P=64,IW=W-2*P,pY=run?300:290,pH=470,fH=mn(2400,Math.round(pY+pH+358+doms.length*47+(tops.length?66+tops.length*35:0)+(su?136:0)+(qr?284:0)+P));
+    const cv=ce('canvas');cv.width=W;cv.height=fH;const c=cv.getContext('2d');
+    const rr=(x,y,w,h0,r)=>{c.beginPath();c.roundRect?c.roundRect(x,y,w,h0,r):c.rect(x,y,w,h0);};
+    const bx=(x,y,w,h0,r,fl,sk)=>{rr(x,y,w,h0,r);if(fl){c.fillStyle=fl;c.fill();}if(sk){c.strokeStyle=sk;c.lineWidth=2;c.stroke();}};
+    const fit=(t,wt,sz,mw)=>{for(let s=sz;s>=14;s-=2){c.font=fn(wt,s);if(c.measureText(t).width<=mw)break;}};
+    const tr=(t,mw)=>{if(c.measureText(t).width<=mw)return t;let a=4,b=t.length;while(a<b){const m=(a+b+1)>>1;if(c.measureText(t.slice(0,m)+'…').width<=mw)a=m;else b=m-1;}return t.slice(0,a)+'…';};
+    const tx=(t,x,y,col,f,al)=>{if(al)c.textAlign=al;c.fillStyle=col;if(f)c.font=f;c.fillText(t,x,y);};
+    const bg=c.createLinearGradient(0,0,0,1920);bg.addColorStop(0,'#191138');bg.addColorStop(.35,'#0f1020');bg.addColorStop(1,'#0f1020');
+    c.fillStyle=bg;c.fillRect(0,0,W,fH);
+    fit('Leak Scan Results',800,60,IW-(th.length?300:0));tx('Leak Scan Results',W/2,150,'#eef0ff',0,'center');
+    c.font=fn(700,46);tx(tr('@'+h,IW-(th.length?260:0)),W/2,208,'#38d9c7');
+    if(th.length){
+      const sk=(im,cx,cy,sz,ag)=>{c.save();c.translate(cx,cy);c.rotate(ag);c.shadowColor='rgba(0,0,0,.45)';c.shadowBlur=14;c.shadowOffsetY=5;
+        bx(-sz/2-7,-sz/2-7,sz+14,sz+22,11,'#fff');c.shadowColor='transparent';c.save();rr(-sz/2,-sz/2,sz,sz,7);c.clip();
+        const s=mx(sz/im.width,sz/im.height);c.drawImage(im,-im.width*s/2,-im.height*s/2,im.width*s,im.height*s);c.restore();c.restore();};
+      sk(th[0],P+56,158,98,-.13);sk(th[th.length>1?1:0],W-P-56,158,98,.13);
     }
-    if(running){                                         // honest "not finished yet" stamp on the poster
-      c.font='800 26px '+F;const bt='⏳ SCAN IN PROGRESS — final count still rising';
-      const bw=Math.min(IW,c.measureText(bt).width+44),bx=(W-bw)/2,by=236,bh=44;
-      c.fillStyle='#3a2a12';rr(bx,by,bw,bh,bh/2);c.fill();c.strokeStyle='#7a5a1e';c.lineWidth=2;rr(bx,by,bw,bh,bh/2);c.stroke();
-      c.fillStyle='#f5b74e';c.textAlign='center';c.fillText(bt,W/2,by+30);
-    }
+    if(run){c.font=fn(800,26);const bt='⏳ SCAN IN PROGRESS — final count still rising',bw=mn(IW,c.measureText(bt).width+44);bx((W-bw)/2,236,bw,44,22,'#3a2a12','#7a5a1e');tx(bt,W/2,266,'#f5b74e',0,'center');}
     await yieldTask();
-    c.fillStyle='#0c0d1c';rr(pX,pY,pW,pH,22);c.fill();c.strokeStyle='#2c2e57';c.lineWidth=2;rr(pX,pY,pW,pH,22);c.stroke();
-    c.textAlign='left';const word='Google',cols=['#4285F4','#EA4335','#FBBC05','#4285F4','#34A853','#EA4335'];c.font='500 40px arial,sans-serif';let pen=pX+34;
-    for(let i=0;i<word.length;i++){c.fillStyle=cols[i];c.fillText(word[i],pen,pY+62);pen+=c.measureText(word[i]).width;}
-    const gc=5,gr=2,gap=14,tTop=pY+110,pad=34,tW=(pW-2*pad-(gc-1)*gap)/gc,tH=(pH-110-pad-(gr-1)*gap)/gr;let ti=0;
-    for(let r=0;r<gr;r++){
-      for(let col=0;col<gc;col++){const tx=pX+pad+col*(tW+gap),ty=tTop+r*(tH+gap);c.save();rr(tx,ty,tW,tH,12);c.clip();const im=thumbs[ti];
-        if(im){const s=Math.max(tW/im.width,tH/im.height),dw=im.width*s,dh=im.height*s;c.drawImage(im,tx+(tW-dw)/2,ty+(tH-dh)/2,dw,dh);}
-        else{const hue=(ti*43+275)%360;const g2=c.createLinearGradient(tx,ty,tx+tW,ty+tH);g2.addColorStop(0,'hsl('+hue+',46%,44%)');g2.addColorStop(1,'hsl('+((hue+40)%360)+',52%,24%)');c.fillStyle=g2;c.fillRect(tx,ty,tW,tH);c.textAlign='center';c.fillStyle='rgba(255,255,255,.85)';c.font='26px arial';c.fillText('🔒',tx+tW/2,ty+tH/2+9);c.textAlign='left';}
+    bx(P,pY,IW,pH,22,'#0c0d1c','#2c2e57');
+    c.textAlign='left';c.font='500 40px arial,sans-serif';let pen=P+34;
+    [...'Google'].forEach((ch,i)=>{tx(ch,pen,pY+62,['#4285F4','#EA4335','#FBBC05','#4285F4','#34A853','#EA4335'][i]);pen+=c.measureText(ch).width;});
+    const tW=(IW-124)/5,tH=(pH-158)/2;let ti=0;
+    for(let r=0;r<2;r++){
+      for(let cl=0;cl<5;cl++){const x0=P+34+cl*(tW+14),y0=pY+110+r*(tH+14),im=th[ti];c.save();rr(x0,y0,tW,tH,12);c.clip();
+        if(im){const s=mx(tW/im.width,tH/im.height),dw=im.width*s,dh=im.height*s;c.drawImage(im,x0+(tW-dw)/2,y0+(tH-dh)/2,dw,dh);}
+        else{const hu=(ti*43+275)%360,g2=c.createLinearGradient(x0,y0,x0+tW,y0+tH);g2.addColorStop(0,`hsl(${hu},46%,44%)`);g2.addColorStop(1,`hsl(${(hu+40)%360},52%,24%)`);c.fillStyle=g2;c.fillRect(x0,y0,tW,tH);tx('🔒',x0+tW/2,y0+tH/2+9,'rgba(255,255,255,.85)','26px arial','center');c.textAlign='left';}
         c.restore();ti++;}
       await yieldTask();
     }
-    let y=pY+pH+72;c.textAlign='left';c.fillStyle='#eef0ff';const hl=fmt(confirmed)+(running?' leaks so far across ':' confirmed leaks across ')+sites+' site'+(sites===1?'':'s');fit(hl,'800',46,IW);c.fillText(hl,P,y);y+=42;
-    c.fillStyle='#8ea0ff';c.font='400 28px '+F;c.fillText(fmt(mediaN)+' media files identified · takedown €'+fmt(quote)+' + €'+fmt(monthly)+'/mo',P,y);y+=58;
-    c.font='600 30px '+F;doms.forEach(([d,n])=>{c.textAlign='left';c.fillStyle='#dfe2ff';c.fillText('•  '+trunc(d,IW-260),P+4,y);c.textAlign='right';c.fillStyle='#f5b74e';c.fillText(fmt(n)+' URLs',W-P,y);y+=47;});y+=20;
-    if(tops.length){c.textAlign='center';c.fillStyle='#eef0ff';c.font='700 34px '+F;c.fillText('Top leaks:',W/2,y);y+=44;c.fillStyle='#8fb4ff';c.font='400 24px '+F;tops.forEach(u=>{c.fillText(trunc(u,IW),W/2,y);y+=35;});y+=22;}
-    c.textAlign='center';c.fillStyle='#ff6b6b';const loss='Loss: €'+lossLo.toFixed(1)+' – €'+lossHi.toFixed(1)+' per OnlyFans fan';fit(loss,'800',42,IW);y+=18;c.fillText(loss,W/2,y);y+=74;
-    const ig=igHandle();c.fillStyle='#38d9c7';const cta=ig?('DM @'+ig+' on Instagram to get them removed'):'DM us to get them removed';fit(cta,'800',34,IW);c.fillText(cta,W/2,y);y+=44;
-    c.fillStyle='#a3a7c9';c.font='400 24px '+F;c.fillText('Free scan & how to remove it yourself — or we do it for you.',W/2,y);y+=30;
-    if(shareUrl){y+=26;
-      c.font='600 28px '+MONO;const urlTxt=trunc(shareUrl,IW-48);
-      const boxW=Math.min(IW,c.measureText(urlTxt).width+56),boxX=(W-boxW)/2,boxH=94;
-      c.fillStyle='#141631';rr(boxX,y,boxW,boxH,16);c.fill();c.strokeStyle='#2c2e57';c.lineWidth=2;rr(boxX,y,boxW,boxH,16);c.stroke();
-      c.textAlign='center';c.fillStyle='#8ea0ff';c.font='700 22px '+F;c.fillText('Open the full live report',W/2,y+32);
-      c.fillStyle='#38d9c7';c.font='600 28px '+MONO;c.fillText(urlTxt,W/2,y+70);y+=boxH+16;}
-    if(qrImg){
-      const qs=210,qx=(W-qs)/2,qy=y+8,pad=16;
-      c.fillStyle='#ffffff';rr(qx-pad,qy-pad,qs+2*pad,qs+2*pad,20);c.fill();
-      c.drawImage(qrImg,qx,qy,qs,qs);
-      c.textAlign='center';c.fillStyle='#a3a7c9';c.font='600 22px '+F;c.fillText('📱 Scan to open the report',W/2,qy+qs+pad+34);
-      y=qy+qs+pad+34+16;}
+    let y=pY+pH+72;const hl=fmt(n)+(run?' leaks so far across ':' confirmed leaks across ')+st+' site'+(st===1?'':'s');
+    fit(hl,800,46,IW);tx(hl,P,y,'#eef0ff',0,'left');y+=42;
+    tx(fmt(md)+' media files identified · takedown €'+fmt(q)+' + €'+fmt(mo)+'/mo',P,y,'#8ea0ff',fn(400,28));y+=58;
+    c.font=fn(600,30);doms.forEach(([d,cnt])=>{tx('•  '+tr(d,IW-260),P+4,y,'#dfe2ff',0,'left');tx(fmt(cnt)+' URLs',W-P,y,'#f5b74e',0,'right');y+=47;});y+=20;
+    if(tops.length){tx('Top leaks:',W/2,y,'#eef0ff',fn(700,34),'center');y+=44;c.font=fn(400,24);tops.forEach(u=>{tx(tr(u,IW),W/2,y,'#8fb4ff');y+=35;});y+=22;}
+    const ls='Loss: €'+l0.toFixed(1)+' – €'+l1.toFixed(1)+' per OnlyFans fan';fit(ls,800,42,IW);y+=18;tx(ls,W/2,y,'#ff6b6b',0,'center');y+=74;
+    const igm=(DM.instagram||'').match(/instagram\.com\/([A-Za-z0-9_.]+)/i),ig=igm?igm[1]:(DM.instagram||'').replace(/^@/,'');
+    const cta=ig?'DM @'+ig+' on Instagram to get them removed':'DM us to get them removed';fit(cta,800,34,IW);tx(cta,W/2,y,'#38d9c7');y+=44;
+    tx('Free scan & how to remove it yourself — or we do it for you.',W/2,y,'#a3a7c9',fn(400,24));y+=30;
+    if(su){y+=26;c.font=fn(600,28,M);const ut=tr(su,IW-48),bw=mn(IW,c.measureText(ut).width+56);bx((W-bw)/2,y,bw,94,16,'#141631','#2c2e57');
+      tx('Open the full live report',W/2,y+32,'#8ea0ff',fn(700,22),'center');tx(ut,W/2,y+70,'#38d9c7',fn(600,28,M));y+=110;}
+    if(qr){const qs=210,qx=(W-qs)/2,qy=y+8;bx(qx-16,qy-16,qs+32,qs+32,20,'#fff');c.drawImage(qr,qx,qy,qs,qs);tx('📱 Scan to open the report',W/2,qy+qs+50,'#a3a7c9',fn(600,22),'center');}
     await yieldTask();
-    cv.toBlob(bl=>{if(!bl){toast('Card failed');return;}
-      const url=URL.createObjectURL(bl),name='leakscan-'+handle+(running?'-partial':'')+'.png';
-      if(opts&&opts.preview===true){showCardPop(url,name);return;}   // popup: show it, visitor hits Download
-      const a=document.createElement('a');a.href=url;a.download=name;
-      // the anchor MUST be in the document for .click() to trigger a download in Firefox (and some
-      // Chrome configs) — a detached anchor is silently ignored, which is why auto-save appeared to do nothing.
-      document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000);toast('Results card saved 📸');},'image/png');
+    cv.toBlob(bl=>{if(!bl)return toast('Card failed');
+      const url=URL.createObjectURL(bl),nm='leakscan-'+h+(run?'-partial':'')+'.png';
+      if(opts&&opts.preview===true)return showCardPop(url,nm);
+      const a=ce('a');a.href=url;a.download=nm;D.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000);toast('Results card saved 📸');},'image/png');
   }catch(e){toast('Card failed: '+(e.message||e));}
   btn.textContent=old;btn.disabled=false;
 }
+function showCardPop(url,nm){const im=$('cardimg'),a=$('carddl');a.href=url;a.download=nm;const o=()=>$('cardpop').classList.add('show');im.onload=o;im.src=url;if(im.complete&&im.naturalWidth)o();}
+/*@end:card*/
 
-/* Auto-download the "Leak Scan Results" card ONCE when a scan the visitor started in THIS
-   session finishes — mirrors public_app.py's maybeAutoSavePoster. Gated to the scan stream's
-   'end' event, so it fires for a scan you ran (fresh landing OR reconnected in-flight run) but
-   NEVER when merely opening a shared /s/<slug> report (that view doesn't reconnect the scan
-   stream). Deduped per slug + requires real hits so a re-render can't double-download. */
-let _cardAutoSaved='';
-function maybeAutoSaveCard(done){
-  const key=JOB||'x';
-  if(_cardAutoSaved===key)return;
-  if(!((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))return;   // nothing worth a poster
-  _cardAutoSaved=key;
-  buildCard({done:done===true});                                // scan-end auto-save → completion card
-}
-
-/* Same card, shown instead of saved: EVERY load of a finished report pops it up with a Download
-   button (the auto-save above already handed it to whoever ran the scan, so that view skips it). */
-function showCardPop(url,name){const im=$('cardimg'),a=$('carddl');a.href=url;a.download=name;
-  const open=()=>$('cardpop').classList.add('show');
-  im.onload=open;im.src=url;if(im.complete&&im.naturalWidth)open();}
-function hideCardPop(){$('cardpop').classList.remove('show');}
-let _cardPopped=false;
+/*@split:report*/
 function maybeShowCardPopup(rep){
-  if(_cardPopped||!rep||rep.phase==='scanning'||!(rep.total>0))return;
-  if(_cardAutoSaved===(JOB||'x'))return;                        // this visitor's own scan already saved it
+  if(_cardPopped||!rep||rep.phase==='scanning'||!(rep.total>0)||_cardAutoSaved===(JOB||'x'))return;
   _cardPopped=true;
-  setTimeout(()=>buildCard({preview:true,done:true}),1500);      // let the gallery thumbs land first
+  setTimeout(()=>_need('card',()=>buildCard({preview:true,done:true}),1),1500);
 }
+/*@end:report*/
 
-/* live feed */
+/*@split:scan*/
 function pushFeed(ev,flash){
   const feed=$('feed');const r=document.createElement('div');r.className='row'+(flash?' flash':'');
   const b=ev.bucket?`<span class="b ${ev.bucket}">${ev.bucket==='LIKELY'?'DMCA':'maybe'}</span>`:'';
   r.innerHTML=`<span class=ic>${icon(ev.kind)}</span><span class=d>${ev.domain}</span><span class=u>${shortUrl(ev.url)}</span>${b}`;
   feed.insertBefore(r,feed.firstChild);while(feed.children.length>60)feed.removeChild(feed.lastChild);
 }
+/*@end:scan*/
 
-/* live media wall — deduped crawl images, proxied + thumbnailed as they land */
-const wallSeen=new Set();
-const WALL_MAX=20;                                     // a tight rotating live strip — new tiles in, oldest drop out
-const WALL_DRIP=140;                                   // ms between wall tiles. Crawl media is proven reliable +
-                                                       // fast-loading (measured), so it streams as fast as CSE
-                                                       // instead of the old 500ms crawl (2/s) that left a ~600-item
-                                                       // backlog draining for minutes — the real "leaks appear late".
-function wallKey(u){try{const x=new URL(u);let p=(x.hostname+x.pathname).toLowerCase().replace(/\/+$/,'');
-  return p.replace(/-\d{2,4}x\d{2,4}(\.[a-z0-9]+)$/,'$1');   // collapse -100x100/-603x600 size variants → one
-  }catch(e){return (u||'').split('?')[0].toLowerCase()}}
-function wallCount(){const n=$('livewall').querySelectorAll('.wtile').length;$('wallcount').textContent=n+' shown';
-  const e=$('livewall').querySelector('.wallempty');if(n&&e)e.remove();}
-function trimWall(){const wall=$('livewall');while(wall.querySelectorAll('.wtile').length>WALL_MAX)wall.removeChild(wall.lastElementChild);}
-let _wallSlot=0;
+/*@split:report*/
+const wallSeen=new Set(),WALL_MAX=20,WALL_DRIP=140,_wallQ=[],CSE_DRIP=140,REPLAY_MEDIA_CAP=216;
+let _wallSlot=0,_wallPump=null,_replayDone=[],_replayNext=0;
+function wallKey(u){try{const x=new URL(u);return (x.hostname+x.pathname).toLowerCase().replace(/\/+$/,'').replace(/-\d{2,4}x\d{2,4}(\.[a-z0-9]+)$/,'$1');}catch(e){return (u||'').split('?')[0].toLowerCase();}}
+function wallCount(){const w=$('livewall'),n=w.querySelectorAll('.wtile').length;$('wallcount').textContent=n+' shown';const e=w.querySelector('.wallempty');if(n&&e)e.remove();}
+function trimWall(){const w=$('livewall');while(w.querySelectorAll('.wtile').length>WALL_MAX)w.removeChild(w.lastElementChild);}
 function addWallTile(t){
-  const wall=$('livewall');
-  const e=wall.querySelector('.wallempty');if(e)e.remove();
+  const w=$('livewall'),e=w.querySelector('.wallempty');if(e)e.remove();
   t.onclick=()=>t.classList.toggle('show');
-  const tiles=wall.querySelectorAll('.wtile');
-  if(tiles.length>=WALL_MAX){
-    // phone: the first 6 tiles fill the screen, so new ones land there and push the old one below the fold
-    const top=typeof matchMedia==='function'&&matchMedia('(max-width:720px)').matches?6:tiles.length,old=tiles[_wallSlot%top];
-    wall.replaceChild(t,old);
-    if(top<tiles.length)wall.replaceChild(old,tiles[top+_wallSlot%(tiles.length-top)]);
-    _wallSlot++;
-  }else{
-    wall.appendChild(t);
-  }
+  const ts=w.querySelectorAll('.wtile');
+  if(ts.length>=WALL_MAX){
+    const top=typeof matchMedia==='function'&&matchMedia('(max-width:720px)').matches?6:ts.length,old=ts[_wallSlot%top];
+    w.replaceChild(t,old);if(top<ts.length)w.replaceChild(old,ts[top+_wallSlot%(ts.length-top)]);_wallSlot++;
+  }else w.appendChild(t);
   wallCount();
 }
-/* caption host → clickable link to the ACTUAL page/file hosting the leak (url), not the domain root.
-   stopPropagation so the click opens the leak instead of toggling the tile's reveal; new tab,
-   noopener/nofollow (we don't vouch for these). Falls back to the domain root only if no url. */
-function hostLink(domain,url){const d=(domain||'').replace(/^www\./,'');const href=url||(d?'https://'+d:'');
-  if(!href)return '';const label=d||href;
-  return `<a class=hostln href="${href}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${label}</a>`;}
-/* PACED reveal — instead of flooding every image the instant it lands (one domain's dump filling
-   the whole wall), events are de-duped into a queue and drained at a steady rate, so the wall reads
-   as a calm live stream. Dedup is truly done first (here + server-side), then posted a few per second. */
-const _wallQ=[];let _wallPump=null;
-const CSE_DRIP=140;                                    // CSE base64 tiles stream in FAST (always decode)
 function pushWall(ev){
-  if((PHASE!=='scanning'&&!REPLAY)||!ev)return;        // stream images during a live scan OR a report-open replay
-  // Two tile sources: crawl media (ev.url → proxied through /media, may be hotlink-blocked) and CSE
-  // thumbnails (ev.imgsrc = a base64 data: URI that ALWAYS loads — real Google-indexed leak images).
-  if(!ev.imgsrc){if(!ev.url||ev.kind==='page'||ev.kind==='video')return;}   // videos/pages have no thumbnail
-  const k=ev.imgsrc?('cse:'+ev.imgsrc):wallKey(ev.url);         // dedup key per source (full data URI avoids JPEG header collisions)
-  if(wallSeen.has(k))return;wallSeen.add(k);
-  if(ev.imgsrc)_wallQ.unshift(ev);else _wallQ.push(ev);          // CSE (reliable) jumps ahead of crawl media
-  if(_wallQ.length>2000)_wallQ.length=2000;                      // bound the backlog (raised: don't drop eligible leaks)
+  if((PHASE!=='scanning'&&!REPLAY)||!ev)return;
+  if(!ev.imgsrc&&(!ev.url||ev.kind==='page'||ev.kind==='video'))return;
+  const k=ev.imgsrc?'cse:'+ev.imgsrc:wallKey(ev.url);if(wallSeen.has(k))return;wallSeen.add(k);
+  if(ev.imgsrc)_wallQ.unshift(ev);else _wallQ.push(ev);
+  if(_wallQ.length>2000)_wallQ.length=2000;
   pumpWall();
 }
 function buildWallTile(ev,im){
-  const t=document.createElement('div');t.className='wtile';
-  im.className='wimg';
-  const url=ev.url||'';
-  if(url){const a=document.createElement('a');a.className='wlink';a.href=url;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}
-  else t.appendChild(im);
-  const stamp=ev.imgsrc?'CSE':'LEAK';
-  t.insertAdjacentHTML('beforeend',
-    `<div class=stamp>${stamp}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||(ev.domain||'')}</span></div>`);
-  t.onclick=()=>t.classList.toggle('show');
-  return t;
+  const t=ce('div');t.className='wtile';im.className='wimg';
+  if(ev.url){const a=ce('a');a.className='wlink';a.href=ev.url;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}else t.appendChild(im);
+  t.insertAdjacentHTML('beforeend',`<div class=stamp>${ev.imgsrc?'CSE':'LEAK'}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||(ev.domain||'')}</span></div>`);
+  t.onclick=()=>t.classList.toggle('show');return t;
 }
-function addWallImg(ev,im){                             // build + place a wall tile around a loaded <img>
-  addWallTile(buildWallTile(ev,im));
-  feedSiteShot({src:(im.getAttribute('src')||''),host:ev.domain||'',page:ev.url||''});
-  scheduleSiteShot();
-}
-// Self-rescheduling pump (setTimeout, not setInterval): a single stalled tick can never kill the
-// stream permanently — any pushWall/seedWallFromCSE re-kicks it. CSE tiles drip FAST (140ms, they
-// always render); crawl media at the calm 500ms beat.
-// Finished-report replay downloads 216 images (18 panels × 12) plus what a site still needs for its own
-// panel; the rest of the queue re-shows loaded ones, so the wall keeps moving without new requests.
-const REPLAY_MEDIA_CAP=216;
-let _replayDone=[],_replayNext=0;
+function addWallImg(ev,im){addWallTile(buildWallTile(ev,im));feedSiteShot({src:im.getAttribute('src')||'',host:ev.domain||'',page:ev.url||''});scheduleSiteShot();}
 function replayWants(ev){
   if(_replayDone.length<REPLAY_MEDIA_CAP)return true;
-  const p=[...$('siteshotgrids').querySelectorAll('.gspanel:not(.cseshot)')],h=(ev.domain||'').replace(/^www\./,'');
+  const p=[...$('siteshotgrids').querySelectorAll('.gspanel:not(.cseshot)')],h=nw(ev.domain);
   return p.length<SS_MAXPANELS&&!p.some(x=>x.getAttribute('data-host')===h)&&_replayDone.filter(d=>d.ev.domain===ev.domain).length<SS_PER;
 }
 function pumpWall(){
-  if(_wallPump||(PHASE!=='scanning'&&!REPLAY)||!_wallQ.length)return;
-  if(PHASE!=='scanning'&&document.hidden)return;
+  const off=()=>((PHASE!=='scanning'&&!REPLAY)||!_wallQ.length||(PHASE!=='scanning'&&D.hidden));
+  if(_wallPump||off())return;
   _wallPump=setTimeout(function step(){
-    _wallPump=null;
-    if((PHASE!=='scanning'&&!REPLAY)||!_wallQ.length)return;
-    if(PHASE!=='scanning'&&document.hidden)return;
-    const ev=_wallQ.shift();
-    let delay=WALL_DRIP;
-    if(ev.imgsrc){
-      // CSE base64 data: URI — ALWAYS decodes, so add the tile DIRECTLY (same as the report's evidence
-      // <img>s). The old new-Image()/onload preload silently dropped these → wall stuck on 'warming up'.
-      const im=document.createElement('img');im.decoding='async';im.src=ev.imgsrc;addWallImg(ev,im);
-      delay=CSE_DRIP;
-    }else if(PHASE!=='scanning'&&!replayWants(ev)){
-      const d=_replayDone[_replayNext++%_replayDone.length];addWallTile(buildWallTile(d.ev,d.im));
-    }else{
-      // crawl media: PRELOAD via /media and add ONLY once it truly loads, so hotlink-blocked hosts
-      // (thothd) never leave a black tile.
-      const im=new Image();im.decoding='async';
+    _wallPump=null;if(off())return;
+    const ev=_wallQ.shift();let delay=WALL_DRIP;
+    if(ev.imgsrc){const im=ce('img');im.decoding='async';im.src=ev.imgsrc;addWallImg(ev,im);delay=CSE_DRIP;}
+    else if(PHASE!=='scanning'&&!replayWants(ev)){const d=_replayDone[_replayNext++%_replayDone.length];addWallTile(buildWallTile(d.ev,d.im));}
+    else{const im=new Image();im.decoding='async';
       im.onload=()=>{if(PHASE==='scanning'||REPLAY){if(PHASE!=='scanning')_replayDone.push({ev,im});addWallImg(ev,im);}};
-      im.onerror=()=>{wallSeen.delete(wallKey(ev.url));};
-      im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;
-    }
-    // Adaptive drain: when a burst has piled up (a wave just dumped its media), surface it FAST so the
-    // wall catches up in seconds instead of trickling for minutes; fall back to the calm beat once drained.
+      im.onerror=()=>{wallSeen.delete(wallKey(ev.url));};im.src=`/media?u=${encodeURIComponent(ev.url)}&w=360`;}
     if(_wallQ.length>40)delay=Math.min(delay,45);
     _wallPump=setTimeout(step,delay);
   },0);
 }
-if(typeof document!=='undefined'&&document.addEventListener)document.addEventListener('visibilitychange',()=>{if(!document.hidden)pumpWall();});
-/* Seed the live wall from the CSE Google-Images thumbnails — REAL, Google-indexed leak images as
-   base64 data: URIs that load instantly and can't be hotlink-blocked. This is the RELIABLE wall
-   source: raw crawl media is flaky (the real leaks like thothd are hotlink-blocked, only junk-host
-   chrome happens to load), so without this the wall can sit on 'warming up' for the whole scan. */
+if(typeof D!=='undefined'&&D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden)pumpWall();});
 function seedWallFromCSE(){
   if(PHASE!=='scanning'&&!REPLAY)return;
-  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{
-    if(m&&m.src)pushWall({domain:(m.host||'').replace(/^www\./,''),url:m.host?('https://'+m.host):'',imgsrc:m.src,kind:'image'});
-  });
-  pumpWall();                                          // resurrect the pump if a stalled tick had killed it
+  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m&&m.src)pushWall({domain:nw(m.host),url:m.host?'https://'+m.host:'',imgsrc:m.src,kind:'image'});});
+  pumpWall();
 }
 
 /* ── REPLAY on report-open ──────────────────────────────────────────────────
@@ -4824,253 +4858,115 @@ function seedWallFromCSE(){
    pool from the report's OWN data (every per-domain leak image URL + the CSE Google-Images thumbs +
    the vetted gallery) and stream it back through the normal wall pipeline, so opening a report shows
    the leaks flooding in ("brrr") AND fills every generated panel exactly like a live run. */
-let _replayMedia=null,_replayKey='',_replayFetching=false;
+let _replayMedia=null,_replayKey='',_replayFetching=false,_replayed='',_wallSeeded='';
 function ensureReplayMedia(){
-  if(PHASE!=='done'||document.body.classList.contains('scandone'))return;
-  const key=JOB||PREFIX||'x';
-  if(_replayKey===key||_replayFetching)return;
-  if(!(_lastRep&&_lastRep.total>0))return;
-  _replayFetching=true;
-  fetch(api('/api/replay-media')).then(r=>{
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    return r.json();
-  }).then(j=>{
-    _replayFetching=false;
-    _replayMedia=Array.isArray(j&&j.images)?j.images:null;
-    _replayKey=key;
-    maybeReplay();
-  }).catch(()=>{
-    _replayFetching=false;
-    _replayMedia=null;
-    _replayKey=key;
-    maybeReplay();
-  });
+  if(PHASE!=='done'||D.body.classList.contains('scandone'))return;
+  const k=JOB||PREFIX||'x';if(_replayKey===k||_replayFetching||!(_lastRep&&_lastRep.total>0))return;
+  _replayFetching=1;
+  fetch(api('/api/replay-media')).then(r=>{if(!r.ok)throw 0;return r.json();})
+    .then(j=>{_replayFetching=0;_replayMedia=Array.isArray(j&&j.images)?j.images:null;_replayKey=k;maybeReplay();})
+    .catch(()=>{_replayFetching=0;_replayMedia=null;_replayKey=k;maybeReplay();});
 }
-function replayPool(){
-  const out=[],seen=new Set();
-  // CSE Google-Images thumbnails first — base64 data: URIs that always decode
-  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m&&m.src&&!seen.has(m.src)){seen.add(m.src);
-    out.push({domain:(m.host||'').replace(/^www\./,''),url:m.host?('https://'+m.host):'',imgsrc:m.src,kind:'image'});}});
-  // every per-domain leak IMAGE url from the report (fetched via /api/replay-media; fallback to _byDom)
-  if(Array.isArray(_replayMedia)){
-    _replayMedia.forEach(it=>{const dom=it&&it[0],u=it&&it[1];
-      if(u&&!seen.has(u)){seen.add(u);out.push({domain:(dom||'').replace(/^www\./,''),url:u,kind:'image'});}});
-  }else{
-    Object.keys(_byDom||{}).forEach(dom=>{(_byDom[dom]||[]).forEach(r=>{
-      if(r&&r.url&&!seen.has(r.url)&&(r.kind==='image'||/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(r.url))){
-        seen.add(r.url);out.push({domain:(dom||'').replace(/^www\./,''),url:r.url,kind:'image'});}});});
-  }
-  // vetted gallery images last — same-origin /asset URLs at unified width 520
-  ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,520):'';
-    if(s&&!seen.has(s)){seen.add(s);out.push({domain:(g.domain||'').replace(/^www\./,''),url:g.domain?('https://'+g.domain):'',imgsrc:s,kind:'image'});}});
+function _relTiles(seen){
+  const out=[];
+  ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m&&m.src&&!seen.has(m.src)){seen.add(m.src);out.push({domain:nw(m.host),url:m.host?'https://'+m.host:'',imgsrc:m.src,kind:'image'});}});
+  ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,520):'';if(s&&!seen.has(s)){seen.add(s);out.push({domain:nw(g.domain),url:g.domain?'https://'+g.domain:'',imgsrc:s,kind:'image'});}});
   return out;
 }
-let _replayed='',_wallSeeded='';
+function replayPool(){
+  const seen=new Set(),rel=_relTiles(seen),out=rel.filter(x=>x.imgsrc.startsWith('data:')),gal=rel.filter(x=>!x.imgsrc.startsWith('data:'));
+  if(Array.isArray(_replayMedia)){
+    _replayMedia.forEach(it=>{const d=it&&it[0],u=it&&it[1];if(u&&!seen.has(u)){seen.add(u);out.push({domain:nw(d),url:u,kind:'image'});}});
+  }else{
+    Object.keys(_byDom||{}).forEach(d=>{(_byDom[d]||[]).forEach(r=>{
+      if(r&&r.url&&!seen.has(r.url)&&(r.kind==='image'||/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(r.url))){seen.add(r.url);out.push({domain:nw(d),url:r.url,kind:'image'});}});});
+  }
+  return out.concat(gal);
+}
 function maybeReplay(){
-  if(PHASE!=='done')return;                            // only a finished report, never mid-scan
-  if(document.body.classList.contains('scandone'))return;  // a scan we just ran already streamed live
-  const key=JOB||PREFIX||'x';
-  if(_replayed===key)return;
-  if(!_assetsReady)return;                             // wait for initial assets event before starting replay
-  const w=$('livewall');
-  // Stage 1: render the first WALL_MAX reliable tiles immediately in one fragment (no RTT wait)
-  if(_wallSeeded!==key){
-    const rel=[];
-    const seenR=new Set();
-    ((_lastAssets&&_lastAssets.gimages)||[]).forEach(m=>{if(m&&m.src&&!seenR.has(m.src)){seenR.add(m.src);
-      rel.push({domain:(m.host||'').replace(/^www\./,''),url:m.host?('https://'+m.host):'',imgsrc:m.src,kind:'image'});}});
-    ((_lastAssets&&_lastAssets.gallery)||[]).forEach(g=>{const s=g.src?asset(g.src,520):'';
-      if(s&&!seenR.has(s)){seenR.add(s);rel.push({domain:(g.domain||'').replace(/^www\./,''),url:g.domain?('https://'+g.domain):'',imgsrc:s,kind:'image'});}});
+  if(PHASE!=='done'||D.body.classList.contains('scandone')||!_assetsReady)return;
+  const k=JOB||PREFIX||'x';if(_replayed===k)return;
+  const w=$('livewall'),sub=$('wallsub');
+  if(_wallSeeded!==k){
+    const rel=_relTiles(new Set());
     if(rel.length&&w){
-      _wallSeeded=key;REPLAY=true;
-      document.body.classList.add('replaying');
-      const sub=$('wallsub');if(sub)sub.textContent='— replaying this scan';
-      const frag=document.createDocumentFragment?document.createDocumentFragment():null;
-      let added=0;
+      _wallSeeded=k;REPLAY=true;D.body.classList.add('replaying');if(sub)sub.textContent='— replaying this scan';
+      const frag=D.createDocumentFragment();let n=0;
       for(const ev of rel){
-        if(added>=WALL_MAX)break;
-        const k='cse:'+ev.imgsrc;
-        if(wallSeen.has(k))continue;wallSeen.add(k);
-        const im=document.createElement('img');im.decoding='async';im.src=ev.imgsrc;
-        const t=buildWallTile(ev,im);
-        if(frag)frag.appendChild(t);else w.appendChild(t);
-        feedSiteShot({src:ev.imgsrc,host:ev.domain||'',page:ev.url||''});
-        added++;
+        if(n>=WALL_MAX)break;const dk='cse:'+ev.imgsrc;if(wallSeen.has(dk))continue;wallSeen.add(dk);
+        const im=ce('img');im.decoding='async';im.src=ev.imgsrc;frag.appendChild(buildWallTile(ev,im));
+        feedSiteShot({src:ev.imgsrc,host:ev.domain||'',page:ev.url||''});n++;
       }
-      if(frag&&frag.childNodes.length)w.appendChild(frag);
-      trimWall();wallCount();
+      if(frag.childNodes.length)w.appendChild(frag);trimWall();wallCount();
     }
   }
-  // Stage 2: once /api/replay-media has arrived, queue the full pool (remaining reliable + up to 2,000 crawled images)
-  if(_replayKey!==key){ensureReplayMedia();return;}
-  const pool=replayPool();
-  if(!pool.length)return;
-  _replayed=key;REPLAY=true;
-  document.body.classList.add('replaying');
-  const sub=$('wallsub');if(sub)sub.textContent='— replaying this scan';
-  if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){
-    const d=document.createElement('div');d.className='wallempty';
-    d.textContent='◗ replaying — the leaks this scan found, streaming back in…';w.appendChild(d);}
-  pool.forEach(pushWall);
-  pumpWall();
+  if(_replayKey!==k){ensureReplayMedia();return;}
+  const pool=replayPool();if(!pool.length)return;
+  _replayed=k;REPLAY=true;D.body.classList.add('replaying');if(sub)sub.textContent='— replaying this scan';
+  if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){const d=ce('div');d.className='wallempty';d.textContent='◗ replaying — the leaks this scan found, streaming back in…';w.appendChild(d);}
+  pool.forEach(pushWall);pumpWall();
 }
 
-let lastPulse=0,repPages=0,_byDom={},_doms=[],_lastRep=null;
+let lastPulse=0;
 function renderChips(rep){
-  // Rebuild the hero username chips from the report's alias list. Called on EVERY report update
-  // (SSE snapshot, batch, and the 5s poll) so the chips grow to the full harvested set instead of
-  // being frozen at whatever the first render saw (often just the handle).
-  const el=$('chips'); if(!el)return;
-  const al=(rep&&rep.aliases)||[];
-  if(el.childElementCount===al.length&&el.dataset.k===al.join('|'))return;   // no change → skip
-  el.innerHTML='';el.dataset.k=al.join('|');
-  al.forEach(a=>{const c=document.createElement('span');c.className='chip2';c.textContent=a;el.appendChild(c)});
+  const el=$('chips');if(!el)return;const al=(rep&&rep.aliases)||[],k=al.join('|');
+  if(el.childElementCount===al.length&&el.dataset.k===k)return;
+  el.innerHTML='';el.dataset.k=k;al.forEach(a=>{const c=ce('span');c.className='chip2';c.textContent=a;el.appendChild(c);});
 }
 function applyReport(rep,byDomain){
-  const prevPhase=_lastRep?_lastRep.phase:'';
-  const prevTotal=_lastRep?_lastRep.total:-1;
-  const phaseChanged=Boolean(prevPhase&&prevPhase!==rep.phase);
-  const repChanged=Boolean(_lastRep&&(prevPhase!==rep.phase||prevTotal!==rep.total));
+  const pp=_lastRep?_lastRep.phase:'',pt=_lastRep?_lastRep.total:-1,pc=Boolean(pp&&pp!==rep.phase),rc=Boolean(_lastRep&&(pc||pt!==rep.total));
   _lastRep=rep;
-  if(repChanged){const w=$('groups');if(w)[...w.children].forEach(c=>{if(c.dataset){c.dataset.loaded='';c._inv=true;}});}
+  if(rc){const w=$('groups');if(w)[...w.children].forEach(c=>{if(c.dataset){c.dataset.loaded='';c._inv=true;}});}
   renderChips(rep);
   domCount={};rep.domains.forEach(d=>domCount[d.domain]=d.n);
-  repPages=rep.pages||0;                              // kept for the chat context (no Pages card now)
+  repPages=rep.pages||0;
   Object.keys(_byDom).forEach(k=>{if(domCount[k]==null)delete _byDom[k];});
-  if(byDomain){
-    Object.keys(byDomain).forEach(k=>{
-      if(domCount[k]==null)return;
-      const inc=byDomain[k]||[],cur=_byDom[k];
-      if(!cur||phaseChanged||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;
-    });
-  }_doms=rep.domains;      // merge without truncating fuller domain lists, while honoring shrink/removal/phase change
-  const instant=rep.phase!=='scanning'&&!odo.s_total;
-  setNum('h_leaks',rep.total,instant);setNum('h_sites',rep.domains.length,instant);
-  setNum('s_total',rep.total,instant);setNum('s_likely',rep.likely,instant);setNum('s_sites',rep.domains.length,instant);
-  setNum('s_dm',rep.direct_media,instant);
-  // takedown quote — the €250–€500 (capped) price_for(confirmed) figure the make_report/public_app report shows
-  const quote=rep.quote||0, monthly=rep.monthly||0;
-  $('s_quote').textContent='€'+fmt(quote);
-  $('band_price').style.width=Math.max(3,Math.min(100,Math.round(100*(quote-250)/250)))+'%';
-  if($('s_monthly'))$('s_monthly').textContent = monthly ? ('one-time · + €'+fmt(monthly)+'/mo optional ongoing protection') : 'one-time · optional ongoing protection';
-  $('s_sites_s').textContent=rep.domains.length+' domains';
-  // honest split under the big headline: how much is media files vs the index/gallery pages hosting them
-  const _media=rep.direct_media||0,_pages=Math.max(0,(rep.total||0)-_media);
-  $('band_total').style.width=(rep.total?Math.round(_media/rep.total*100):0)+'%';
-  $('band_totaltx').textContent=fmt(_media)+' media · '+fmt(_pages)+' pages';
-  $('linkpill').textContent=fmt(rep.total)+' links';$('dompill').textContent=rep.domains.length+' domains';
+  if(byDomain)Object.keys(byDomain).forEach(k=>{if(domCount[k]==null)return;const inc=byDomain[k]||[],cur=_byDom[k];
+    if(!cur||pc||inc.length>=cur.length||inc.length>=domCount[k]||cur.length>domCount[k])_byDom[k]=inc;});
+  _doms=rep.domains;
+  const inst=rep.phase!=='scanning'&&!odo.s_total,nd=rep.domains.length,q=rep.quote||0,mo=rep.monthly||0,md=rep.direct_media||0,pg=Math.max(0,(rep.total||0)-md),sc=rep.phase==='scanning';
+  [['h_leaks',rep.total],['h_sites',nd],['s_total',rep.total],['s_likely',rep.likely],['s_sites',nd],['s_dm',md]].forEach(([k,v])=>setNum(k,v,inst));
+  $('s_quote').textContent='€'+fmt(q);
+  $('band_price').style.width=Math.max(3,Math.min(100,Math.round(100*(q-250)/250)))+'%';
+  if($('s_monthly'))$('s_monthly').textContent=mo?('one-time · + €'+fmt(mo)+'/mo optional ongoing protection'):'one-time · optional ongoing protection';
+  $('s_sites_s').textContent=nd+' domains';
+  $('band_total').style.width=(rep.total?Math.round(md/rep.total*100):0)+'%';
+  $('band_totaltx').textContent=fmt(md)+' media · '+fmt(pg)+' pages';
+  $('linkpill').textContent=fmt(rep.total)+' links';$('dompill').textContent=nd+' domains';
   $('linkcount').textContent=rep.total?('— '+fmt(rep.total)):'';
-  const scanning=rep.phase==='scanning';
-  $('subline').textContent = rep.total
-    ? "Real-time map of everywhere this creator's content has been reposted — grouped links, screenshots, and Google hits."
-    : (scanning ? "Scanning… results are filling in live below." : "No scan yet — enter a handle below and hit Start.");
-  $('feed').hidden=!scanning;
+  $('subline').textContent=rep.total?"Real-time map of everywhere this creator's content has been reposted — grouped links, screenshots, and Google hits.":(sc?"Scanning… results are filling in live below.":"No scan yet — enter a handle below and hit Start.");
+  $('feed').hidden=!sc;
   renderBars(rep.domains);
   if(byDomain){renderGroups(_byDom,rep.domains);renderTop(_byDom,rep.domains);}
   renderMega(rep.mega);
-  renderGoogle();                                     // de-duped leak-image evidence (fed by _byDom)
-  renderLiveSiteTiles();                              // per-domain Site-screenshot tiles fill MID-SCAN
+  if(typeof renderLiveSiteTiles==='function')renderLiveSiteTiles();
   setTimeout(()=>{renderGoogleDeep();renderGoogleAlso(rep);},0);
-  checkMile(rep.total);
+  if(typeof checkMile==='function')checkMile(rep.total);
   if(rep.total>lastPulse){lastPulse=rep.total;const st=$('s_total').closest('.stat');if(st){st.classList.remove('pulse');requestAnimationFrame(()=>st.classList.add('pulse'));}}
-  maybeShowCardPopup(rep);                            // finished report → pop the results card once
+  maybeShowCardPopup(rep);
 }
 function setStatus(s){
-  const scanning=s.scan&&s.scan.running;
-  const total=(s.report&&s.report.total)||0;
-  setPhase(scanning?'scanning':(total>0?'done':'idle'));
-  if(s.scan){lastScan.running=!!s.scan.running;lastScan.handle=s.scan.handle||lastScan.handle;
-    lastScan.status=s.scan.status||'';renderCmd(s.scan);   // keep the copyable full-run command shown
-    if(Array.isArray(s.scan.prog)&&s.scan.prog.length===2&&s.scan.prog[1]>0){
-      lastScan.progress=s.scan.prog[0]+' of '+s.scan.prog[1]+' known leak sites crawled';
-    }else{const ls=s.scan.lines||[];
-      for(let i=ls.length-1;i>=0;i--){const m=String(ls[i]).match(/\[(\d+)\s*\/\s*(\d+)\]/);
-        if(m){lastScan.progress=m[1]+' of '+m[2]+' known leak sites crawled';break;}}}}
-  // live crawl-progress bar — segmented into the 8 pipeline steps. The furthest step reached is
-  // read from the "=== [id] title ===" markers; completed steps light up in the accent gradient,
-  // the ACTIVE step fills amber with its own sub-progress (e.g. "136 / 187 sites" during the crawl).
-  const pw=$('progwrap'),ps=$('progsteps'),pt=$('progtx');
-  const STEPS8=[
-    {label:'Presence scan',   ids:['scan']},
-    {label:'Google & CSE',    ids:['cse','gshots','gcapture','images']},
-    {label:'Seed frontier',   ids:['seed','seedurl']},
-    {label:'Deep crawl',      ids:['crawl']},
-    {label:'Clean & dedupe',  ids:['clean']},
-    {label:'Triage',          ids:['triage']},
-    {label:'Gallery',         ids:['gallery']},
-    {label:'Export & report', ids:['export','report']}];
-  if(pw&&ps){
-    if(!ps.childElementCount){                       // build the 8 segments once
-      STEPS8.forEach((s2,i)=>{const seg=document.createElement('div');seg.className='seg';
-        seg.title=(i+1)+' · '+s2.label;seg.innerHTML='<span class=fill></span>';ps.appendChild(seg);});
-    }
-    const segs=ps.children;
-    if(scanning){
-      pw.hidden=false;
-      const ls2=(s.scan&&s.scan.lines)||[];
-      const idx={};STEPS8.forEach((s2,i)=>s2.ids.forEach(id=>{idx[id]=i;}));
-      // furthest step reached = highest-index step marker seen so far (monotonic, no flicker)
-      let ci=(s.scan&&typeof s.scan.step_idx==='number')?s.scan.step_idx:-1;
-      if(ci<0){for(const ln of ls2){const m=String(ln).match(/\[([a-z]+)\]/);if(m&&idx[m[1]]!=null&&idx[m[1]]>ci)ci=idx[m[1]];}}
-      if(ci<0)ci=0;
-      // deep-crawl sub-progress = last "[N / M] known leak sites crawled" console line
-      let cur=0,tot=0;
-      if(s.scan&&Array.isArray(s.scan.prog)&&s.scan.prog.length===2){cur=+s.scan.prog[0]||0;tot=+s.scan.prog[1]||0;}
-      else{for(let i=ls2.length-1;i>=0;i--){const m=String(ls2[i]).match(/\[(\d+)\s*\/\s*(\d+)\]/);if(m){cur=+m[1];tot=+m[2];break;}}}
-      const isCrawl=ci===3&&tot>0;
-      const frac=isCrawl?Math.min(1,cur/tot):0;
-      for(let i=0;i<segs.length;i++){
-        const seg=segs[i],fill=seg.querySelector('.fill');
-        seg.classList.toggle('done',i<ci);
-        seg.classList.toggle('active',i===ci);
-        if(i<ci){seg.classList.remove('indet');fill.style.width='';}
-        else if(i===ci){
-          if(isCrawl){seg.classList.remove('indet');fill.style.width=Math.round(frac*100)+'%';}
-          else{seg.classList.add('indet');fill.style.width='';}
-        }else{seg.classList.remove('indet');fill.style.width='0';}
-      }
-      pt.textContent=(ci+1)+'/8 · '+STEPS8[ci].label+(isCrawl?' · '+cur+' / '+tot+' sites':'');
-    }else{
-      pw.hidden=true;
-      for(let i=0;i<segs.length;i++){segs[i].className='seg';segs[i].querySelector('.fill').style.width='0';}
-    }
-  }
-  refreshAssetsIfGrew(s.asset_counts);            // pull new screenshots/CSE as the catalog grows
+  const sc=s.scan&&s.scan.running,tot=(s.report&&s.report.total)||0;
+  setPhase(sc?'scanning':(tot>0?'done':'idle'));
+  if(s.scan){lastScan.running=!!s.scan.running;lastScan.handle=s.scan.handle||lastScan.handle;lastScan.status=s.scan.status||'';
+    if(typeof renderCmd==='function')renderCmd(s.scan);
+    if(Array.isArray(s.scan.prog)&&s.scan.prog[1]>0)lastScan.progress=s.scan.prog[0]+' of '+s.scan.prog[1]+' known leak sites crawled';}
+  if(typeof _updProg==='function')_updProg(s,sc);else if($('progwrap'))$('progwrap').hidden=true;
+  refreshAssetsIfGrew(s.asset_counts);
   $('statusbadge').textContent='● '+(s.status||s.mode);
-  $('live').classList.toggle('scanning',!!scanning);
-  $('livetx').textContent=scanning?'⟳ SCANNING':(s.mode==='report'?'LIVE REPORT':(s.done?'DONE':'LIVE'));
+  $('live').classList.toggle('scanning',!!sc);
+  $('livetx').textContent=sc?'⟳ SCANNING':(s.mode==='report'?'LIVE REPORT':(s.done?'DONE':'LIVE'));
   $('foot').textContent=`source: ${s.source||'—'} · mode: ${s.mode} · ${(s.asset_counts?s.asset_counts.gallery:0)} screenshots · ${(s.asset_counts?s.asset_counts.cse:0)} CSE · seq ${fmt(s.seq)}`;
 }
+/*@end:report*/
 
-/* ---- phase layout · DM · copy-all · chat · new deep scan ---- */
-let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false;
-const lastScan={running:false,handle:'',status:'',progress:''};
-function setPhase(p){if(p===PHASE)return;PHASE=p;
-  document.body.classList.remove('phase-idle','phase-scanning','phase-done');
-  document.body.classList.add('phase-'+p);
-  if(p!=='done')document.body.classList.remove('scanopen');
-  if(p==='scanning'){const w=$('livewall');
-    if(w&&!w.querySelector('.wtile')&&!w.querySelector('.wallempty')){
-      const d=document.createElement('div');d.className='wallempty';
-      d.textContent='◗ warming up — images appear here as the crawler pulls them…';w.appendChild(d);}}
-}
-function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>t.classList.remove('show'),2600)}
-function renderDM(dm){
-  const row=$('dmrow');row.innerHTML='';
-  [['instagram','ig','Instagram','📸'],['whatsapp','wa','WhatsApp','💬'],['telegram','tg','Telegram','✈']]
-    .forEach(([k,cls,label,ic])=>{if(dm[k]){const a=document.createElement('a');a.className='dm '+cls;a.href=dm[k];a.target='_blank';a.rel='noopener';a.textContent=ic+' '+label;row.appendChild(a)}});
-}
+/*@split:actions*/
 async function copyLinks(bucket){
   try{const r=await fetch(api('/api/links',bucket?{bucket}:null));const t=await r.text();
     await navigator.clipboard.writeText(t);toast('Copied '+t.split('\n').filter(Boolean).length.toLocaleString()+' links');return t;
   }catch(e){toast('Copy blocked — use Download .txt');return ''}
 }
-$('copyall').onclick=()=>copyLinks('');
-$('cardbtn').onclick=buildCard;
-$('cardclose').onclick=hideCardPop;
-$('cardpop').onclick=e=>{if(e.target===$('cardpop'))hideCardPop()};      // click the backdrop to dismiss
-document.addEventListener('keydown',e=>{if(e.key==='Escape')hideCardPop()});
-$('mailbtn').onclick=async()=>{
+async function sendMailLinks(){
   const to=$('mailto').value.trim();
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)){$('mailmsg').textContent='enter a valid email';return}
   $('mailmsg').textContent='sending…';$('mailbtn').disabled=true;
@@ -5081,46 +4977,26 @@ $('mailbtn').onclick=async()=>{
     else{$('mailmsg').textContent='✗ '+(j.error||'failed')}
   }catch(e){$('mailmsg').textContent='✗ failed'}
   $('mailbtn').disabled=false;
-};
-/* ── Copy report link (share) + collected-links export + full-run command box ── */
-function showShare(){if(JOB)$('sharebtn').hidden=false;}
-$('sharebtn').onclick=async()=>{if(!JOB)return;const url=shareLink();
-  toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);};
-let _exportWired=false;
-function wireExport(){                                  // (re)point the download hrefs at the current job
-  $('exportdl').href=api('/api/links',{fmt:'download'});
-  $('exportdiff').href=api('/api/links',{fmt:'download',diff:'1'});
-  if($('dlall'))$('dlall').href=api('/api/links',{fmt:'download'});
-  if($('dldiff'))$('dldiff').href=api('/api/links',{fmt:'download',diff:'1'});
-  if(_exportWired)return;_exportWired=true;
-  $('exportload').onclick=loadExport;
-  $('exportcopy').onclick=async()=>{let t=$('exportbox').value;if(!t)t=await loadExport();
-    if(t){try{await navigator.clipboard.writeText(t);toast('Copied the full collected-links list');}
-      catch(e){toast('Copy blocked — use Download');}}};
 }
 async function loadExport(){const b=$('exportload');b.disabled=true;b.textContent='loading…';let t='';
   try{t=await (await fetch(api('/api/links'))).text();$('exportbox').value=t;
     const n=t.split('\n').filter(x=>x&&!x.startsWith('#')).length;$('exportpill').textContent=fmt(n)+' links';}
   catch(e){toast('Load failed');}
   b.disabled=false;b.textContent='⟳ Load full list';return t;}
-function renderCmd(scan){if(!scan||!scan.cmd)return;const pre=$('scancmdpre');
-  if(pre.textContent!==scan.cmd)pre.textContent=scan.cmd;$('scancmd').hidden=false;}
-$('cmdcopy').onclick=()=>{const t=$('scancmdpre').textContent;if(!t)return;
-  navigator.clipboard.writeText(t).then(()=>toast('Command copied — paste it to reproduce the run'))
-    .catch(()=>toast('Select the command to copy'));};
+async function copyExportLinks(){let t=$('exportbox').value;if(!t)t=await loadExport();
+  if(t){try{await navigator.clipboard.writeText(t);toast('Copied the full collected-links list');}
+    catch(e){toast('Copy blocked — use Download');}}}
+/*@end:actions*/
 
+/*@split:chat*/
 function addMsg(logEl,cls,txt){const d=document.createElement('div');d.className='msg '+cls;d.textContent=txt;logEl.appendChild(d);logEl.scrollTop=logEl.scrollHeight;return d}
 function chatContext(){
   const tops=Object.entries(domCount).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([d,n])=>`${d} (${fmt(n)})`).join(', ');
   const who=lastScan.handle||PREFIX||'this creator';
-  // 2-3 REAL example leak URLs from each of the biggest sites — the visitor's OWN found links, the
-  // very ones the on-page groups list. Prefer a [page] link (the webpage hosting the leak) PLUS a
-  // media file, each tagged by kind, so the assistant can hand over the page or the image on request.
   const ex=(_doms||[]).slice(0,6).map(d=>{
-    const ls=(_byDom[d.domain]||[]).filter(l=>l&&l.url);
-    const picks=[];
-    const pg=ls.find(l=>l.kind==='page'); if(pg)picks.push(pg);     // the webpage hosting the leak
-    const md=ls.find(l=>l.kind!=='page'); if(md)picks.push(md);     // a direct image/video file
+    const ls=(_byDom[d.domain]||[]).filter(l=>l&&l.url),picks=[];
+    const pg=ls.find(l=>l.kind==='page');if(pg)picks.push(pg);
+    const md=ls.find(l=>l.kind!=='page');if(md)picks.push(md);
     for(const l of ls){if(picks.length>=3)break;if(!picks.includes(l))picks.push(l);}
     const parts=picks.map(l=>`[${l.kind||'link'}] ${l.url}`);
     return parts.length?`${d.domain}: ${parts.join(' | ')}`:'';
@@ -5139,8 +5015,8 @@ function chatContext(){
       `say it is complete/final and do NOT present these counts as final totals; they are a live running tally.`;
   return `Scan for @${who} is COMPLETE. Totals: ${nums}. Top sites by file count: ${tops||'…'}.${exBlock}`;
 }
-let chatBusy=false;
-async function sendChatInto(text,logEl,inputEl){        // shared by the bottom chat + the top ask bar
+let chatBusy=false,_chatWired=false;
+async function sendChatInto(text,logEl,inputEl){
   if(chatBusy||!text.trim())return;chatBusy=true;
   addMsg(logEl,'me',text);if(inputEl)inputEl.value='';const bot=addMsg(logEl,'bot','…');
   try{
@@ -5157,59 +5033,78 @@ async function sendChatInto(text,logEl,inputEl){        // shared by the bottom 
   chatBusy=false;
 }
 const sendChat=text=>sendChatInto(text,$('clog'),$('cin'));
-$('csend').onclick=()=>sendChat($('cin').value);
-$('cin').addEventListener('keydown',e=>{if(e.key==='Enter')sendChat($('cin').value)});
-$('askform').addEventListener('submit',e=>{e.preventDefault();const v=$('askinput').value;if(!v.trim())return;
-  $('askans').classList.add('on');sendChatInto(v,$('askans'),$('askinput'));});
 function initChat(){
+  if(!_chatWired){
+    _chatWired=true;
+    $('csend').onclick=()=>sendChat($('cin').value);
+    $('cin').addEventListener('keydown',e=>{if(e.key==='Enter')sendChat($('cin').value)});
+    $('askform').addEventListener('submit',e=>{e.preventDefault();const v=$('askinput').value;if(!v.trim())return;
+      $('askans').classList.add('on');sendChatInto(v,$('askans'),$('askinput'));});
+  }
   if($('clog').children.length)return;
   addMsg($('clog'),'bot',"Hi — I can explain what this scan found and how to get the leaks removed. Ask me anything.");
   ['Is this all of them?','Which sites?','How to remove them?','Will they come back?',"What's the cost?"]
     .forEach(q=>{const b=document.createElement('b');b.textContent=q;b.onclick=()=>sendChat(q);$('qr').appendChild(b)});
 }
+/*@end:chat*/
 
-function openScan(){document.body.classList.add('scanopen');$('scanpanel').scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>$('scanhandle').focus(),250)}
-$('newscanbtn').onclick=openScan;
-$('scanhandle').addEventListener('keydown',e=>{if(e.key==='Enter')$('scango').click()});
-$('scanaliases').addEventListener('keydown',e=>{if(e.key==='Enter')$('scango').click()});
-// scan opt-outs — aria-pressed IS the state, so the button and the POST body can never disagree
-const SCAN_OPTS={no_cse:'optnocse',no_variations:'optnovar'};
-const optOn=id=>$(id).getAttribute('aria-pressed')==='true';
-Object.values(SCAN_OPTS).forEach(id=>{const b=$(id);
-  b.onclick=()=>{const on=!optOn(id);b.setAttribute('aria-pressed',String(on));
-    toast(on?(id==='optnocse'?'Google CSE evidence off for this scan':'Alias variations off — typed names only')
-           :(id==='optnocse'?'Google CSE evidence on':'Alias variations on'));};});
+/*@split:scan*/
+function _updProg(s,scanning){
+  const pw=$('progwrap'),ps=$('progsteps'),pt=$('progtx');if(!pw||!ps)return;
+  const STEPS8=[
+    {label:'Presence scan',ids:['scan']},
+    {label:'Google & CSE',ids:['cse','gshots','gcapture','images']},
+    {label:'Seed frontier',ids:['seed','seedurl']},
+    {label:'Deep crawl',ids:['crawl']},
+    {label:'Clean & dedupe',ids:['clean']},
+    {label:'Triage',ids:['triage']},
+    {label:'Gallery',ids:['gallery']},
+    {label:'Export & report',ids:['export','report']}];
+  if(!ps.childElementCount){
+    STEPS8.forEach((s2,i)=>{const seg=document.createElement('div');seg.className='seg';
+      seg.title=(i+1)+' · '+s2.label;seg.innerHTML='<span class=fill></span>';ps.appendChild(seg);});
+  }
+  const segs=ps.children;
+  if(scanning){
+    pw.hidden=false;
+    const ls2=(s.scan&&s.scan.lines)||[],idx={};
+    STEPS8.forEach((s2,i)=>s2.ids.forEach(id=>{idx[id]=i;}));
+    let ci=(s.scan&&typeof s.scan.step_idx==='number')?s.scan.step_idx:-1;
+    if(ci<0){for(const ln of ls2){const m=String(ln).match(/\[([a-z]+)\]/);if(m&&idx[m[1]]!=null&&idx[m[1]]>ci)ci=idx[m[1]];}}
+    if(ci<0)ci=0;
+    let cur=0,tot=0;
+    if(s.scan&&Array.isArray(s.scan.prog)&&s.scan.prog.length===2){cur=+s.scan.prog[0]||0;tot=+s.scan.prog[1]||0;}
+    else{for(let i=ls2.length-1;i>=0;i--){const m=String(ls2[i]).match(/\[(\d+)\s*\/\s*(\d+)\]/);if(m){cur=+m[1];tot=+m[2];break;}}}
+    const isCrawl=ci===3&&tot>0,frac=isCrawl?Math.min(1,cur/tot):0;
+    for(let i=0;i<segs.length;i++){
+      const seg=segs[i],fill=seg.querySelector('.fill');
+      seg.classList.toggle('done',i<ci);seg.classList.toggle('active',i===ci);
+      if(i<ci){seg.classList.remove('indet');fill.style.width='';}
+      else if(i===ci){if(isCrawl){seg.classList.remove('indet');fill.style.width=Math.round(frac*100)+'%';}else{seg.classList.add('indet');fill.style.width='';}}
+      else{seg.classList.remove('indet');fill.style.width='0';}
+    }
+    pt.textContent=(ci+1)+'/8 · '+STEPS8[ci].label+(isCrawl?' · '+cur+' / '+tot+' sites':'');
+  }else{
+    pw.hidden=true;
+    for(let i=0;i<segs.length;i++){segs[i].className='seg';segs[i].querySelector('.fill').style.width='0';}
+  }
+}
+function renderCmd(scan){if(!scan||!scan.cmd)return;const pre=$('scancmdpre');
+  if(pre.textContent!==scan.cmd)pre.textContent=scan.cmd;$('scancmd').hidden=false;}
+$('cmdcopy').onclick=()=>{const t=$('scancmdpre').textContent;if(!t)return;
+  navigator.clipboard.writeText(t).then(()=>toast('Command copied — paste it to reproduce the run'))
+    .catch(()=>toast('Select the command to copy'));};
 $('scancancel').onclick=()=>{$('scancancel').textContent='stopping…';fetch(api('/api/scan/cancel'),{method:'POST'})};
-function resetReportTiles(){                            // clear a previous campaign's live-rendered content before a new scan
+function openScan(){document.body.classList.add('scanopen');$('scanpanel').scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>$('scanhandle').focus(),250)}
+function resetReportTiles(){
   wallSeen.clear();_wallQ.length=0;if(_wallPump){clearInterval(_wallPump);_wallPump=null;}$('livewall').innerHTML='';
-  renderedShots.clear();_evSeen.clear();_evQueue=[];if(_evObs){_evObs.disconnect();_evObs=null;}
-  _assetSig='';_grpSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayDone=[];_replayNext=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
-  $('shotgrid').innerHTML='';$('gmason').innerHTML='';$('grids').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
-  $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();_cseSeen.clear();
+  renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_replayDone=[];_replayNext=0;_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
+  $('shotgrid').innerHTML='';$('groups').innerHTML='';$('bars').innerHTML='';
+  $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();
   $('herofaces').innerHTML='';_heroSeen.clear();
   $('shotpill').textContent='0 captured';$('exportbox').value='';$('exportpill').textContent='0 links';
 }
-$('scango').onclick=async()=>{
-  const h=$('scanhandle').value.trim();if(!h)return toast('Enter a handle');
-  const aliases=$('scanaliases').value.split(',').map(s=>s.trim()).filter(Boolean);
-  const opts={no_cse:optOn('optnocse'),no_variations:optOn('optnovar')};
-  $('scango').disabled=true;let j;
-  try{const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({handle:h,aliases},opts))});j=await r.json();}
-  catch(e){$('scango').disabled=false;return toast('Could not start the scan');}
-  $('scango').disabled=false;
-  if(!j.ok)return toast(j.error==='busy'?(j.msg||'All scan slots are busy — try again shortly'):(j.error||'Could not start'));
-  // this scan is its OWN report — bind the page to its slug + put the shareable link in the URL bar
-  JOB=j.slug;history.pushState({},'',j.share||('/s/'+JOB));showShare();wireExport();
-  {const _ss=$('sessionssec');if(_ss)_ss.hidden=true;}   // started a scan → we're now IN that report; hide the lobby
-  lastScan.running=true;lastScan.handle=h;resetReportTiles();$('scanlog').textContent='';$('scancmd').hidden=true;
-  document.body.classList.remove('scandone');       // fresh scan → drop the previous run's kept console/wall
-  setPhase('scanning');
-  // jump the viewer straight to the live results (stats + wall) so they watch the leaks fill in,
-  // not the now-submitted scan form above it
-  setTimeout(()=>{const t=$('stats')||$('livewallsec');if(t)t.scrollIntoView({behavior:'smooth',block:'start'});},120);
-  openStream();                                     // rebind the live report stream to this new job
-  streamScan();                                     // + its scan console stream
-};
+function maybeAutoSaveCard(done){const k=JOB||'x';if(_cardAutoSaved===k||!((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))return;_cardAutoSaved=k;buildCard({done:done===true});}
 function streamScan(){
   if(streamScan._es){try{streamScan._es.close()}catch(e){}}
   const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;const log=$('scanlog');
@@ -5218,67 +5113,69 @@ function streamScan(){
   se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);append(s.lines);setp(s.status);renderCmd(s)});
   se.addEventListener('lines',e=>{const d=JSON.parse(e.data);append(d.lines);setp(d.scan.status);renderCmd(d.scan)});
   se.addEventListener('end',e=>{const s=JSON.parse(e.data);setp(s.status);lastScan.running=false;se.close();
-    loadExport();                                    // pull the full collected-links list for diff-test
-    // NO page reload — keep the console (so the full log stays copyable), the streamed images, and
-    // the CSE evidence exactly as they are. The main /api/stream already keeps the report current,
-    // so it just settles into the finished view in place.
+    _need('actions',()=>loadExport(),1);
     document.body.classList.add('scandone');
-    // The scan's own 'end' event is the authoritative "finished" signal — settle the page to the
-    // done phase now, ahead of the report stream catching up, so the whole view (and the auto-saved
-    // card below) reads as complete instead of stuck on "scan in progress".
     if(s.rc===0&&((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))setPhase('done');
     toast(s.rc===0?'Scan complete ✓ — CSE evidence kept below':'Scan stopped');
-    // Auto-download the shareable results card on a clean finish. Small delay lets the final
-    // report batch + wall/CSE thumbnails settle so the card draws current totals and images.
-    // Pass done:true so it's stamped as a completion card, never "SCAN IN PROGRESS".
-    if(s.rc===0)setTimeout(()=>maybeAutoSaveCard(true),900);
+    if(s.rc===0)setTimeout(()=>_need('card',()=>maybeAutoSaveCard(true),1),900);
     const cx=$('scancancel');if(cx){cx.textContent='⧉ Copy log';cx.disabled=false;
       cx.onclick=()=>{navigator.clipboard.writeText(log.textContent).then(()=>toast('Console log copied')).catch(()=>toast('Select the log to copy'));};}
   });
 }
+/*@end:scan*/
+
 function initFeatures(s){
   if(featInit)return;featInit=true;
-  DM=s.dm||{};PREFIX=s.prefix||PREFIX;renderDM(DM);
+  DM=s.dm||{};PREFIX=s.prefix||PREFIX;if(typeof renderDM==='function')renderDM(DM);
   if(JOB)showShare();
   if(s.scan_enabled){
     $('newscanbtn').hidden=false;
-    const empty=!(s.report&&s.report.total), running=s.scan&&s.scan.running;
-    if(empty&&!running&&!JOB)setTimeout(()=>$('scanhandle').focus(),300);   // fresh landing → focus handle
+    const empty=!(s.report&&s.report.total),running=s.scan&&s.scan.running;
+    if(empty&&!running&&!JOB)setTimeout(()=>$('scanhandle').focus(),300);
   }
-  if(s.chat_enabled){$('chatsec').hidden=false;$('askbar').hidden=false;initChat()}
-  if(s.scan&&s.scan.running)streamScan();          // reconnect to an in-flight scan (phase via setStatus)
+  if(s.chat_enabled)_auto('chat',()=>{$('chatsec').hidden=false;$('askbar').hidden=false;initChat();});
+  if(s.scan&&s.scan.running)_auto('scan',()=>streamScan());
 }
-
-let es=null;
 function onSnapshot(e){
   const fromInit=Boolean(e&&e._snap);
   const s=fromInit?e._snap:JSON.parse(e.data);
   initFeatures(s);
-  renderChips(s.report);                              // rebuild alias chips (applyReport also refreshes them)
-  mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;
+  if(typeof applyReport!=='function'){
+    if((s.report&&s.report.total>0)||(s.scan&&s.scan.running)){_auto('report',()=>onSnapshot({_snap:s}));return;}
+    setPhase('idle');$('statusbadge').textContent='● '+(s.status||s.mode);
+    $('subline').textContent="No scan yet — enter a handle below and hit Start.";
+    $('livetx').textContent=s.mode==='report'?'LIVE REPORT':'LIVE';
+    $('foot').textContent=`source: ${s.source||'—'} · mode: ${s.mode} · 0 screenshots · 0 CSE · seq ${fmt(s.seq)}`;
+    return;
+  }
+  renderChips(s.report);
+  if(typeof MILES!=='undefined'){mileIdx=0;while(mileIdx<MILES.length&&s.report.total>=MILES[mileIdx])mileIdx++;}
   if(s.assets||s.assets_streamed)_assetSig=assetSig(s.asset_counts);
   applyReport(s.report,s.by_domain);setStatus(s);
-  if(s.assets)setTimeout(()=>applyAssets(s.assets),0); // yield before visual sections so count paints first
-  if(PHASE==='done'&&!document.body.classList.contains('scandone'))
+  if(PHASE==='idle'&&U&&U.sessions)_idleForm();
+  if(s.assets)setTimeout(()=>applyAssets(s.assets),0);
+  if(PHASE==='done'&&!D.body.classList.contains('scandone'))
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
   if(s.report&&s.report.phase==='scanning'){
     const seed=(s.recent||[]).slice(-40);
-    seed.forEach((ev,i)=>setTimeout(()=>{pushFeed(ev,true);pushWall(ev);},i*120));
+    seed.forEach((ev,i)=>setTimeout(()=>{if(typeof pushFeed==='function')pushFeed(ev,true);pushWall(ev);},i*120));
   }
 }
 function onAssets(e){
   const a=JSON.parse(e.data);
   _assetsReady=true;
+  if(typeof applyAssets!=='function')return;
   if(a&&Object.keys(a).length)setTimeout(()=>applyAssets(a),0);
   else maybeReplay();
 }
 function onBatch(e){
   const {events,state}=JSON.parse(e.data);
+  if(typeof applyReport!=='function')return;
   if(state.report)applyReport(state.report,state.by_domain);
-  setStatus(state);                                  // set phase before rendering wall tiles
-  events.forEach(ev=>{pushFeed(ev,true);pushWall(ev);});
+  setStatus(state);
+  events.forEach(ev=>{if(typeof pushFeed==='function')pushFeed(ev,true);pushWall(ev);});
 }
-function openStream(skipSeq,skipVer){                 // (re)bind the live report stream to the current job
+function openStream(skipSeq,skipVer){
   if(es){try{es.close()}catch(e){}}
   const p=(skipSeq!=null)?{skip_snap:'1',after:String(skipSeq),after_ver:String(skipVer||0)}:null;
   es=new EventSource(api('/api/stream',p));
@@ -5290,34 +5187,41 @@ function openStream(skipSeq,skipVer){                 // (re)bind the live repor
   es.onerror=()=>{const b=$('statusbadge');if(b.textContent!=='● reconnecting…')badge=b.textContent;b.textContent='● reconnecting…';};
   es.onopen=()=>{const b=$('statusbadge');if(badge&&b.textContent==='● reconnecting…')b.textContent=badge;};
 }
-if(JOB)showShare();
-wireExport();
-window.__bootAssets=function(){
-  const el=$('__assets');if(!el)return;
-  try{
-    const a=JSON.parse(el.textContent);el.remove();
-    _assetsReady=true;
-    if(a&&Object.keys(a).length)setTimeout(()=>applyAssets(a),0);else maybeReplay();
-  }catch(e){fetch(api('/api/assets')).then(r=>r.json()).then(applyAssets).catch(()=>{});}
-};
-const _initEl=$('__init');
-if(_initEl){
-  try{
-    const _initSnap=JSON.parse(_initEl.textContent);
-    _initEl.remove();
-    onSnapshot({_snap:_initSnap});
-    openStream(_initSnap.seq,_initSnap._ver||0);
-  }catch(e){openStream();}
-}else{openStream();}
-let _donePolls=0;
-setInterval(()=>{
-  if(!JOB&&PHASE==='idle'&&!lastScan.running&&es&&es.readyState===1)return;
-  const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
-  if(settled){if(_donePolls>=2)return;_donePolls++;}else{_donePolls=0;}
-  fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
-},5000);
-loadSessions(true);if(!JOB)setInterval(()=>loadSessions(false),4000);   // "Live scans on this server" panel — running/queued/history for everyone
-if(!JOB&&typeof document!=='undefined'&&document.addEventListener)document.addEventListener('visibilitychange',()=>{if(!document.hidden)loadSessions(true);});
+function __boot(){
+  _restore();
+  if(JOB)showShare();
+  wireExport();
+  window.__bootAssets=function(){
+    const el=$('__assets');if(!el)return;
+    try{
+      const a=JSON.parse(el.textContent);el.remove();
+      _assetsReady=true;
+      if(typeof applyAssets==='function'){
+        if(a&&Object.keys(a).length)setTimeout(()=>applyAssets(a),0);else maybeReplay();
+      }
+    }catch(e){if(typeof applyAssets==='function')fetch(api('/api/assets')).then(r=>r.json()).then(applyAssets).catch(()=>{});}
+  };
+  const _initEl=$('__init');
+  if(_initEl){
+    try{
+      const _initSnap=JSON.parse(_initEl.textContent);
+      _initEl.remove();
+      onSnapshot({_snap:_initSnap});
+      openStream(_initSnap.seq,_initSnap._ver||0);
+    }catch(e){openStream();}
+  }else{openStream();}
+  setInterval(()=>{
+    if(!JOB&&PHASE==='idle'&&!lastScan.running&&es&&es.readyState===1)return;
+    const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
+    if(settled){if(_donePolls>=2)return;_donePolls++;}else{_donePolls=0;}
+    if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{applyReport(s.report,s.by_domain);setStatus(s)}).catch(()=>{});
+  },5000);
+  if(typeof loadSessions==='function'){
+    loadSessions(true);if(!JOB)setInterval(()=>loadSessions(false),4000);
+    if(!JOB&&D.addEventListener)D.addEventListener('visibilitychange',()=>{if(!D.hidden)loadSessions(true);});
+  }
+}
+if(!U)__boot();
 </script></body></html>
 """
 
