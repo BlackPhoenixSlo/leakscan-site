@@ -33,9 +33,10 @@ manual:
         --google-root janedoee_images/google --google-keep janedoee_google_keep.txt \
         --out janedoee_gallery.txt --cache janedoee_gallery_imgs
 """
-import argparse, concurrent.futures, io, os, re, json, urllib.request
+import argparse, concurrent.futures, io, os, re, json
 from urllib.parse import urlparse
-from PIL import Image
+from PIL import Image, ImageChops
+import fetch_common
 from netloc import registrable_domain
 
 IMG_EXT = re.compile(r"\.(jpe?g|png|webp|avif)(\?|$)", re.I)
@@ -47,20 +48,30 @@ def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+_SKIN_GT95 = [255 if v > 95 else 0 for v in range(256)]
+_SKIN_GT40 = [255 if v > 40 else 0 for v in range(256)]
+_SKIN_GT20 = [255 if v > 20 else 0 for v in range(256)]
+_SKIN_GT15 = [255 if v > 15 else 0 for v in range(256)]
+_SKIN_GT0 = [255 if v > 0 else 0 for v in range(256)]
+
+
 def skin_score(raw):
     """Fraction of skin-tone pixels (0-1) — proxy for 'likely nude'. Accepts bytes
     or a path."""
     try:
         im = Image.open(io.BytesIO(raw) if isinstance(raw, (bytes, bytearray)) else raw).convert("RGB")
         im.thumbnail((150, 150))
-        px = list(im.getdata())
-        n = len(px) or 1
-        skin = 0
-        for r, g, b in px:
-            mx, mn = max(r, g, b), min(r, g, b)
-            if r > 95 and g > 40 and b > 20 and (mx - mn) > 15 and abs(r - g) > 15 and r > g and r > b:
-                skin += 1
-        return skin / n
+        w, h = im.size
+        n = (w * h) or 1
+        r, g, b = im.split()
+        mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
+        mn = ImageChops.darker(ImageChops.darker(r, g), b)
+        m = ImageChops.darker(r.point(_SKIN_GT95), g.point(_SKIN_GT40))
+        m = ImageChops.darker(m, b.point(_SKIN_GT20))
+        m = ImageChops.darker(m, ImageChops.subtract(mx, mn).point(_SKIN_GT15))
+        m = ImageChops.darker(m, ImageChops.subtract(r, g).point(_SKIN_GT15))
+        m = ImageChops.darker(m, ImageChops.subtract(r, b).point(_SKIN_GT0))
+        return m.histogram()[255] / n
     except Exception:
         return -1.0
 
@@ -93,12 +104,9 @@ def _is_dup(h, seen_hashes, thresh=6):
 def fetch(url, timeout=12):
     try:
         host = urlparse(url).netloc
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-            "Referer": f"https://{host}/"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-        return raw if raw and len(raw) > 3000 else None
+        status, _fu, raw = fetch_common.http_get_bytes(
+            url, timeout=timeout, extra_headers={"Referer": f"https://{host}/"})
+        return raw if status == 200 and raw and len(raw) > 3000 else None
     except Exception:
         return None
 
@@ -224,21 +232,29 @@ def main():
         print(f"crawl: reused {len(items)} already-vetted site picks from {a.reuse_gallery}")
     elif a.crawl:
         cand = crawl_candidates(a.crawl, tokens, a.per_domain_scan, a.min_site_media, block)
-        flat = [(d, u) for d, urls in cand.items() for u in urls]
-        print(f"crawl: {len(cand)} sites, downloading {len(flat)} candidate images…")
+        n_urls = sum(len(urls) for urls in cand.values())
+        print(f"crawl: {len(cand)} sites, downloading {n_urls} candidate images…")
         scored = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-            futs = {ex.submit(fetch, u): (d, u) for d, u in flat}
-            for f in concurrent.futures.as_completed(futs):
-                d, u = futs[f]
-                raw = f.result()
+
+        def _best_for_site(d, urls):
+            best = None
+            for u in urls:
+                raw = fetch(u)
                 if not raw:
                     continue
                 sc = skin_score(raw)
                 if sc < 0:
                     continue
-                if d not in scored or sc > scored[d][0]:
-                    scored[d] = (sc, u, raw)
+                if best is None or sc > best[0]:
+                    best = (sc, u, raw)
+            return d, best
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(cand)))) as ex:
+            futs = [ex.submit(_best_for_site, d, urls) for d, urls in cand.items()]
+            for f in concurrent.futures.as_completed(futs):
+                d, best = f.result()
+                if best is not None:
+                    scored[d] = best
         for d, (sc, u, raw) in scored.items():
             p = os.path.join(a.cache, re.sub(r"[^a-z0-9]+", "-", d)[:40] + ".jpg")
             tmp_p = f"{p}.tmp.{os.getpid()}"

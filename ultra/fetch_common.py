@@ -36,8 +36,14 @@ process is back to the 33%-blocked path. Check ``BACKEND`` and say so.
 from __future__ import annotations
 
 import gzip
+import http.client
+import os
 import re
+import select
+import socket
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,6 +74,289 @@ HEADERS = {
 }
 
 DEFAULT_MAX_BYTES = 900_000
+_PROXY_ENV_VARS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+_POOL_MAX_PER_THREAD = 16
+_POOL_IDLE_TTL = 10.0
+_CROSS_HOST_STRIP_HDRS = frozenset({"authorization", "cookie", "proxy-authorization", "origin", "referer"})
+_KEEPALIVE_TIMEOUT_RE = re.compile(r"\btimeout\s*=\s*(\d+(?:\.\d+)?)", re.I)
+_KEEPALIVE_MAX_RE = re.compile(r"\bmax\s*=\s*(\d+)", re.I)
+_TLS = threading.local()
+
+
+class _ConnPool:
+    """Thread-local HTTP/1.1 connection pool keyed strictly by (scheme, host, port).
+
+    Stores only raw transport connections + idle deadlines (no cookies or headers).
+    Closes all pooled sockets automatically when the owning worker thread exits.
+    """
+
+    def __init__(self):
+        self._entries = {}
+
+    def get(self, key):
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        conn, expires_at = entry
+        if time.monotonic() >= expires_at or _socket_has_stale_data(conn):
+            self.close(key)
+            return None
+        return conn
+
+    def put(self, key, conn, expires_at):
+        prev = self._entries.get(key)
+        if prev is not None and prev[0] is not conn:
+            try:
+                prev[0].close()
+            except Exception:
+                pass
+        elif prev is None and len(self._entries) >= _POOL_MAX_PER_THREAD:
+            self.close(next(iter(self._entries)))
+        self._entries[key] = (conn, expires_at)
+
+    def close(self, key):
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+
+    def close_all(self):
+        for key in list(self._entries):
+            self.close(key)
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __del__(self):
+        self.close_all()
+
+
+def _has_proxy_env():
+    return any(os.environ.get(k) for k in _PROXY_ENV_VARS)
+
+
+def _conn_pool():
+    pool = getattr(_TLS, "pool", None)
+    if pool is None:
+        pool = _ConnPool()
+        _TLS.pool = pool
+    return pool
+
+
+def close_pool():
+    pool = getattr(_TLS, "pool", None)
+    if pool is not None:
+        pool.close_all()
+
+
+def _open_conn(scheme, host, port, timeout):
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=CTX)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _enable_nodelay(conn):
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+def _ack_now(conn):
+    # Linux arms a 40ms delayed-ACK timer after reading HTTP/1.1 headers on a reused keep-alive
+    # socket, stalling any server that writes headers and body in separate sends (Nagle + Delayed ACK).
+    qa = getattr(socket, "TCP_QUICKACK", None)
+    sock = getattr(conn, "sock", None)
+    if qa is not None and sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, qa, 1)
+        except OSError:
+            pass
+
+
+def _socket_has_stale_data(conn):
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return True
+    pending = getattr(sock, "pending", None)
+    if callable(pending):
+        try:
+            if pending() > 0:
+                return True
+        except OSError:
+            return True
+    try:
+        r, _, x = select.select([sock], [], [sock], 0)
+        return bool(r or x)
+    except (OSError, ValueError):
+        return True
+
+
+def _next_idle_expiry(resp):
+    ka = resp.getheader("keep-alive") or ""
+    if ka:
+        m_max = _KEEPALIVE_MAX_RE.search(ka)
+        if m_max and int(m_max.group(1)) <= 1:
+            return None
+        m_to = _KEEPALIVE_TIMEOUT_RE.search(ka)
+        if m_to:
+            ttl = min(_POOL_IDLE_TTL, float(m_to.group(1)) - 0.5)
+            return (time.monotonic() + ttl) if ttl > 0.0 else None
+    return time.monotonic() + _POOL_IDLE_TTL
+
+
+def _http_get_keepalive(url, timeout, hdrs, max_bytes, max_redirects=6):
+    pool = _conn_pool()
+    cur_url = url
+    orig_sp = urllib.parse.urlsplit(url)
+    orig_origin = (orig_sp.scheme.lower(), (orig_sp.hostname or "").lower(),
+                   orig_sp.port or (443 if orig_sp.scheme.lower() == "https" else 80))
+    base_hdrs = {k: v for k, v in hdrs.items() if k.lower() != "host"}
+    base_hdrs.setdefault("Connection", "keep-alive")
+    for _hop in range(max_redirects + 1):
+        sp = urllib.parse.urlsplit(cur_url)
+        scheme = sp.scheme.lower()
+        if scheme not in ("http", "https") or not sp.hostname:
+            return None
+        port = sp.port or (443 if scheme == "https" else 80)
+        key = (scheme, sp.hostname.lower(), port)
+        path_q = (sp.path or "/") + (f"?{sp.query}" if sp.query else "")
+        if key == orig_origin:
+            req_hdrs = base_hdrs
+        else:
+            req_hdrs = {k: v for k, v in base_hdrs.items() if k.lower() not in _CROSS_HOST_STRIP_HDRS}
+
+        resp = None
+        conn = None
+        for attempt in range(2):
+            conn = pool.get(key)
+            reused = conn is not None
+            if conn is None:
+                conn = _open_conn(scheme, sp.hostname, port, timeout)
+            else:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        pass
+            t_req = time.monotonic()
+            try:
+                conn.request("GET", path_q, headers=req_hdrs)
+                if not reused:
+                    _enable_nodelay(conn)
+                resp = conn.getresponse()
+                _ack_now(conn)
+                break
+            except UnicodeEncodeError:
+                pool.close(key)
+                if not reused:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return None
+            except TimeoutError:
+                pool.close(key)
+                if not reused:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return 0, cur_url, b""
+            except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError) as exc:
+                pool.close(key)
+                if not reused:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                # Transparently reconnect once if the idle keep-alive socket closed in flight before
+                # the server processed our GET; real server resets surface as status=0 for caller backoff.
+                if reused and attempt == 0 and (isinstance(exc, BrokenPipeError) or (time.monotonic() - t_req) < 0.025):
+                    continue
+                return 0, cur_url, b""
+            except (http.client.HTTPException, OSError):
+                pool.close(key)
+                if not reused:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return 0, cur_url, b""
+
+        try:
+            raw = resp.read() if max_bytes is None else resp.read(max_bytes)
+        except (http.client.HTTPException, OSError):
+            pool.close(key)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return 0, cur_url, b""
+
+        # Detect mid-response EOF/reset when max_bytes is set: HTTPResponse.read(amt) silently
+        # returns partial bytes instead of raising IncompleteRead, leaving resp.length > 0.
+        if (not resp.chunked and resp.length is not None and resp.length > 0
+                and (max_bytes is None or len(raw) < max_bytes)):
+            pool.close(key)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return 0, cur_url, b""
+
+        expiry = None if (resp.will_close or not resp.isclosed()) else _next_idle_expiry(resp)
+        if expiry is None:
+            pool.close(key)
+            try:
+                conn.close()
+            except Exception:
+                pass
+        else:
+            pool.put(key, conn, expiry)
+
+        if resp.status in (301, 302, 303, 307, 308):
+            loc = resp.getheader("location")
+            if loc:
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                continue
+
+        if (resp.getheader("content-encoding") or "").lower() == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+        return resp.status, cur_url, raw
+    return 0, cur_url, b""
+
+
+def http_get_bytes(url, timeout=15, extra_headers=None, max_bytes=None):
+    """GET raw bytes using keep-alive when direct, falling back to urllib under proxies."""
+    hdrs = dict(HEADERS, **(extra_headers or {}))
+    if not _has_proxy_env():
+        res = _http_get_keepalive(url, timeout, hdrs, max_bytes)
+        if res is not None:
+            return res
+    try:
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
+            raw = r.read() if max_bytes is None else r.read(max_bytes)
+            if r.headers.get("content-encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            return r.status, r.geturl(), raw
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read() if max_bytes is None else e.read(max_bytes)
+        except Exception:
+            raw = b""
+        return e.code, url, raw
+    except Exception:
+        return 0, url, b""
 
 
 def http_get(url, timeout=15, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES):
@@ -89,23 +378,8 @@ def http_get(url, timeout=15, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES):
         except Exception:
             return 0, url, ""
 
-    hdrs = dict(HEADERS, **(extra_headers or {}))
-    try:
-        req = urllib.request.Request(url, headers=hdrs)
-        with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
-            raw = r.read(max_bytes)
-            if r.headers.get("content-encoding") == "gzip":
-                raw = gzip.decompress(raw)
-            return r.status, r.geturl(), raw.decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        try:
-            raw = e.read(max_bytes)
-            body = raw.decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        return e.code, url, body
-    except Exception:
-        return 0, url, ""
+    status, final_url, raw = http_get_bytes(url, timeout=timeout, extra_headers=extra_headers, max_bytes=max_bytes)
+    return status, final_url, raw.decode("utf-8", "replace") if raw else ""
 
 
 # ── blocked vs absent ────────────────────────────────────────────────────────
