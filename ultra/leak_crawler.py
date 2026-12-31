@@ -220,18 +220,27 @@ def profile_template(info):
     return None
 
 
-def discover_slugs(domain, info, aliases, timeout, deadline=None):
+def discover_slugs(domain, info, aliases, timeout, deadline=None, skip_slugs=None):
     """Return the set of real on-site slugs for the creator (handles variations).
 
     Speed-tuned: ONE fetch of the check page per alias (reused for both the base-slug
     test and search-result extraction), and blind profile-variation probing only for
     stems we haven't already cracked (deduped + capped). Honors `deadline` (epoch secs)
     and caps the alias count so a junk-expanded list can't hang a slow host here."""
-    slugs = set(KNOWN_SLUGS.get(domain, []))   # reuse slugs confirmed on past runs
+    if skip_slugs is None:
+        slugs = set(KNOWN_SLUGS.get(domain, []))   # reuse slugs confirmed on past runs
+        skip_slugs = set()
+    else:
+        skip_slugs = set(skip_slugs)
+        alias_stems = {stem(a) for a in aliases if stem(a)}
+        slugs = {
+            s for s in KNOWN_SLUGS.get(domain, [])
+            if s not in skip_slugs and any(st in norm(s) for st in alias_stems)
+        }
     host = info["check_url"].split("/")[2]
     ptmpl = profile_template(info)
     is_search = info.get("method") == "search"
-    cracked = {stem(s) for s in slugs}         # stems we already have a slug for
+    cracked = {stem(s) for s in slugs | skip_slugs}
 
     for a in aliases[:MAX_DISCOVERY_ALIASES]:
         if deadline and time.time() > deadline:
@@ -266,7 +275,7 @@ def discover_slugs(domain, info, aliases, timeout, deadline=None):
 
     # blind profile-variation probing — only for stems still uncracked, deduped + capped
     if ptmpl:
-        cands, seen = [], set(slugs) | set(aliases)
+        cands, seen = [], set(slugs) | set(aliases) | skip_slugs
         for a in aliases:
             st_a = stem(a)
             if not st_a or st_a in cracked:
@@ -320,7 +329,7 @@ def discover_slugs(domain, info, aliases, timeout, deadline=None):
         for st_b, cand in (above + below)[:SIBLING_PROBE_CAP]:
             if deadline and time.time() > deadline:
                 break
-            if cand in slugs:
+            if cand in slugs or cand in skip_slugs:
                 continue
             url = ptmpl.replace("{name}", urllib.parse.quote(cand, safe="._-")).replace("{lang}", "en")
             status, fu, html = fetch(url, timeout)
@@ -516,9 +525,10 @@ def _collect_usernames(obj, out):
             _collect_usernames(v, out)
 
 
-def adapter_leakgallery(domain, info, aliases, args):
+def adapter_leakgallery(domain, info, aliases, args, skip_slugs=None):
     """leakgallery = Angular SSR. search page SSRs the model list; content comes
     from api.leakgallery.com/profile/{slug}?page=N (JSON with medias[].file_path)."""
+    skip_slugs = set(skip_slugs or ())
     out = {"domain": domain, "method": "api", "slugs": [], "pages": set(), "media": {}}
     slugs = set()
     for a in aliases:
@@ -539,7 +549,7 @@ def adapter_leakgallery(domain, info, aliases, args):
                     slugs.add(u)
 
     real = []
-    for slug in sorted(slugs)[: args.max_profiles]:
+    for slug in sorted(slugs - skip_slugs)[: args.max_profiles]:
         page, total, got, valid = 1, None, 0, False
         encslug = urllib.parse.quote(slug)
         while page <= 500:  # safety cap; real stop is mediaCount / max-media below
@@ -588,11 +598,12 @@ def adapter_leakgallery(domain, info, aliases, args):
 ADAPTERS = {"leakgallery.com": adapter_leakgallery}
 
 
-def crawl_domain(domain, info, aliases, args):
+def crawl_domain(domain, info, aliases, args, skip_slugs=None):
     if domain in ADAPTERS:
-        out = ADAPTERS[domain](domain, info, aliases, args)
+        out = ADAPTERS[domain](domain, info, aliases, args, skip_slugs=skip_slugs)
         out["blocked"] = host_blocked(domain)
         return out
+    skip_set = set(skip_slugs or ())
     out = {"domain": domain, "method": info["method"], "slugs": [], "pages": set(), "media": {}}
     # hard wall-clock cap per domain so one slowloris host can't stall the whole crawl —
     # set BEFORE slug discovery, since discovery (one fetch per alias) was the uncapped hang.
@@ -602,8 +613,10 @@ def crawl_domain(domain, info, aliases, args):
     # on global-re-upload-counter sites (fapello) old <base>-N get renumbered and 404, so an
     # alphabetical cut keeps dead low numbers (-1..-55) and drops the one live re-upload (-58).
     # Numbered slugs, highest index first; then non-numbered handle slugs.
-    slugs = sorted(discover_slugs(domain, info, aliases, args.timeout, deadline),
-                   key=_slug_priority)[: args.max_profiles]
+    slugs = sorted(
+        discover_slugs(domain, info, aliases, args.timeout, deadline, skip_slugs=skip_slugs) - skip_set,
+        key=_slug_priority,
+    )[: args.max_profiles]
     out["slugs"] = slugs
 
     def harvest(url, st_s):
@@ -868,7 +881,7 @@ def main():
             print(f"Seed slugs: injected {added} discovered profile slug(s) into the frontier "
                   f"from {os.path.basename(args.seed_slugs)}.", file=sys.stderr)
 
-    def run_pass(alias_set, carry=None):
+    def run_pass(alias_set, carry=None, skip_crawled=False):
         # carry = {domain: prior_record} floor from a --resume partial pass. Carried domains stay on the
         # wall from frame 1 (in `remaining` until re-crawled), and each re-crawl UNIONs with its floor so
         # the count never drops. `out` holds finished (merged) records; `remaining` the not-yet-recrawled
@@ -890,7 +903,17 @@ def main():
             return 2
         ordered = sorted(domains.items(), key=lambda kv: (_prio(kv[0]), kv[0]))
         with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
-            futs = {ex.submit(crawl_domain, d, info, alias_set, args): d for d, info in ordered}
+            futs = {
+                ex.submit(
+                    crawl_domain,
+                    d,
+                    info,
+                    alias_set,
+                    args,
+                    skip_slugs=(carry[d].get("slugs") or () if (skip_crawled and d in carry) else None),
+                ): d
+                for d, info in ordered
+            }
             done = 0
             for fut in cf.as_completed(futs):
                 r = fut.result()
@@ -945,16 +968,16 @@ def main():
         rescan = {r["domain"]: dmap[r["domain"]] for r in results
                   if (not r["media"] and not r["pages"]) or profile_template(dmap[r["domain"]])}
         if new_ids and rescan:
-            # only the NEW identities are added to the alias set — suffix-slugs were already
-            # matched in pass 1, so re-passing them would just re-hammer for nothing.
-            expanded = list(dict.fromkeys(aliases + new_ids))[:MAX_DISCOVERY_ALIASES]
-            print(f"Alias expansion: new identities {new_ids[:12]}{' …' if len(new_ids) > 12 else ''}; "
-                  f"re-scanning {len(rescan)} domains with {len(expanded)} aliases ...",
+            # Pass 1 already crawled `aliases` at full depth and merge_domain_result unions
+            # pass 2 onto that floor, so pass 2 only searches/crawls the genuinely NEW identities.
+            new_only = list(dict.fromkeys(new_ids))[:MAX_DISCOVERY_ALIASES]
+            print(f"Alias expansion: new identities {new_only[:12]}{' …' if len(new_only) > 12 else ''}; "
+                  f"re-scanning {len(rescan)} domains for {len(new_only)} new identity(ies) ...",
                   file=sys.stderr)
             domains_all, domains = domains, rescan
             # the whole current result set is the floor → run_pass merges the rescan hits into it and
             # keeps every other domain on the wall (no dip), returning the full merged set.
-            retry = run_pass(expanded, carry={r["domain"]: r for r in results})
+            retry = run_pass(new_only, carry={r["domain"]: r for r in results}, skip_crawled=True)
             domains = domains_all
             results = retry
 
