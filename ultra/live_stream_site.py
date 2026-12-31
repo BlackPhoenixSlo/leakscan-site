@@ -969,7 +969,7 @@ class Hub:
                 self.recent = self.recent[-200:]
             sig = (rep.get("total"), rep.get("likely"), rep.get("possible"), rep.get("phase"),
                    len(rep.get("domains") or ()), len(rep.get("cse_sites") or ()),
-                   len(rep.get("top_leaks") or ()))
+                   len(rep.get("top_leaks") or ()), len(rep.get("mega") or ()))
             if sig != self._rep_sig:
                 self._rep_sig = sig
                 self._ver += 1
@@ -1502,6 +1502,8 @@ class LiveSession:
         self.viewers = 0
         self._producer = None
         self._prod_lock = threading.Lock()
+        self._hydrate_lock = threading.Lock()
+        self._hydrated = False
 
     def snapshot(self, include_assets=False, _ver_out=None):
         return self.hub.snapshot(scan=self.scan, prefix=self.prefix, slug=self.slug,
@@ -1647,22 +1649,29 @@ def session_gc():
 
 
 def _hydrate_session(sess):
-    """Populate a disk-rebuilt readonly session before the first /api/state or SSE snapshot."""
-    hub, prefix = sess.hub, sess.prefix
-    hub.mode = "report"
-    hub.source = f"live crawl · {prefix}" if prefix else "(no scan yet)"
-    rep = build_report_live(sess.assets_dir, prefix, sess.scan)
-    if prefix:
+    """Populate a disk-rebuilt readonly session once before the first /api/state or SSE snapshot."""
+    with sess._hydrate_lock:
+        if sess._hydrated:
+            return
+        hub, prefix = sess.hub, sess.prefix
+        hub.mode = "report"
+        hub.source = f"live crawl · {prefix}" if prefix else "(no scan yet)"
+        if prefix:
+            try:
+                hub.set_assets(build_catalog(sess.assets_dir, prefix))
+            except Exception:
+                pass
         try:
-            hub.set_assets(build_catalog(sess.assets_dir, prefix))
+            rep = build_report_live(sess.assets_dir, prefix, sess.scan)
+            hub.set_report(rep, _feed_sample(rep))
+            if rep["total"]:
+                hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
+                               f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
+            else:
+                hub.set_status("no scan yet — start a deep scan to begin")
         except Exception:
             pass
-    hub.set_report(rep, _feed_sample(rep))
-    if rep["total"]:
-        hub.set_status(f"{rep['likely']:,} likely · {rep['possible']:,} possible · "
-                       f"{len(rep['domains'])} sites · {rep['direct_media']:,} direct media")
-    else:
-        hub.set_status("no scan yet — start a deep scan to begin")
+        sess._hydrated = True
 
 
 def session_get(slug, create_readonly=True):
@@ -1672,24 +1681,41 @@ def session_get(slug, create_readonly=True):
         return None
     with SESSIONS_LOCK:
         sess = SESSIONS.get(slug)
-    if sess or not create_readonly:
+    if sess:
+        if sess.readonly and not sess._hydrated:
+            _hydrate_session(sess)
+            with SESSIONS_LOCK:
+                if SESSIONS.get(slug) is not sess:
+                    return None
         return sess
+    if not create_readonly:
+        return None
     side = _load_session_sidecar(slug)
     prefix = (side or {}).get("prefix") or _prefix_for_slug(slug)
     if not _has_artifacts(prefix):
         return None                                     # unknown link — nothing on disk for it
-    sess = LiveSession(slug, handle=(side or {}).get("handle", ""),
+    cand = LiveSession(slug, handle=(side or {}).get("handle", ""),
                        aliases=(side or {}).get("aliases", []), prefix=prefix, readonly=True)
     # Seed the rebuilt scan so the report shows username chips even after a restart: prefer the
     # persisted clean real-username list, else the sidecar aliases, else the handle. Without this the
     # fresh ScanJob has an empty handle → build_report_live's chip source is empty → zero chips.
-    sess.scan.handle = sess.handle
-    sess.scan.aliases = (_real_aliases_for(prefix) or list(sess.aliases)
-                         or ([sess.handle] if sess.handle else []))
-    _hydrate_session(sess)
+    cand.scan.handle = cand.handle
+    cand.scan.aliases = (_real_aliases_for(prefix) or list(cand.aliases)
+                         or ([cand.handle] if cand.handle else []))
+    fresh = False
     with SESSIONS_LOCK:
-        fresh = SESSIONS.setdefault(slug, sess) is sess
-        sess = SESSIONS[slug]
+        sess = SESSIONS.get(slug)
+        if sess is None:
+            if not _has_artifacts(prefix):
+                return None
+            SESSIONS[slug] = cand
+            sess = cand
+            fresh = True
+    if sess.readonly and not sess._hydrated:
+        _hydrate_session(sess)
+        with SESSIONS_LOCK:
+            if SESSIONS.get(slug) is not sess:
+                return None
     # a report from before the Mega search gets it on its first opening
     if fresh and sess.scan.aliases and not os.path.exists(_mega_path(prefix)):
         threading.Thread(target=_find_mega, args=(prefix, sess.scan.aliases), daemon=True).start()
