@@ -1,0 +1,21 @@
+# Live leak REPORT site (live_stream_site.py) — a report-styled, auto-updating view of a
+# campaign's leak data. Needs Pillow for the server-side thumbnail cache (grid PNGs are
+# ~2.5 MB each → ~90 KB), otherwise pure stdlib. Built on the VPS from rsynced files
+# (see deploy_report.sh). Isolated from the leakscan stack (own project/container/port).
+FROM python:3.13-slim
+
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HOST=0.0.0.0 \
+    PORT=8090
+
+RUN pip install --no-cache-dir Pillow qrcode
+
+COPY . /app
+EXPOSE 8090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=8s --retries=3 \
+  CMD python3 -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=4).status==200 else 1)"
+
+CMD ["python3", "live_stream_site.py", "--no-open"]

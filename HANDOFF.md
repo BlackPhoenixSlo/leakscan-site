@@ -347,7 +347,8 @@ echo '{"slug":"demoReport01","handle":"democreator","prefix":"webscans/webscan_d
 SCAN_ENABLED=0 python3 live_stream_site.py --no-open --port 8095
 ```
 
-No tests ship for `ultra/`.
+Tests: `app/tests/test_ultra_routes.py`. Deploy (owner's VPS; `ultra/` is the source of truth for the live app):
+`deploy/push_ultra.sh root@<vps>`; it refuses while a scan is running or queued. `ultra/.dockerignore` keeps `.env` out of the image.
 
 ### Env
 
