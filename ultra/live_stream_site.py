@@ -3485,7 +3485,7 @@ _JS_MANGLE_SYMS = (
     "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
     "_byDom", "_doms", "_domSig", "_odoA", "_wasScan", "_pollId", "_pollTick", "_stopPoll", "_armPoll", "_maybeStopPoll",
-    "_scanTimers", "_scanT", "_wireCancel", "_sGen", "_lastSeq", "_wallIn", "_scanAC", "_flushLog", "_trimLog", "_logN", "LOG_CAP", "_ssHC",
+    "_scanTimers", "_scanT", "_wireCancel", "_sGen", "_lastSeq", "_wallIn", "_scanAC", "_esDrop", "_canRep", "_isSD", "_flushLog", "_trimLog", "_logN", "LOG_CAP", "_ssHC", "PREF", "prefIx", "_wallMark",
     "_frOn", "_frRaf", "_schedCommit", "_flushFrame", "_flushNow", "_flushParts", "_flushScan", "_scanDirty", "_flushExp", "_flushFeed", "_flushWall", "_flushShots", "_tx", "_stW",
     "_pSt", "_pFeed", "_pWall", "_pShot", "_pAst", "_pEnd", "_pLog", "_pLogR", "_pScM", "_wSS", "_wGD", "_pPulse", "_pMile", "_pTst", "_pExp",
     "_barMap", "_grpMap", "_topMap", "_barsSig", "_grpSig", "_topSig", "_galsoSig", "_megaSig", "_progSig", "_wallCnt",
@@ -3627,9 +3627,9 @@ def _build_static_bundles(page_html: bytes) -> dict:
     css_base, css_parts = _extract_splits(m_css.group(1))
     js_core, js_parts = _extract_splits(m_js.group(1))
 
-    # Build consistent 2-char short-name map across all JS bundles (sorted by frequency)
-    all_js_raw = m_js.group(1)
-    freq = sorted(_JS_MANGLE_SYMS, key=lambda s: -all_js_raw.count(s))
+    # Build consistent 2-char short-name map across all JS bundles (prioritizing inline report+core frequency)
+    rep_js_raw = js_core + js_parts.get("report", "")
+    freq = sorted(_JS_MANGLE_SYMS, key=lambda s: (-rep_js_raw.count(s), -m_js.group(1).count(s)))
     _a = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     short_pool = [f"_{x}" for x in _a] + [f"${x}" for x in _a] + [f"_{x}{y}" for x in _a[:52] for y in _a]
     smap = {sym: short_pool[i] for i, sym in enumerate(freq)}
@@ -4960,7 +4960,7 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 .wi2{flex:1;max-width:290px;display:flex;align-items:center;gap:11px;background:rgba(42,43,47,.94);border-radius:999px;padding:12px 19px;color:#e8eaed;font-size:15px}
 .wi2 span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lg a:hover,.toplist a:hover .tu,.shot .cap a.hostln:hover{color:var(--acc2)}
-.toplist,.megalist{list-style:none;margin:0}
+.toplist{list-style:none;margin:0}
 .lg{border:var(--b);border-radius:10px;background:var(--bg2);overflow:hidden}
 .lg summary{cursor:pointer;padding:9px 13px;font-weight:600;font-size:13px;display:flex;justify-content:space-between;gap:8px;list-style:none}
 .lg summary::-webkit-details-marker{display:none}
@@ -5002,7 +5002,7 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 .dmrow{display:flex;gap:9px;flex-wrap:wrap}
 .dm{padding:9px 15px;border-radius:11px;font-weight:700;font-size:13px;color:#fff;display:inline-flex;gap:7px;align-items:center;cursor:pointer}
 .dm.ig{background:linear-gradient(135deg,#f58529,#dd2a7b,#8134af)}.dm.wa{background:#25d366;color:#043}.dm.tg{background:#2aabee}
-.megalist{padding:4px 16px;background:var(--card);border:var(--b);border-radius:var(--r);max-height:440px;overflow:auto}
+.megalist{list-style:none;margin:0;padding:4px 16px;background:var(--card);border:var(--b);border-radius:var(--r);max-height:440px;overflow:auto}
 .megalist li{display:flex;justify-content:space-between;align-items:baseline;gap:4px 14px;flex-wrap:wrap;padding:10px 0}
 .megalist li+li{border-top:var(--b)}
 .megalist a{color:#fff;font-weight:700;overflow-wrap:anywhere}.megalist span{color:var(--mut);font-size:13px}
@@ -5227,7 +5227,8 @@ const D=document,$=id=>D.getElementById(id),ce=t=>D.createElement(t),fmt=n=>Math
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
 function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);const qs=p.toString();return path+(qs?('?'+qs):'');}
-let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,_sGen=0,_lastSeq=-1,es=null;
+let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_esDrop=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,_sGen=0,_lastSeq=-1,es=null;
+const _isSD=()=>D.body.classList.contains('scandone'),_canRep=()=>PHASE==='done'&&((!_wasScan&&!_isSD())||_esDrop);
 const _scanTimers=[];
 function _scanT(f,m){const i=setTimeout(f,m);_scanTimers.push(i);return i;}
 const odo={},_odoA={},_inV={},lastScan={running:false,handle:'',status:'',progress:''},_ld={},U=window.__U;
@@ -5462,7 +5463,7 @@ function _fullSrc(u){
 }
 async function _bmpBlur(u,sz,q){
   let v=!sz&&_imgC.get(u);if(v&&v.b)return v.b;
-  const g=_sGen,r=await fetch(u,_scanAC?{headers:{Accept:'image/webp,*/*'},signal:_scanAC.signal}:{headers:{Accept:'image/webp,*/*'}});if(!r.ok)throw 1;
+  const g=_sGen,r=await fetch(u,{headers:{Accept:'image/webp,*/*'},signal:_scanAC?_scanAC.signal:undefined});if(!r.ok)throw 1;
   const bl=await r.blob();if(_sGen!==g)throw 1;
   let o;v={bl:u[0]==='d'?0:bl};
   if(!sz){if(_imgC.size>=240){const k=_imgC.keys().next().value;_revU(_imgC.get(k).o);_imgC.delete(k);}_imgC.set(u,v);}
@@ -6081,7 +6082,7 @@ function seedWallFromCSE(){
    the leaks flooding in ("brrr") AND fills every generated panel exactly like a live run. */
 let _replayMedia=null,_replayKey='',_replayFetching=false,_replayed='',_wallSeeded='';
 function ensureReplayMedia(){
-  if(PHASE!=='done'||_wasScan||D.body.classList.contains('scandone'))return;
+  if(!_canRep())return;
   const k=JOB||PREFIX||'x',g=_sGen;if(_replayKey===k||_replayFetching||!(_lastRep&&_lastRep.total>0))return;
   _replayFetching=1;
   fetch(api('/api/replay-media')).then(r=>{if(!r.ok)throw 0;return r.json();})
@@ -6105,7 +6106,7 @@ function replayPool(){
   return out.concat(gal);
 }
 function maybeReplay(){
-  if(PHASE!=='done'||_wasScan||D.body.classList.contains('scandone')||!_assetsReady)return;
+  if(!_canRep()||!_assetsReady)return;
   const k=JOB||PREFIX||'x';if(_replayed===k)return;
   const w=$('livewall'),sub=$('wallsub');
   if(_wallSeeded!==k){
@@ -6175,7 +6176,7 @@ function applyReport(rep,byDomain){
 }
 function setStatus(s){
   const sc=Boolean(s.scan&&s.scan.running),tot=(s.report&&s.report.total)||0;
-  if(sc)_wasScan=true;
+  if(sc){_wasScan=true;if(es&&es.readyState===1)_esDrop=false;}else if(tot>0&&_esDrop)setTimeout(ensureReplayMedia,0);
   setPhase(sc?'scanning':(tot>0?'done':'idle'));
   if(s.scan){lastScan.running=sc;lastScan.handle=s.scan.handle||lastScan.handle;lastScan.status=s.scan.status||'';
     if(typeof renderCmd==='function')renderCmd(s.scan);
@@ -6439,7 +6440,7 @@ function resetReportTiles(){
   if(_ssTimer){clearTimeout(_ssTimer);_ssTimer=null;}
   if(_frOn&&_frRaf&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(_frRaf);_frRaf=0;_frOn=false;}
   for(const k in _odoA)delete _odoA[k];for(const k in odo)delete odo[k];
-  for(const k in _liveTiles)delete _liveTiles[k];_realShotDoms.clear();domCount={};_domSig={};_lastRep=null;_lastAssets=null;lastPulse=0;_wasScan=false;_cardPopped=false;
+  for(const k in _liveTiles)delete _liveTiles[k];_realShotDoms.clear();domCount={};_domSig={};_lastRep=null;_lastAssets=null;lastPulse=0;_wasScan=false;_esDrop=false;_cardPopped=false;
   REPLAY=false;if(D.body&&D.body.classList)D.body.classList.remove('replaying');if($('wallsub'))$('wallsub').textContent='— live';
   if(typeof mileIdx!=='undefined')mileIdx=0;
   _grpMap.forEach(r=>{if(r&&r.det&&r.det._retryT){clearTimeout(r.det._retryT);r.det._retryT=null;}});
@@ -6509,7 +6510,7 @@ function onSnapshot(e){
   applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();
   if(PHASE==='idle'&&U&&U.sessions)_idleForm();
   if(s.assets){_pAst=s.assets;_schedCommit();}
-  if(PHASE==='done'&&!_wasScan&&!D.body.classList.contains('scandone'))
+  if(_canRep())
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
   if(s.report&&s.report.phase==='scanning'){
     const seed=(s.recent||[]).slice(-40);
@@ -6548,7 +6549,7 @@ function _pollTick(){
   const settled=PHASE==='done'&&!lastScan.running&&_lastRep&&_lastRep.phase==='done'&&es&&es.readyState===1;
   if(settled){if(!_wasScan||_donePolls>=2){_stopPoll();return;}_donePolls++;}else{_donePolls=0;}
   const g=_sGen;
-  if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{if(_sGen!==g||(D.body.classList.contains('scandone')&&s.scan&&s.scan.running)||(s.seq!=null&&s.seq<_lastSeq))return;if(s.seq!=null)_lastSeq=s.seq;_pSt=null;applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();}).catch(()=>{});
+  if(typeof applyReport==='function')fetch(api('/api/state',{slim:'1'})).then(r=>r.json()).then(s=>{if(_sGen!==g||(_isSD()&&s.scan&&s.scan.running)||(s.seq!=null&&s.seq<_lastSeq))return;if(s.seq!=null)_lastSeq=s.seq;_pSt=null;applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();}).catch(()=>{});
 }
 function openStream(skipSeq,skipVer){
   if(es){try{es.close()}catch(e){}}
@@ -6558,9 +6559,9 @@ function openStream(skipSeq,skipVer){
   es.addEventListener('assets',onAssets);
   es.addEventListener('batch',onBatch);
   es.addEventListener('done',()=>{$('livetx').textContent='DONE';});
-  let badge='';
-  es.onerror=()=>{const b=$('statusbadge');if(b.textContent!=='● reconnecting…')badge=b.textContent;b.textContent='● reconnecting…';_armPoll();};
-  es.onopen=()=>{const b=$('statusbadge');if(badge&&b.textContent==='● reconnecting…')b.textContent=badge;_maybeStopPoll();};
+  let badge='',rc='● reconnecting…';
+  es.onerror=()=>{if(PHASE==='scanning'&&!_isSD())_esDrop=true;const b=$('statusbadge');if(b.textContent!==rc)badge=b.textContent;b.textContent=rc;_armPoll();};
+  es.onopen=()=>{const b=$('statusbadge');if(badge&&b.textContent===rc)b.textContent=badge;_maybeStopPoll();};
 }
 function __boot(){
   _initVis();
