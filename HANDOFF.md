@@ -273,6 +273,7 @@ types only. Several modules share a name with `app/` but are newer; keep the two
 | `build_gallery.py`, `build_google_shots.py`, `google_shots.py` | gallery + Google-Images style grids (from CSE data; the Incogniton browser path is off on the VPS) |
 | `export_dmca.py`, `make_report.py`, `report_to_pdf.py`, `dmca_finder.py` | DMCA export (LIKELY / POSSIBLE), report, abuse contacts |
 | `title_aliases.py`, `username_variations.py`, `slug_probe.py`, `web_search.py`, `collect_images.py`, `recovery_demo.py` | alias harvest, variants, helpers imported by the steps |
+| `mega_packs.py` | Mega folders under her names on leakshaven.com + onlyshare.io (free JSON search, ~1 s, beside the 8 steps) → `{prefix}.mega.json` → `report.mega`, the site counts, the link export and the "Mega folders" section; a report from before it is searched on its first opening. The mega.nz URL is behind a captcha / ad link: never fetched |
 | `chat_proxy.py` | `POST /api/chat` → DeepSeek; reads `kb.json` if present (not shipped here; chat runs without it) |
 | `web_common.py`, `fetch_common.py`, `netloc.py`, `leak_evidence.py`, `browser_common.py`, `connect_incogniton.py` | SSE, fetch (curl_cffi, urllib fallback), host rules, browser glue |
 | `bruqi_detection_map.json`, `fake_aggregators.txt` | known leak domains + URL templates; SEO-spam hosts to drop |
