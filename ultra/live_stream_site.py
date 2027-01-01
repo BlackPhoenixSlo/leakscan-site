@@ -29,6 +29,7 @@ import argparse, collections, gzip, hashlib, html, itertools, json, os, random, 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit as _urlsplit
 
+import google_browser
 import mega_packs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1913,6 +1914,7 @@ class ScanJob:
                     _BIG_SCAN_QUEUE.remove(self)
                     _BIG_SCAN_CV.notify_all()
             rc1 = rc2 = None
+            late_google = False
             found, found_set = [], set()
             found_lock = threading.Lock()
             crawled_set = set()
@@ -1980,12 +1982,15 @@ class ScanJob:
                     pump["thread"].start()
                     rc_scan = self._run_pipeline(p1_scan, line_cb=_on_scan_line)
                     scan_running["on"] = False
-                    if t_cse:
+                    if t_cse and not google_browser.configured():
                         t_cse.join()
                     rc1 = rc_scan if rc_scan else cse_rc.get("rc", 0)
                     if pump["thread"]:
                         self._log("  … finishing the last live crawl wave before the full deep pass (no data lost) …")
                         pump["thread"].join()
+                    if t_cse and t_cse.is_alive():
+                        late_google = True
+                        self._log("  … Google is still answering: the deep crawl starts without waiting for it …")
                 if got_big and not self._cancelled:
                     self._set(phase="crawl", status="phase 2/2 · deep crawl (live)")
                     self._log("── PHASE 2/2 · deep crawl — full depth over every domain, real media streams in live, deduped ──")
@@ -1996,6 +2001,10 @@ class ScanJob:
                         self._cancel_ev.wait(0.5)
                     if not self._cancelled:
                         rc2 = self._run_pipeline(phase2)
+                    if late_google:
+                        t_cse.join()
+                        if not self._cancelled:
+                            self._run_pipeline(common + ["--only", "gshots"])
             finally:
                 if got_big:
                     with _BIG_SCAN_CV:
@@ -2387,6 +2396,7 @@ def _delete_session_now(slug: str):
     except Exception as e:
         return False, str(e)
     if prefix and os.path.basename(prefix).startswith("webscan_"):
+        google_browser.forget(os.path.join(HERE, WEBSCAN_DIR), _aliases_for(prefix))
         _wipe_webscan_scratch(prefix)
     return True, ""
 

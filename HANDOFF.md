@@ -269,7 +269,7 @@ types only. Several modules share a name with `app/` but are newer; keep the two
 | `leak_scanner.py` | step `scan`: which of the ~375 domains in `bruqi_detection_map.json` host the handle |
 | `build_linkcards.py` | synthetic "leak index" browser screenshots (Playwright; skipped without it) |
 | `discovery_seed.py`, `leak_crawler.py`, `seed_url_crawl.py`, `clean_crawl.py`, `slug_triage.py`, `expand_variants.py` | seed, deep crawl, clean, triage, mirror variants |
-| `build_cse.py`, `cse_scanner.py` | step `cse`: Google Custom Search (web + image) |
+| `build_cse.py`, `google_browser.py`, `cse_scanner.py` | step `cse`: google.com in a Browserbase browser, Google Custom Search (web + image) as backup |
 | `build_gallery.py`, `build_google_shots.py`, `google_shots.py` | gallery + Google-Images style grids (from CSE data; the Incogniton browser path is off on the VPS) |
 | `export_dmca.py`, `make_report.py`, `report_to_pdf.py`, `dmca_finder.py` | DMCA export (LIKELY / POSSIBLE), report, abuse contacts |
 | `title_aliases.py`, `username_variations.py`, `slug_probe.py`, `web_search.py`, `collect_images.py`, `recovery_demo.py` | alias harvest, variants, helpers imported by the steps |
@@ -297,7 +297,8 @@ Scan output lands in `ultra/webscans/`, session sidecars in `ultra/.live_session
 Run order per scan: title-harvest aliases (`title_aliases.py`, plain HTTP) → phase 1 = `scan` ‖ `cse` (two concurrent
 subprocesses; partial crawl waves start on domains as `scan` prints `FOUND <domain>`) → phase 2 =
 `seed,crawl,clean,triage,gallery,gshots,export` with `--resume-crawl`. One pipeline subprocess at a time across all
-sessions (a second scan shows "queued"). The exact commands are printed in the scan console.
+sessions (a second scan shows "queued"). With Browserbase keys phase 2 does not wait for a late `cse`; its grids are then drawn after
+phase 2. The exact commands are printed in the scan console.
 
 ### API contract (from `ultra/live_stream_site.py`)
 
@@ -357,7 +358,9 @@ Tests: `app/tests/test_ultra_routes.py`. Deploy (owner's VPS; `ultra/` is the so
 
 | Var | Does |
 |---|---|
-| `GOOGLE_API_KEY`, `GOOGLE_CSE_ID` | step `cse` (web + image search); without them `cse` stops at "CSE not configured" with no Google call |
+| `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` | step `cse` order: google.com without proxy → CSE API (ends after 2 empty or failed calls) → google.com through the paid proxy, only when there is nothing at all → the client's last saved results. Without both keys: CSE API only |
+| `GOOGLE_BB_RACE` (3), `GOOGLE_BB_SESSIONS` (4), `GOOGLE_BB_SECONDS` (40), `GOOGLE_BB_PAGES` (12), `GOOGLE_BB_DAILY` (500), `GOOGLE_BB_PROXY_SESSIONS` (2; 0 = never proxy), `GOOGLE_BB_PROXY_SECONDS` (40), `GOOGLE_LINK_SECONDS` (45) | its limits: sessions side by side / per scan, seconds, page loads per scan / day, proxied sessions + seconds, opening result links |
+| `GOOGLE_API_KEY`, `GOOGLE_CSE_ID` | step `cse` (web + image search); without them and without Browserbase `cse` stops at "CSE not configured" with no Google call |
 | `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, `CHAT_MAX_TOKENS` | chat (700 tokens/answer, last 8 turns) |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME` | "mail me the links" |
 | `DM_INSTAGRAM`, `DM_WHATSAPP`, `DM_TELEGRAM` | contact buttons |
@@ -369,10 +372,10 @@ Tests: `app/tests/test_ultra_routes.py`. Deploy (owner's VPS; `ultra/` is the so
 
 | Service | Spend |
 |---|---|
-| Google CSE (paid after the free daily quota) | step `cse`: up to 2 + 15 web + 6 image = **≤ 23 calls**; `no_cse` = 0 |
+| Google CSE (paid after the free daily quota) | step `cse`: up to 2 + 15 web + 6 image = **≤ 23 calls**; 0 when google.com answered in the browser; `no_cse` = 0 |
 | DeepSeek | 0 per scan; 1 call per chat message |
 | SMTP | 1 mail per "mail me" |
-| Browserbase | none (not used by this build) |
+| Browserbase | no proxy: ~30 browser seconds ≈ $0.001. Proxied (last resort): ~0.9 MB ≈ $0.011, at most **10 MB per client for ever** (all names, sessions, rescans), kept in `webscans/google_proxy_ledger.json`. No readable ledger = no proxy; create it once per volume: `docker exec leakstream-app python3 google_browser.py init webscans` |
 | Leak sites | free, but a full crawl is minutes of outbound requests to ~375 adult hosts from the server's IP |
 
 Same consent and display rules as section 6: scan only creators who asked, blur by default.

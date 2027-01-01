@@ -35,19 +35,25 @@ def cse_available():
 # Every _call() that returns a response is one billed Google CSE query. This counter lets a run
 # report EXACTLY how many queries it spent (build_cse prints it), instead of the derived ceiling.
 _CALLS = 0
+_TRIED = 0    # the failed ones too
 
 
 def reset_calls():
-    global _CALLS
-    _CALLS = 0
+    global _CALLS, _TRIED
+    _CALLS = _TRIED = 0
 
 
 def calls_spent():
     return _CALLS
 
 
+def calls_tried():
+    return _TRIED
+
+
 def _call(query, key, cx, start=1, timeout=20, search_type=None):
-    global _CALLS
+    global _CALLS, _TRIED
+    _TRIED += 1
     p = {"key": key, "cx": cx, "q": query, "num": 10, "start": start, "safe": "off"}
     if search_type:                     # e.g. "image" → Google IMAGE search (actual indexed images)
         p["searchType"] = search_type
@@ -254,13 +260,13 @@ def cse_search_deep(query, max_calls=15, api_key=None, cx=None, timeout=20,
 
 
 def cse_search_wide(queries, max_calls=15, api_key=None, cx=None, timeout=20,
-                    q_budget=1900, on_progress=None):
+                    q_budget=1900, on_progress=None, give_up=0):
     """Multi-seed exclude-reset widening. Same idea as cse_search_deep but CYCLES
     through several seed queries (e.g. the base query + `<h> nude` + `<h> porn`) so
     different phrasings surface different leak sites — while sharing ONE exclusion
     set across all seeds, so every later call `-site:`-excludes every domain any
     seed has seen. Stops after a full cycle of seeds adds nothing new. Returns
-    (items, google_total_from_first_call)."""
+    (items, google_total_from_first_call). `give_up`: stop when that many calls of this run found nothing."""
     key = api_key or os.environ.get("GOOGLE_API_KEY", "")
     cid = cx or os.environ.get("GOOGLE_CSE_ID", "")
     if not key or not cid:
@@ -301,7 +307,7 @@ def cse_search_wide(queries, max_calls=15, api_key=None, cx=None, timeout=20,
                         f"+{new_doms} domains ({len(excl)} excluded next)")
         # stop only after a WHOLE cycle of seeds yields nothing new
         dry = dry + 1 if added == 0 else 0
-        if dry >= len(queries):
+        if dry >= len(queries) or (give_up and not items and _TRIED >= give_up):
             break
     return items, total
 
@@ -358,7 +364,7 @@ def _parse_image_items(d):
 
 
 def cse_image_search(queries, max_calls=9, api_key=None, cx=None, timeout=20,
-                     q_budget=1900, on_progress=None):
+                     q_budget=1900, on_progress=None, give_up=0):
     """Google IMAGE search (searchType=image) across several seed queries, sharing ONE `-site:`
     exclusion set so each later call surfaces NEW hosts' images. Returns actual Google-indexed
     leak IMAGES (Google-hosted thumbnails) for the keywords — not web-page pagemap images. Deduped
@@ -398,7 +404,7 @@ def cse_image_search(queries, max_calls=9, api_key=None, cx=None, timeout=20,
             on_progress(f"image call {call+1}/{max_calls} [{base[:24]}]: +{added} images "
                         f"({len(out)} total)")
         dry = dry + 1 if added == 0 else 0
-        if dry >= len(queries):
+        if dry >= len(queries) or (give_up and not out and _TRIED >= give_up):
             break
     return out
 

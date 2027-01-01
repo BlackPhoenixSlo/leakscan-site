@@ -339,10 +339,10 @@ STEPS = [
                         and not c.get("fast") else None),
          optional=True),
     dict(id="cse", title="6a · Google CSE scan",
-         desc="build_cse.py — headless Google Programmable Search (API, no browser): sites Google "
+         desc="build_cse.py — google.com in a remote browser (Browserbase keys set) or Google Programmable Search: sites Google "
               "indexes her on + top public results + base64 thumbnails -> {prefix}.cse.json "
-              "(the report's 'Also all over Google' section). Reliable — no /sorry captcha wall.",
-         cmd=lambda c: ([PY, "build_cse.py", "--name", c["name"], "--strong", c["strong"],
+              "(the report's 'Also all over Google' section).",
+         cmd=lambda c: ([PY, "build_cse.py", "--name", c["name"], "--strong", c["strong"], "--client-names", c["alias_csv"],
                          "--out", f"{c['prefix']}.cse.json"]
                         if os.path.exists(_p(c, "build_cse.py")) else None),
          optional=True),
