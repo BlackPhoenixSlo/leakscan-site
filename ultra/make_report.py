@@ -733,10 +733,6 @@ background:linear-gradient(135deg,#241b4d,#1c1e3d);border:1px solid #3a2f6b;bord
 border:1px solid var(--line);padding:7px 13px;border-radius:999px;font-size:13px}}
 .toggle .dot{{width:34px;height:19px;border-radius:999px;background:#33365e;position:relative;transition:.2s}}
 .toggle .dot::after{{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;transition:.2s}}
-.strip{{overflow:hidden;position:relative;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}}
-.strip .track{{display:flex;gap:14px;width:max-content;padding:14px 0;animation:marq var(--dur,60s) linear infinite}}
-.strip:hover .track{{animation-play-state:paused}}
-@keyframes marq{{from{{transform:translateX(0)}}to{{transform:translateX(-50%)}}}}
 .mt{{position:relative;margin:0;height:220px;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#0e131c;cursor:pointer;flex:0 0 auto}}
 .mt:first-child{{margin-left:14px}}
 .mt.port{{width:165px}}.mt img{{height:100%;width:auto;max-width:none;display:block;object-fit:cover;filter:blur(20px) brightness(.7);transform:scale(1.06);transition:.25s}}

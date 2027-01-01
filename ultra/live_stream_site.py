@@ -3471,18 +3471,18 @@ _JS_MANGLE_SYMS = (
     "wallCount", "trimWall", "hostLink", "shortUrl", "checkMile",
     "setNum", "loadImg", "favFor", "hostOf", "openScan", "initChat",
     "copyText", "sessLink", "domRepImg", "addMsg", "sendChat",
-    "_replayFetching", "_ssChunkTimer", "_cardAutoSaved", "_realShotDoms",
+    "_replayFetching", "_cardAutoSaved", "_realShotDoms",
     "_assetsReady", "_exportWired", "_cardPopped", "_replayMedia",
     "_replayDone", "_replayNext", "_replayRest", "_topReplay", "_wallAt", "_wallSeeded", "_lastAssets", "_dropLiveTile",
     "_makeLinkLi", "_liveTiles", "_donePolls", "_replayKey",
-    "_replayed", "_assetSig", "_gdeepSig", "_gdeepGen", "_heroSeen",
+    "_replayed", "_assetSig", "_gdeepSig", "_heroSeen",
     "_ssStamps", "_ssPool", "_ssSeen", "_ssTimer", "_relTiles",
     "_addPanel", "_shotPill", "_wallSlot", "_wallPump", "_wallQ",
     "_lastRep", "_hidePop", "_sessSig", "_chatWired", "_stale",
     "_updProg", "domCount", "repPages", "featInit", "lastScan",
     "lastPulse", "wallSeen", "mileIdx", "chatBusy", "SCAN_OPTS",
     "HERO_FACES", "SS_MAXPANELS", "REPLAY_MEDIA_CAP", "WALL_MAX",
-    "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
+    "WALL_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
     "_byDom", "_doms", "_domSig", "_odoA", "_wasScan", "_pollId", "_pollTick", "_stopPoll", "_armPoll", "_maybeStopPoll",
     "_scanTimers", "_scanT", "_wireCancel", "_sGen", "_lastSeq", "_wallIn", "_scanAC", "_esDrop", "_canRep", "_isSD", "_flushLog", "_trimLog", "_logN", "LOG_CAP", "_ssHC", "PREF", "prefIx", "_wallMark",
@@ -4981,7 +4981,6 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 .wtile .cap a.hostln,.shot .cap a.hostln{color:inherit;position:relative;z-index:2;pointer-events:auto}
 .wtile .cap a.hostln:hover{color:var(--acc);text-decoration:underline}
 .shot .cap a.hostln:hover{text-decoration:underline}
-.wtile .cap .c{color:var(--acc2);flex:0 0 auto}
 .wtile .stamp{top:7px;left:7px;font-size:10px;padding:2px 6px}
 .wtile .rv{font-size:15px}
 .toplist{padding:14px 16px;display:flex;flex-direction:column;gap:7px;background:var(--card);border:var(--b);border-radius:var(--r);counter-reset:tr}
@@ -5079,7 +5078,7 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
     <div class=askans id=askans></div>
     <form class=askpill id=askform autocomplete=off>
       <input id=askinput type=text maxlength=1000 placeholder="Ask anything — leaks, DMCA, or how this works…" autocomplete=off>
-      <button class=askgo id=asksend type=submit aria-label=Ask>➤</button>
+      <button class=askgo type=submit aria-label=Ask>➤</button>
     </form>
   </div>
 
@@ -5443,7 +5442,6 @@ async function copyText(t){
 }
 async function copyShareLink(){if(!JOB)return;const url=shareLink();
   toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);}
-if(featInit&&Object.values(DM).some(Boolean))_need('actions',()=>renderDM(DM),1);
 [['copyall','actions',()=>copyLinks('')],['mailbtn','actions',()=>sendMailLinks()],['sharebtn','',()=>copyShareLink()],['cardbtn','card',()=>buildCard()]].forEach(([id,k,f])=>{$(id).onclick=()=>_need(k,f);});
 const _revU=u=>u&&URL.revokeObjectURL&&URL.revokeObjectURL(u);
 const _hidePop=()=>{$('cardpop').classList.remove('show');const im=$('cardimg');if(im)im.removeAttribute('src');_revU(_cardUrl);_cardUrl='';};
@@ -5653,7 +5651,7 @@ const PREF=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','n
 const prefIx=h=>{const p=nw(h).split('.');return PREF.indexOf(p.length>=2?p.slice(-2).join('.'):h);};
 // _ssHC counts every image: the panels are ordered by it, not by the capped pool
 function feedSiteShot(t){if(!t||!t.src||_ssSeen.has(t.src))return;const h=nw(t.host)||'?';if((_ssHC[h]=(_ssHC[h]||0)+1)>SS_PER||_ssPool.length>=720&&prefIx(h)<0)return;_ssSeen.add(t.src);_ssPool.push(t);}
-let _ssTimer=null,_ssChunkTimer=null;
+let _ssTimer=null;
 function scheduleSiteShot(){if(!_ssTimer)_ssTimer=setTimeout(()=>{_ssTimer=null;_wSS=true;_schedCommit();},1200);}
 function fillPanel(lead,pool){
   const out=lead.slice(0,SS_PER);
@@ -5747,7 +5745,7 @@ function gMasonryPanel(q,tiles,handle){
       (st?`<span class=gm>${st}</span>`:'')+`</div><div class=gx>${esc(nm+' '+caps[i%8])}</div>`+
       (src?`<div class=gu>${esc(cap1(src))}</div>`:`<div class="gu mut">${esc(nm)}</div>`)+(lk?'</a>':'</div>');
   }).join('');
-  return `<div class="gspanel gsmob"><div class=gp>${gMobHead(q)}<div class=gsm>${cells}</div><div class=gl>${_IC_MAG}<span>${esc(q)}</span></div></div></div>`;
+  return `<div class="gspanel"><div class=gp>${gMobHead(q)}<div class=gsm>${cells}</div><div class=gl>${_IC_MAG}<span>${esc(q)}</span></div></div></div>`;
 }
 function gWebPanel(q,rows){
   const rr=rows.map(r=>{const d=nw(r.dom),f=favFor(d);
@@ -5755,7 +5753,7 @@ function gWebPanel(q,rows){
       `<div class=ws><span class=wn>${esc(cap1(d.split('.')[0]))}</span><span class=wu>https://www.${esc(d)}</span></div><span class=wk>&#8942;</span></div>`+
       `<span class=wi>${esc(r.title)}</span><div class=wp>${esc(r.snip)}</div></a>`;
   }).join('');
-  return `<div class="gspanel gsmob"><div class=gp>${gMobHead(q,'All')}<div class=wl>${rr}</div>`+
+  return `<div class="gspanel"><div class=gp>${gMobHead(q,'All')}<div class=wl>${rr}</div>`+
     `<div class=gn><span class=wb>&#8249;</span><div class=wi2>${_IC_MAG}<span>${esc(q)}</span>${_IC_MIC}</div><span class=wb>&#8943;</span></div></div></div>`;
 }
 function orgRows(rep){
@@ -5767,7 +5765,7 @@ function orgRows(rep){
     push((pg&&pg.url)||'https://'+dm,dm,h+' leaks — '+dm,d.n,'@'+h+"'s leaked content indexed on "+dm+' — '+fmt(d.n||0)+' files …');});
   return out;
 }
-let _gdeepSig='',_gdeepGen=0,_gdeepRows=null,_gdeepNext=0,_gdeepNP=0,_gdeepH='',_gdeepRep=null,_galsoSig='';
+let _gdeepSig='',_gdeepRows=null,_gdeepNext=0,_gdeepNP=0,_gdeepH='',_gdeepRep=null,_galsoSig='';
 function renderGoogleDeep(){
   const box=$('gsearchsec'),strip=$('gstrip');if(!box||!strip||!_lastRep)return;
   const wv=['leaks','onlyfans leaked','nudes','leaked video','gallery','sextape','xxx','porn'];
@@ -5783,7 +5781,7 @@ function renderGoogleDeep(){
   if(!rows.length){if(!box.hidden)box.hidden=true;return;}
   const sig=h+'|'+(rep.google_total||0)+'|'+rows.length+'|'+(rows[rows.length-1]?rows[rows.length-1].dom:'');
   if(sig===_gdeepSig&&strip.children.length>0)return;
-  _gdeepSig=sig;++_gdeepGen;const nP=Math.min(24,Math.ceil(rows.length/7));
+  _gdeepSig=sig;const nP=Math.min(24,Math.ceil(rows.length/7));
   $('gslead').innerHTML='Reconstructed from Google’s live index (Custom Search) — every public page where @'+esc(h)+' surfaces, as search-result links. Drag sideways to browse all '+nP+'.';
   const have=strip.children.length;
   let next=have;
@@ -5808,7 +5806,7 @@ function enableDrag(el){
 }
 
 const _grpMap=new Map(),_topMap=new Map();let _grpSig='',_topSig='',_megaSig='';
-function renderGroups(byDomain,domains){
+function renderGroups(domains){
   const wrap=$('groups');if(!wrap)return;
   const sig=domains.map(d=>d.domain+':'+d.n).join(',');
   let dirtyOpen=false;
@@ -5964,18 +5962,17 @@ function _flushFeed(list){
   feed.insertBefore(frag,feed.firstChild);
   while(feed.children.length>60)feed.removeChild(feed.lastChild);
 }
-function pushFeed(ev,flash){_pFeed.push(ev);if(_pFeed.length>120)_pFeed.splice(0,_pFeed.length-60);_schedCommit();}
+function pushFeed(ev){_pFeed.push(ev);if(_pFeed.length>120)_pFeed.splice(0,_pFeed.length-60);_schedCommit();}
 /*@end:scan*/
 
 /*@split:report*/
-const wallSeen=new Set(),WALL_MAX=20,WALL_DRIP=140,_wallQ=[],CSE_DRIP=140,REPLAY_MEDIA_CAP=216;
+const wallSeen=new Set(),WALL_MAX=20,WALL_DRIP=140,_wallQ=[],REPLAY_MEDIA_CAP=216;
 let _wallSlot=0,_wallPump=null,_wallAt=0,_replayDone=[],_replayNext=0,_replayRest=[],_wallCnt=-1;
 function wallKey(u){try{const x=new URL(u);return (x.hostname+x.pathname).toLowerCase().replace(/\/+$/,'').replace(/-\d{2,4}x\d{2,4}(\.[a-z0-9]+)$/,'$1');}catch(e){return (u||'').split('?')[0].toLowerCase();}}
 function wallCount(){const w=$('livewall'),n=w.querySelectorAll('.wtile').length;if(n!==_wallCnt){_wallCnt=n;_tx($('wallcount'),n+' shown');}const e=w.querySelector('.wallempty');if(n&&e)e.remove();}
 function trimWall(){const w=$('livewall');while(w.querySelectorAll('.wtile').length>WALL_MAX)w.removeChild(w.lastElementChild);}
 function addWallTile(t){
   const w=$('livewall'),e=w.querySelector('.wallempty');if(e)e.remove();
-  t.onclick=()=>{const on=t.classList.toggle('show');if(on)_revealEl(t.querySelector('img'));};
   const ts=w.querySelectorAll('.wtile');
   if(ts.length>=WALL_MAX){
     const top=typeof matchMedia==='function'&&matchMedia('(max-width:720px)').matches?6:ts.length,old=ts[_wallSlot%top];
@@ -6009,7 +6006,7 @@ function pushWall(ev){
   pumpWall();
 }
 function buildWallTile(ev,im){
-  const t=ce('div');t.className='wtile';im.className='wimg';
+  const t=ce('div');t.className='wtile';
   if(ev.url){const a=ce('a');a.className='wlink';a.href=ev.url;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}else t.appendChild(im);
   t.insertAdjacentHTML('beforeend',`<div class=stamp>${ev.imgsrc?'CSE':'LEAK'}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||(ev.domain||'')}</span></div>`);
   t.onclick=()=>{const on=t.classList.toggle('show');if(on)_revealEl(im);};return t;
@@ -6045,7 +6042,7 @@ function pumpWall(){
     // one image per step, never a burst: every /media call reaches a leak site
     const ev=_wallQ.shift();let delay=WALL_DRIP;
     if(ev.imgsrc){
-      const el=ce('img');el.decoding='async';_setBlur(el,ev.imgsrc);addWallImg(ev,el,ev.imgsrc);delay=CSE_DRIP;
+      const el=ce('img');el.decoding='async';_setBlur(el,ev.imgsrc);addWallImg(ev,el,ev.imgsrc);
     }else if(PHASE!=='scanning'&&!replayWants(ev)){
       const d=_replayDone[_replayNext++%_replayDone.length],el=ce('img'),c=_imgC.get(d.u);
       el.decoding='async';el.dataset.full=d.u;el.src=_isRev()?_fullSrc(d.u):((c&&c.b)||d.u);
@@ -6165,7 +6162,7 @@ function applyReport(rep,byDomain){
   _tx($('subline'),rep.total?"Real-time map of everywhere this creator's content has been reposted — grouped links, screenshots, and Google hits.":(sc?"Scanning… results are filling in live below.":"No scan yet — enter a handle below and hit Start."));
   const fe=$('feed');if(fe&&fe.hidden!==!sc)fe.hidden=!sc;
   renderBars(rep.domains);
-  if(byDomain){renderGroups(_byDom,rep.domains);renderTop(_byDom,rep.domains);}
+  if(byDomain){renderGroups(rep.domains);renderTop(_byDom,rep.domains);}
   if(rep.mega&&rep.mega.length)_need('actions',()=>renderMega((_lastRep||{}).mega),1);
   else{const s=$('megasec');if(s&&!s.hidden)s.hidden=true;}
   if(typeof renderLiveSiteTiles==='function')renderLiveSiteTiles();
@@ -6446,7 +6443,7 @@ function resetReportTiles(){
   _grpMap.forEach(r=>{if(r&&r.det&&r.det._retryT){clearTimeout(r.det._retryT);r.det._retryT=null;}});
   _barMap.clear();_grpMap.clear();_topMap.clear();_barsSig='';_grpSig='';_topSig='';_galsoSig='';_megaSig='';_progSig='';_wallCnt=-1;
   _pSt=null;_pAst=null;_pEnd=null;_pTst=null;_pExp={busy:false};_pFeed.length=0;_pWall.length=0;_pShot.length=0;_pLog.length=0;_pLogR=null;_pScM=null;_wSS=false;_wGD=false;_pPulse=null;_pMile=null;_gdeepRows=null;_gdeepNext=0;_gdeepNP=0;_gdeepH='';_gdeepRep=null;
-  renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_wallAt=0;_replayDone=[];_replayNext=0;_replayRest=[];_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
+  renderedShots.clear();_assetSig='';_gdeepSig='';_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_wallAt=0;_replayDone=[];_replayNext=0;_replayRest=[];_assetsReady=false;
   _revU(_cardUrl);_cardUrl='';
   if($('cardpop')&&$('cardpop').classList)$('cardpop').classList.remove('show');
   if($('cardimg')){if($('cardimg').removeAttribute)$('cardimg').removeAttribute('src');else $('cardimg').src='';}
@@ -6465,7 +6462,7 @@ function maybeAutoSaveCard(done){_flushNow();   // hidden tab: the final numbers
   const k=JOB||'x';if(_cardAutoSaved===k||!((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))return;_cardAutoSaved=k;buildCard({done:done===true});}
 function streamScan(){
   if(streamScan._es){try{streamScan._es.close()}catch(e){}}
-  const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;const log=$('scanlog');
+  const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;
   se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);if(s.lines&&s.lines.length){_pLog.length=0;_pLogR=s.lines.join('\n')+'\n';}_pScM=s;_schedCommit();});
   se.addEventListener('lines',e=>{const d=JSON.parse(e.data);if(d.lines&&d.lines.length){_pLog.push(...d.lines);if(_pLog.length>LOG_CAP)_pLog.splice(0,_pLog.length-LOG_CAP);}if(d.scan)_pScM=d.scan;_schedCommit();});
   se.addEventListener('end',e=>{const s=JSON.parse(e.data);_pScM=s;_pEnd=s;lastScan.running=false;se.close();
@@ -6514,7 +6511,7 @@ function onSnapshot(e){
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
   if(s.report&&s.report.phase==='scanning'){
     const seed=(s.recent||[]).slice(-40);
-    seed.forEach((ev,i)=>_scanT(()=>{if(typeof pushFeed==='function')pushFeed(ev,true);pushWall(ev);},i*120));
+    seed.forEach((ev,i)=>_scanT(()=>{if(typeof pushFeed==='function')pushFeed(ev);pushWall(ev);},i*120));
   }
 }
 function onAssets(e){
