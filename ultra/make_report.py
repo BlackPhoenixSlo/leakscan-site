@@ -12,13 +12,14 @@ so the report and the paste-ready takedown files always agree. Adds:
     python3 make_report.py --prefix examplec --slug examplefit \
         --name "Jane Example" --brand "Example Fit" --out examplec-report.html
 
-Reads: exports/<slug>_<stamp>/metadata.jsonl, <prefix>.crawl.json, <prefix>.takedown.csv,
-optional <prefix>.live.csv.  Price anchors: 150 leaks -> €250, scaling on the old
-2500-slope but capped at €500 one-time, plus a €200–€250 recurring monthly fee.
+Reads: exports/<slug>_<stamp>/metadata.jsonl and <prefix>.crawl.json.  Price anchors:
+150 leaks -> €250, scaling on the old 2500-slope but capped at €500 one-time, plus a
+€200–€250 recurring monthly fee.
 """
 import argparse, base64, html, io, json, os, re, sys
 from datetime import date
 from netloc import registrable_domain, echo_only_domains, canon_url, load_top_drop
+from web_common import load_env
 
 try:
     from PIL import Image
@@ -31,6 +32,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def un(u): return re.sub(r"[^a-z0-9]", "", (u or "").lower())
 def esc(s): return html.escape(s or "", quote=True)
+def _href(u):
+    """href for a scanned URL; '' (plain text, no link) unless it is http(s)."""
+    return f' href="{esc(u)}"' if re.match(r"\s*https?://", u or "", re.I) else ""
+def _js(v):
+    """JSON for an inline <script>: a '</script>' inside a URL must not close it."""
+    return json.dumps(v).replace("<", "\\u003c")
 
 
 def _photo_sig(url):
@@ -41,21 +48,6 @@ def _photo_sig(url):
     base = url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1].lower()
     nums = re.findall(r"\d+", base)
     return "n" + nums[0] if nums else base or url
-
-
-def _load_env(path=None):
-    """Minimal .env loader so the client CTA can read DM_INSTAGRAM / DM_TELEGRAM."""
-    path = path or os.path.join(HERE, ".env")
-    if not os.path.exists(path):
-        return
-    for ln in open(path, encoding="utf-8"):
-        ln = ln.strip()
-        if not ln or ln.startswith("#") or "=" not in ln:
-            continue
-        key, val = ln.split("=", 1)
-        key, val = key.strip(), val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = val
 
 
 def data_uri(path, maxpx=1000, quality=70):
@@ -408,7 +400,7 @@ def main():
     cse_site_doms = {registrable_domain(s.get("domain", "")) for s in (cse.get("sites") if cse else [])}
     cse_site_doms.discard("")
     n_sites_total = len({registrable_domain(d) for d in likely_dom} | cse_site_doms)
-    _load_env()
+    load_env(os.path.join(HERE, ".env"))
     ig = os.environ.get("DM_INSTAGRAM", "").strip().lstrip("@")
     tg = os.environ.get("DM_TELEGRAM", "").strip().lstrip("@")
 
@@ -468,7 +460,7 @@ def links_block(dom_map):
     """Collapsible, grouped, scrollable list of every URL (printed at the bottom)."""
     blocks = ""
     for d in sorted(dom_map, key=lambda x: -len(dom_map[x])):
-        items = "".join(f'<li><a href="{esc(u)}" target="_blank" rel="noopener">{esc(u)}</a></li>'
+        items = "".join(f'<li><a{_href(u)} target="_blank" rel="noopener">{esc(u)}</a></li>'
                         for u in sorted(set(dom_map[d])))
         blocks += (f'<details class="lg"><summary>{esc(d)} <span class="mut">· {len(set(dom_map[d]))}</span></summary>'
                    f'<ul class="lk">{items}</ul></details>')
@@ -478,11 +470,11 @@ def links_block(dom_map):
 def _tile(src, cap, href, portrait, is_data):
     caphtml = esc(cap)
     if href:
-        caphtml = (f'<a href="{esc(href)}" target="_blank" rel="noopener" '
+        caphtml = (f'<a{_href(href)} target="_blank" rel="noopener" '
                    f'onclick="event.stopPropagation()">{esc(cap)} ↗</a>')
     ref = '' if is_data else ' referrerpolicy="no-referrer"'
     return (f'<figure class="mt{" port" if portrait else ""}">'
-            f'<img loading="lazy"{ref} src="{src}" draggable="false" '
+            f'<img loading="lazy"{ref} src="{esc(src)}" draggable="false" '
             f'onerror="this.closest(\'figure\').classList.add(\'broken\')">'
             f'<span class="lk2">\U0001f51e tap</span>'
             f'<figcaption>{caphtml}</figcaption></figure>')
@@ -501,10 +493,10 @@ def _strip(items):
 def _gtile(src, cap, href, real=True):
     """One full-size Google-results screenshot tile for the drag-scroll row. A synthetic
     (CSE-built) tile carries an 'illustrative' badge so it is never mistaken for a live capture."""
-    caphtml = (f'<a href="{esc(href)}" target="_blank" rel="noopener">{esc(cap)} ↗</a>'
+    caphtml = (f'<a{_href(href)} target="_blank" rel="noopener">{esc(cap)} ↗</a>'
                if href else esc(cap))
     badge = "" if real else '<span class="gtag">\U0001f9ea illustrative</span>'
-    return (f'<figure class="gt"><img src="{src}" draggable="false">{badge}'
+    return (f'<figure class="gt"><img src="{esc(src)}" draggable="false">{badge}'
             f'<span class="lk2">\U0001f51e tap to reveal</span>'
             f'<figcaption>{caphtml}</figcaption></figure>')
 
@@ -565,12 +557,12 @@ def build_google(cse, k_has_shots=False):
     img_strip = ("" if k_has_shots else
                  (_strip(img_items) if img_items else ""))
     site_rows = "".join(
-        f'<div class="grow"><a href="{esc(s.get("url",""))}" target="_blank" rel="noopener" '
+        f'<div class="grow"><a{_href(s.get("url",""))} target="_blank" rel="noopener" '
         f'class="gdom">{esc(s.get("domain",""))}</a>'
         f'<span class="gurls">{s.get("occ",0)}+ URLs</span></div>'
         for s in sites)   # show ALL Google-indexed sites (glist scrolls) — backs the headline count
     top_items = "".join(
-        f'<li><a href="{esc(u)}" target="_blank" rel="noopener">{esc(u)}</a></li>'
+        f'<li><a{_href(u)} target="_blank" rel="noopener">{esc(u)}</a></li>'
         for u in top[:14])
     lead = (f"Google is indexing <b>{total_txt} results</b> for your name across "
             f"<b>{n_sites}+ sites</b> — these are the public pages anyone finds just by "
@@ -594,23 +586,23 @@ def render(**k):
     ig, tg = k.get("ig", ""), k.get("tg", "")
     aliases_chips = "".join(f'<span class="chip2">{esc(a)}</span>' for a in k["aliases"])
     google_html = build_shots(k.get("shots") or []) + build_google(k.get("cse"), bool(k.get("shots")))
-    gitems = [(g["img"] if g.get("data") else esc(g["img"]), g["domain"],
+    gitems = [(g["img"], g["domain"],
                g.get("link", ""), True, bool(g.get("data"))) for g in k["gallery"]]
     gallery_html = (_strip(gitems) if gitems else
                     '<p class="lead">Previews on these sources are video-only or hotlink-protected.</p>')
     bars = "".join(bar(d, len(u), k["top_max"]) for d, u in k["top"])
     likely_links = links_block(k["likely_dom"])
     likely_all = sorted({u for urls in k["likely_dom"].values() for u in urls})
-    likely_js = json.dumps(likely_all)
+    likely_js = _js(likely_all)
     pricepos = max(3, min(100, int(100 * (k["quote"] - 250) / 250)))
     top5 = [d for d, _ in k["top"][:5]]
-    facts = json.dumps({"n_likely": k["n_likely"], "n_domains": k["n_domains"],
+    facts = _js({"n_likely": k["n_likely"], "n_domains": k["n_domains"],
                         "n_sites_total": k.get("n_sites_total") or k["n_domains"],
                         "n_media": k["n_media"], "quote": k["quote"], "monthly": k["monthly"],
                         "top": top5, "ig": ig, "tg": tg, "name": k["name"]})
-    ds_key_js = json.dumps(k.get("ds_key") or "")
-    ds_sys_js = json.dumps(k.get("ds_sys") or "")
-    ds_model_js = json.dumps(k.get("ds_model") or "deepseek-chat")
+    ds_key_js = _js(k.get("ds_key") or "")
+    ds_sys_js = _js(k.get("ds_sys") or "")
+    ds_model_js = _js(k.get("ds_model") or "deepseek-chat")
 
     dm_btns = ""
     if ig:
@@ -695,10 +687,6 @@ background:linear-gradient(135deg,#241b4d,#1c1e3d);border:1px solid #3a2f6b;bord
 border:1px solid var(--line);padding:7px 13px;border-radius:999px;font-size:13px}}
 .toggle .dot{{width:34px;height:19px;border-radius:999px;background:#33365e;position:relative;transition:.2s}}
 .toggle .dot::after{{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;transition:.2s}}
-.strip{{overflow:hidden;position:relative;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}}
-.strip .track{{display:flex;gap:14px;width:max-content;padding:14px 0;animation:marq var(--dur,60s) linear infinite}}
-.strip:hover .track{{animation-play-state:paused}}
-@keyframes marq{{from{{transform:translateX(0)}}to{{transform:translateX(-50%)}}}}
 .mt{{position:relative;margin:0;height:220px;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#0e131c;cursor:pointer;flex:0 0 auto}}
 .mt:first-child{{margin-left:14px}}
 .mt.port{{width:165px}}.mt img{{height:100%;width:auto;max-width:none;display:block;object-fit:cover;filter:blur(20px) brightness(.7);transform:scale(1.06);transition:.25s}}

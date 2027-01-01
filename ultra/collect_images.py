@@ -634,8 +634,7 @@ def main():
                         kept += 1
                         total += 1
 
-                    status_summary[key] = ("ok" if kept else
-                                           ("empty" if not raw else "empty"))
+                    status_summary[key] = "ok" if kept else "empty"
                     log(f"  [{engine}] {query!r:40s} kept {kept:2d} "
                         f"(scraped {len(raw)})  total={total}")
                     time.sleep(random.uniform(1.0, 2.0))

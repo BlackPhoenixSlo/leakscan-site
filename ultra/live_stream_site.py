@@ -22,9 +22,8 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     python3 live_stream_site.py                       # multi-user live app, port 8090
     PORT=9100 python3 live_stream_site.py --no-open
     REPORT_PREFIX=creatorj python3 live_stream_site.py   # open ONE existing campaign on /
-    python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
-import argparse, collections, gzip, hashlib, itertools, json, os, random, re, secrets, select as _select, socket as _socket, sys, threading, time, webbrowser, zlib
+import argparse, collections, gzip, hashlib, itertools, json, os, re, secrets, select as _select, socket as _socket, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit as _urlsplit
 
@@ -42,7 +41,11 @@ def _load_env_file(path):
                 ln = ln.strip()
                 if ln and not ln.startswith("#") and "=" in ln:
                     k, v = ln.split("=", 1)
-                    os.environ.setdefault(k.strip(), v.strip())
+                    k, v = k.strip(), v.strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                        v = v[1:-1]
+                    if k:
+                        os.environ.setdefault(k, v)
     except OSError:
         pass
 
@@ -393,6 +396,19 @@ def _clone_rep(rep: dict) -> dict:
     return out
 
 
+def _meta_rows(meta: str):
+    """Rows of an export's metadata.jsonl. A line that is cut, not an object, or has no text URL is skipped."""
+    with open(meta, "rb") as fh:       # bytes: one undecodable line must not lose the whole file
+        for ln in fh:
+            try:
+                r = json.loads(str(ln, "utf-8"))
+            except Exception:
+                continue
+            if (isinstance(r, dict) and isinstance(r.get("url"), str) and r["url"]
+                    and isinstance(r.get("domain", "?"), str)):
+                yield r
+
+
 def build_report(assets_dir: str, prefix: str) -> dict:
     """Load the REAL leak data into a report model (matches the make_report.py headline):
     the DMCA export metadata.jsonl (LIKELY/POSSIBLE buckets) is authoritative for counts and the
@@ -429,33 +445,25 @@ def build_report(assets_dir: str, prefix: str) -> dict:
     per_dom_cap = PER_DOMAIN_LINKS
     links_cap = LINKS_CAP
     if os.path.exists(meta):
-        jloads = json.loads
         kof = kind_of
-        with open(meta, encoding="utf-8") as fh:
-            for ln in fh:
-                try:
-                    r = jloads(ln)
-                except Exception:
-                    continue
-                dom = r.get("domain", "?")
-                url = r.get("url", "")
-                if not url:
-                    continue
-                bucket = r.get("bucket", "")
-                dom_counts[dom] = dom_counts.get(dom, 0) + 1
-                if bucket == "LIKELY":
-                    rep["likely"] += 1
-                    dom_likely[dom] = dom_likely.get(dom, 0) + 1
-                elif bucket == "POSSIBLE":
-                    rep["possible"] += 1
-                lst = by_domain.get(dom)
-                if lst is None:
-                    lst = []
-                    by_domain[dom] = lst
-                if (per_dom_cap <= 0 or len(lst) < per_dom_cap) and \
-                   (links_cap <= 0 or by_dom_total < links_cap):
-                    lst.append({"url": url, "kind": kof(url), "bucket": bucket})
-                    by_dom_total += 1
+        for r in _meta_rows(meta):
+            dom = r.get("domain", "?")
+            url = r["url"]
+            bucket = r.get("bucket", "")
+            dom_counts[dom] = dom_counts.get(dom, 0) + 1
+            if bucket == "LIKELY":
+                rep["likely"] += 1
+                dom_likely[dom] = dom_likely.get(dom, 0) + 1
+            elif bucket == "POSSIBLE":
+                rep["possible"] += 1
+            lst = by_domain.get(dom)
+            if lst is None:
+                lst = []
+                by_domain[dom] = lst
+            if (per_dom_cap <= 0 or len(lst) < per_dom_cap) and \
+               (links_cap <= 0 or by_dom_total < links_cap):
+                lst.append({"url": url, "kind": kof(url), "bucket": bucket})
+                by_dom_total += 1
     rep["total"] = rep["likely"] + rep["possible"]
     # direct media URL count (headline stat)
     if os.path.isdir(exdir):
@@ -490,7 +498,7 @@ def _empty_report(aliases=None) -> dict:
     return {"likely": 0, "possible": 0, "total": 0, "pages": 0, "direct_media": 0,
             "domains": [], "by_domain": {}, "aliases": aliases or [], "phase": "idle",
             "cse_sites": [], "top_leaks": [], "google_total": 0,
-            "mega": [], "handle": (aliases or [""])[0], "n_hosting": 0, "n_sites": 0, "quote": 0}
+            "mega": [], "handle": (aliases or [""])[0], "n_hosting": 0, "n_sites": 0, "quote": 0, "monthly": 0}
 
 
 def _newest_crawl(prefix: str):
@@ -799,31 +807,20 @@ def full_links(prefix: str, bucket: str = "") -> list:
 
 
 def _scan_links(prefix: str, bucket: str = "") -> list:
-    """Every detected leak URL for copy-all / download / mail. A webscan / live scan is driven by its
-    crawl, so it returns the de-duped MEDIA files PLUS every handle-bearing gallery PAGE (and each
-    page's locale mirrors) on confirmed-hosting sites — the full takedown-actionable URL set, matching
-    the report's headline count. A real campaign uses its classified DMCA export instead."""
-    is_scan = os.path.basename(prefix).startswith("webscan_")
-    cp = _newest_crawl(prefix)
-    tokens = _handle_tokens(prefix)
+    """Every detected leak URL for copy-all / download / mail. Matches build_report_live: once the
+    classified DMCA export metadata.jsonl exists, serve its URLs (respecting bucket); while only a
+    crawl checkpoint exists, fall back to the crawl's de-duped media + confirmed-host pages."""
     meta = os.path.join(HERE, "exports", f"{prefix}_latest", "metadata.jsonl")
-    # webscan / live scan → the crawl's de-duped media + confirmed-host pages & their locale mirrors
-    if is_scan and cp and bucket != "POSSIBLE":
-        return _crawl_media_links(cp, tokens)
     if os.path.exists(meta):
-        out = []
-        with open(meta, encoding="utf-8") as fh:
-            for ln in fh:
-                try:
-                    r = json.loads(ln)
-                except Exception:
-                    continue
-                u = r.get("url", "")
-                if u and (not bucket or r.get("bucket") == bucket):
-                    out.append(u)
-        return out
+        lkey = (meta, _file_sig(meta))
+        rows = _lru_get(_LINKS_CACHE, lkey)
+        if rows is None:
+            rows = [(r["url"], r.get("bucket")) for r in _meta_rows(meta)]
+            _lru_put(_LINKS_CACHE, lkey, rows, cap=16)
+        return [u for u, b in rows if not bucket or b == bucket]
+    cp = _newest_crawl(prefix)
     if cp and bucket != "POSSIBLE":
-        return _crawl_media_links(cp, tokens)
+        return _crawl_media_links(cp, _handle_tokens(prefix))
     return []
 
 
@@ -1372,9 +1369,6 @@ class Hub:
             self.closed = True
             self.cv.notify_all()
 
-    def emit(self, domain: str, url: str, kind: str, count: bool = True):
-        self.emit_many(((domain, url, kind),), count=count)
-
     def emit_many(self, items, count: bool = True) -> int:
         if not items:
             return 0
@@ -1401,13 +1395,6 @@ class Hub:
                     self.recent = self.recent[-self._RECENT_CAP:]
                 self.cv.notify_all()
         return emitted
-
-    def seed_seen(self, urls):
-        """Mark URLs as already-seen WITHOUT emitting — used to baseline a file that already
-        has stale content at launch, so watch streams only leaks discovered from now on."""
-        with self.cv:
-            self._seen.update(urls)
-            self._seen_norm.update(_base_image_id(u) for u in urls)
 
     def set_report(self, rep: dict, feed: list):
         """Publish the full report state (real leak data) and refresh the live link feed. Only
@@ -1459,12 +1446,6 @@ class Hub:
                 self.status = s
                 self.cv.notify_all()
 
-    def finish(self):
-        with self.cv:
-            self.done = True
-            self.status = "complete"
-            self.cv.notify_all()
-
     def snapshot(self, scan=None, prefix="", slug="", _ver_out=None, _assets_out=None,
                  slim=False, for_batch=False, include_cmd=True):
         with self.cv:
@@ -1486,7 +1467,7 @@ class Hub:
                 "report": {k: self.report.get(k) for k in
                            ("likely", "possible", "total", "pages", "direct_media",
                             "domains", "aliases", "phase", "cse_sites", "top_leaks",
-                            "google_total", "handle", "n_hosting", "n_sites", "quote", "mega")},
+                            "google_total", "handle", "n_hosting", "n_sites", "quote", "monthly", "mega")},
                 "by_domain": _preview_by_domain(self.report.get("by_domain", {}),
                                                 self.report.get("domains", [])),
                 "scan": scan_obj,
@@ -2111,7 +2092,7 @@ class LiveSession:
         self.hub = Hub()
         self.scan = ScanJob()
         self.readonly = readonly            # lazily rebuilt from disk (a done link) — no live scan
-        self.auto = True                    # False on LANDING under legacy --mode replay/watch/auto
+        self.auto = True                    # False = the caller feeds the hub itself (tests)
         self.created = time.time()
         self.last_used = self.created
         self.viewers = 0
@@ -2129,7 +2110,7 @@ class LiveSession:
                                  slim=slim, for_batch=for_batch, include_cmd=include_cmd)
 
     def ensure_producer(self):
-        if not self.auto:                   # a legacy replay/watch producer owns this hub instead
+        if not self.auto:
             return
         with self._prod_lock:
             if self._producer and self._producer.is_alive():
@@ -2697,38 +2678,6 @@ LANDING = LiveSession("", handle="")            # shared idle 0-state for the ba
 
 
 # ── producers ────────────────────────────────────────────────────────────────
-def interleave(records):
-    """Round-robin media across domains so the whole grid grows together, not one bar at a time."""
-    lanes = []
-    for r in records:
-        seq = [(r["domain"], u, kind_of(u)) for u in r["media"]]
-        seq += [(r["domain"], u, "page") for u in r["pages"]]
-        if seq:
-            lanes.append(seq)
-    i = 0
-    while lanes:
-        lane = lanes[i % len(lanes)]
-        yield lane.pop(0)
-        if not lane:
-            lanes.remove(lane)
-        else:
-            i += 1
-
-
-def producer_replay(hub: Hub, path: str, rate: float):
-    records = load_crawl(path)
-    total = sum(len(r["media"]) + len(r["pages"]) for r in records)
-    hub.mode = "replay"
-    hub.source = os.path.basename(path)
-    hub.set_status(f"replaying {total} leaks @ ~{int(rate)}/s")
-    delay = 1.0 / max(1.0, rate)
-    for domain, url, kind in interleave(records):
-        hub.emit(domain, url, kind)
-        # small jitter + occasional burst so the stream looks alive, not metronomic
-        time.sleep(delay * random.uniform(0.3, 1.6))
-    hub.finish()
-
-
 def _feed_sample(rep: dict, cap: int = 240):
     """Round-robin links across domains so the live feed shows a spread, not one domain's dump."""
     lanes = [list(rep["by_domain"].get(d["domain"], [])) for d in rep["domains"]]
@@ -3161,68 +3110,6 @@ def producer_session(sess, poll: float = 1.5):
                 return
 
 
-def producer_watch(hub: Hub, paths, poll: float, replay_fallback: str, rate: float,
-                   demo_fallback: bool, catch_up: bool = False):
-    """Poll one or more growing crawl checkpoints forever and emit each poll's NEW leaks.
-
-    Stays patient: if started BEFORE the scan, it waits (status shows 'waiting') and picks the
-    stream up the moment the scan writes its first checkpoint. Only if --demo-fallback is set and
-    nothing appears in ~20s does it replay the bundled crawl instead (to prove the plumbing).
-
-    By default, content that ALREADY exists in a watched file at launch is baselined (counted as
-    seen, not streamed), so pointing at a stale checkpoint doesn't dump thousands of old leaks —
-    only leaks discovered from now on grow the site. Pass catch_up=True to stream the backlog too."""
-    if isinstance(paths, str):
-        paths = [paths]
-    hub.mode = "watch"
-    hub.source = " | ".join(dict.fromkeys(paths))   # distinct rel-paths (root vs campaigns/…)
-    if not catch_up:
-        base = 0
-        for p in paths:
-            if os.path.exists(p):
-                urls = [u for r in load_crawl(p) for u in (r["media"] + r["pages"])]
-                hub.seed_seen(urls)
-                base += len(urls)
-        if base:
-            hub.set_status(f"baselined {base} existing leaks — streaming only new discoveries …")
-    hub.set_status("waiting for the deep scan to write its first checkpoint …")
-    waited = 0.0
-    last_sizes: dict[str, int] = {}
-    stale = 0
-    while True:
-        emitted_before = hub.seq
-        active = None
-        for path in paths:
-            if not os.path.exists(path):
-                continue
-            for r in load_crawl(path):
-                for u in r["media"]:
-                    hub.emit(r["domain"], u, kind_of(u))
-                for u in r["pages"]:
-                    hub.emit(r["domain"], u, "page")
-            try:
-                sz = os.path.getsize(path)
-            except OSError:
-                sz = -1
-            if sz != last_sizes.get(path):
-                active = os.path.basename(path)
-            last_sizes[path] = sz
-        grew = hub.seq > emitted_before
-        stale = 0 if (grew or active) else stale + 1
-        waited += poll
-        if hub.seq == 0:
-            if demo_fallback and waited >= 20 and os.path.exists(replay_fallback):
-                hub.set_status("no live scan yet — replaying bundled crawl to test the stream")
-                return producer_replay(hub, replay_fallback, rate)
-            hub.set_status(f"waiting for the deep scan … ({int(waited)}s)")
-        else:
-            live = grew or active or stale <= 2
-            hub.set_status(f"{hub.total} media / {len(hub.domains)} domains"
-                           + (f" · live ({active})" if live and active else
-                              " · live" if live else " · idle (scan paused?)"))
-        time.sleep(poll)
-
-
 def _safe_inline_json(obj) -> bytes:
     """Serialize JSON safe to embed inside a <script type="application/json"> tag."""
     return (json.dumps(obj, separators=(",", ":"))
@@ -3458,18 +3345,18 @@ _JS_MANGLE_SYMS = (
     "wallCount", "trimWall", "hostLink", "shortUrl", "checkMile",
     "setNum", "loadImg", "favFor", "hostOf", "openScan", "initChat",
     "copyText", "sessLink", "domRepImg", "addMsg", "sendChat",
-    "_replayFetching", "_ssChunkTimer", "_cardAutoSaved", "_realShotDoms",
+    "_replayFetching", "_cardAutoSaved", "_realShotDoms",
     "_assetsReady", "_exportWired", "_cardPopped", "_replayMedia",
     "_replayDone", "_replayNext", "_replayRest", "_topReplay", "_wallAt", "_wallSeeded", "_lastAssets", "_dropLiveTile",
     "_makeLinkLi", "_liveTiles", "_donePolls", "_replayKey",
-    "_replayed", "_assetSig", "_gdeepSig", "_gdeepGen", "_heroSeen",
+    "_replayed", "_assetSig", "_gdeepSig", "_heroSeen",
     "_ssStamps", "_ssPool", "_ssSeen", "_ssTimer", "_relTiles",
     "_addPanel", "_shotPill", "_wallSlot", "_wallPump", "_wallQ",
     "_lastRep", "_hidePop", "_sessSig", "_chatWired", "_stale",
     "_updProg", "domCount", "repPages", "featInit", "lastScan",
     "lastPulse", "wallSeen", "mileIdx", "chatBusy", "SCAN_OPTS",
     "HERO_FACES", "SS_MAXPANELS", "REPLAY_MEDIA_CAP", "WALL_MAX",
-    "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
+    "WALL_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
     "_byDom", "_doms", "_domSig", "_odoA", "_wasScan", "_pollId", "_pollTick", "_stopPoll", "_armPoll", "_maybeStopPoll",
     "_scanTimers", "_scanT", "_wireCancel", "_sGen", "_lastSeq", "_wallIn", "_scanAC", "_esDrop", "_canRep", "_isSD", "_flushLog", "_trimLog", "_logN", "LOG_CAP", "_ssHC", "PREF", "prefIx", "_wallMark",
@@ -3730,27 +3617,14 @@ def make_handler(page_html: bytes):
     bundles = _build_static_bundles(page_html)
     static_files = bundles.get("files", {})
     static_names = bundles.get("names", set())
-    if bundles:
-        landing_html, landing_gz = bundles["landing_html"], bundles["landing_gz"]
-        running_html, running_gz = bundles["running_html"], bundles["running_gz"]
-        prefix_html, prefix_gz = bundles["prefix_html"], bundles["prefix_gz"]
-        boot_pre = bundles["boot_pre"]
-        boot_mid = bundles["boot_mid"]
-        boot_tail_plain = bundles["boot_tail_plain"]
-        boot_assets_pre = bundles["boot_assets_pre"]
-        boot_assets_post = bundles["boot_assets_post"]
-    else:
-        page_html_gz = gzip.compress(page_html, compresslevel=6)
-        landing_html, landing_gz = page_html, page_html_gz
-        running_html, running_gz = page_html, page_html_gz
-        prefix_html, prefix_gz = page_html, page_html_gz
-        page_head, page_tail = page_html.split(b"<script>\n", 1)
-        page_body_tail, page_end = page_tail.rsplit(b"</body></html>", 1)
-        boot_pre = page_head + b'<script id="__init" type="application/json">'
-        boot_mid = b"</script>\n<script>\n" + page_body_tail
-        boot_tail_plain = b"</body></html>" + page_end
-        boot_assets_pre = b'<script id="__assets" type="application/json">'
-        boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
+    landing_html, landing_gz = bundles["landing_html"], bundles["landing_gz"]
+    running_html, running_gz = bundles["running_html"], bundles["running_gz"]
+    prefix_html, prefix_gz = bundles["prefix_html"], bundles["prefix_gz"]
+    boot_pre = bundles["boot_pre"]
+    boot_mid = bundles["boot_mid"]
+    boot_tail_plain = bundles["boot_tail_plain"]
+    boot_assets_pre = bundles["boot_assets_pre"]
+    boot_assets_post = bundles["boot_assets_post"]
     _assets_ser_lock = threading.Lock()
     _assets_ser_cache: "collections.OrderedDict" = collections.OrderedDict()
     _json_cache_lock = threading.Lock()
@@ -3784,10 +3658,10 @@ def make_handler(page_html: bytes):
             h_sig = (hub.seq, hub._ver, hub._asset_ver, hub.status, hub.done, hub._rep_id)
         with sc.cv:
             sc_sig = (sc.seq, sc.handle, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
-        return h_sig, sc_sig, sc_sig[6]
+        return h_sig, sc_sig
 
     def _get_sse_state_bytes(sess, inc_cmd: bool) -> bytes:
-        h_sig, sc_sig, _ = _sse_sigs(sess)
+        h_sig, sc_sig = _sse_sigs(sess)
         ckey = (sess.slug, sess.hub.run_id, h_sig, sc_sig, inc_cmd)
         with _sse_cache_lock:
             hit = _sse_state_cache.get(ckey)
@@ -3795,7 +3669,7 @@ def make_handler(page_html: bytes):
                 _sse_state_cache.move_to_end(ckey)
                 return hit
         with _slug_lock(sess.slug):
-            h_sig, sc_sig, _ = _sse_sigs(sess)
+            h_sig, sc_sig = _sse_sigs(sess)
             ckey = (sess.slug, sess.hub.run_id, h_sig, sc_sig, inc_cmd)
             with _sse_cache_lock:
                 hit = _sse_state_cache.get(ckey)
@@ -3814,7 +3688,7 @@ def make_handler(page_html: bytes):
             return raw
 
     def _get_sse_snap_bundle(sess):
-        h_sig, sc_sig, _ = _sse_sigs(sess)
+        h_sig, sc_sig = _sse_sigs(sess)
         run = sess.hub.run_id
         ckey = (sess.slug, run, h_sig, sc_sig)
         with _sse_cache_lock:
@@ -3823,7 +3697,7 @@ def make_handler(page_html: bytes):
                 _sse_snap_cache.move_to_end(ckey)
                 return hit
         with _slug_lock(sess.slug):
-            h_sig, sc_sig, _ = _sse_sigs(sess)
+            h_sig, sc_sig = _sse_sigs(sess)
             ckey = (sess.slug, run, h_sig, sc_sig)
             with _sse_cache_lock:
                 hit = _sse_snap_cache.get(ckey)
@@ -3857,7 +3731,7 @@ def make_handler(page_html: bytes):
             return bundle
 
     def _get_sse_batch_frame(sess, start_seq: int, evs: list, cur_seq: int, cur_ver: int, inc_cmd: bool) -> bytes:
-        h_sig, sc_sig, _ = _sse_sigs(sess)
+        h_sig, sc_sig = _sse_sigs(sess)
         run = sess.hub.run_id
         ckey = (sess.slug, run, start_seq, cur_seq, cur_ver, h_sig, sc_sig, inc_cmd)
         with _sse_cache_lock:
@@ -3866,7 +3740,7 @@ def make_handler(page_html: bytes):
                 _sse_batch_cache.move_to_end(ckey)
                 return hit
         with _slug_lock(sess.slug):
-            h_sig, sc_sig, _ = _sse_sigs(sess)
+            h_sig, sc_sig = _sse_sigs(sess)
             ckey = (sess.slug, run, start_seq, cur_seq, cur_ver, h_sig, sc_sig, inc_cmd)
             with _sse_cache_lock:
                 hit = _sse_batch_cache.get(ckey)
@@ -4468,8 +4342,8 @@ def make_handler(page_html: bytes):
                         break
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[scan-sse] {type(exc).__name__}: {exc}", file=sys.stderr)
             finally:
                 self.close_connection = True
 
@@ -4588,7 +4462,7 @@ def make_handler(page_html: bytes):
                     sess.ensure_producer()
                 elif sess.auto:
                     _refresh_session(sess)
-                use_gz = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                use_gz = self._accepts_gzip()
                 comp = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gz else None
 
                 def send_sse(raw: bytes):
@@ -4693,8 +4567,8 @@ def make_handler(page_html: bytes):
                         break
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[sse] {type(exc).__name__}: {exc}", file=sys.stderr)
             finally:
                 self.close_connection = True
                 ev = 0
@@ -4958,7 +4832,6 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 .wtile .cap a.hostln,.shot .cap a.hostln{color:inherit;position:relative;z-index:2;pointer-events:auto}
 .wtile .cap a.hostln:hover{color:var(--acc);text-decoration:underline}
 .shot .cap a.hostln:hover{text-decoration:underline}
-.wtile .cap .c{color:var(--acc2);flex:0 0 auto}
 .wtile .stamp{top:7px;left:7px;font-size:10px;padding:2px 6px}
 .wtile .rv{font-size:15px}
 .toplist{padding:14px 16px;display:flex;flex-direction:column;gap:7px;background:var(--card);border:var(--b);border-radius:var(--r);counter-reset:tr}
@@ -5056,7 +4929,7 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
     <div class=askans id=askans></div>
     <form class=askpill id=askform autocomplete=off>
       <input id=askinput type=text maxlength=1000 placeholder="Ask anything — leaks, DMCA, or how this works…" autocomplete=off>
-      <button class=askgo id=asksend type=submit aria-label=Ask>➤</button>
+      <button class=askgo type=submit aria-label=Ask>➤</button>
     </form>
   </div>
 
@@ -5202,6 +5075,7 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 <script>
 const D=document,$=id=>D.getElementById(id),ce=t=>D.createElement(t),fmt=n=>Math.round(n).toLocaleString('en-US'),nw=s=>(s||'').replace(/^www\./,''),_BL='target=_blank rel="noopener nofollow"';
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+const _hu=u=>/^(https?:|\/)/i.test(u=String(u||'').trim())?u:'',_ha=u=>(u=_hu(u))?` href="${esc(u)}" ${_BL}`:'';
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
 function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);const qs=p.toString();return path+(qs?('?'+qs):'');}
 let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_esDrop=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,_sGen=0,_lastSeq=-1,es=null;
@@ -5334,7 +5208,7 @@ function renderSessions(list){
         `<div class=grow><div class=sesshandle><span class=at>@</span>${esc(s.handle)}</div>`+
         `<div class=sessmeta>${esc(meta)}</div></div>`+
         badge+
-        `<a class=sessopen href="${sessLink(s.slug)}">Open ↗</a>`+
+        `<a class=sessopen href="${esc(sessLink(s.slug))}">Open ↗</a>`+
         `<button class=sessdel data-del="${esc(s.slug)}" title="Cancel if running, then delete this scan and its data">✕</button>`+
       `</div>`;
     });
@@ -5407,7 +5281,7 @@ function icon(k){return k==='video'?'🎬':k==='image'?'🖼':k==='page'?'📄':
 function asset(src,w){return '/asset?p='+encodeURIComponent(src)+(w?'&w='+w:'')}
 function cap1(s){s=String(s||'');return s?s[0].toUpperCase()+s.slice(1):''}
 function hostOf(u){try{return nw(new URL(u).hostname)}catch(e){return ''}}
-function hostLink(dom,url){const d=nw(dom),h=url||(d?'https://'+d:'');return h?`<a class=hostln href="${h}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${d||h}</a>`:'';}
+function hostLink(dom,url){const d=nw(dom),h=_hu(url||(d?'https://'+d:''));return h?`<a class=hostln href="${esc(h)}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${esc(d||h)}</a>`:'';}
 function shareLink(){return (location.host==='72.62.92.114:6767'?'https://jackbase.me/leakscan':location.origin)+'/s/'+JOB;}
 // Safari only copies inside the tap itself, so these two are not lazy.
 async function copyText(t){
@@ -5420,6 +5294,7 @@ async function copyText(t){
 }
 async function copyShareLink(){if(!JOB)return;const url=shareLink();
   toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);}
+// second try for the contact buttons: actions.js can fail while the landing page is open
 if(featInit&&Object.values(DM).some(Boolean))_need('actions',()=>renderDM(DM),1);
 [['copyall','actions',()=>copyLinks('')],['mailbtn','actions',()=>sendMailLinks()],['sharebtn','',()=>copyShareLink()],['cardbtn','card',()=>buildCard()]].forEach(([id,k,f])=>{$(id).onclick=()=>_need(k,f);});
 const _revU=u=>u&&URL.revokeObjectURL&&URL.revokeObjectURL(u);
@@ -5630,7 +5505,7 @@ const PREF=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','n
 const prefIx=h=>{const p=nw(h).split('.');return PREF.indexOf(p.length>=2?p.slice(-2).join('.'):h);};
 // _ssHC counts every image: the panels are ordered by it, not by the capped pool
 function feedSiteShot(t){if(!t||!t.src||_ssSeen.has(t.src))return;const h=nw(t.host)||'?';if((_ssHC[h]=(_ssHC[h]||0)+1)>SS_PER||_ssPool.length>=720&&prefIx(h)<0)return;_ssSeen.add(t.src);_ssPool.push(t);}
-let _ssTimer=null,_ssChunkTimer=null;
+let _ssTimer=null;
 function scheduleSiteShot(){if(!_ssTimer)_ssTimer=setTimeout(()=>{_ssTimer=null;_wSS=true;_schedCommit();},1200);}
 function fillPanel(lead,pool){
   const out=lead.slice(0,SS_PER);
@@ -5719,20 +5594,20 @@ function favFor(dom){const d=nw(dom||'x'),pal=['#8ab4f8','#f28b82','#fdd663','#8
 function gMasonryPanel(q,tiles,handle){
   const nm=cap1(handle),caps=['Leaks','Nudes','Panty Strip Tease','Showing Full Body','OnlyFans Sextape','Nude Pics','Leaked','tiktok Porn Video'];
   const cells=tiles.map((t,i)=>{
-    const src=nw(t.host),lk=t.page||t.src||'',st=_ssStamps[i%12];
-    return (lk?`<a class=gscell href="${esc(lk)}" ${_BL}>`:`<div class=gscell>`)+`<div class=gsthumb><img decoding=async data-src="${t.src}"><span class=lock>🔒</span>`+
+    const src=nw(t.host),lk=_ha(t.page||t.src),st=_ssStamps[i%12];
+    return (lk?`<a class=gscell${lk}>`:`<div class=gscell>`)+`<div class=gsthumb><img decoding=async data-src="${esc(t.src)}"><span class=lock>🔒</span>`+
       (st?`<span class=gm>${st}</span>`:'')+`</div><div class=gx>${esc(nm+' '+caps[i%8])}</div>`+
       (src?`<div class=gu>${esc(cap1(src))}</div>`:`<div class="gu mut">${esc(nm)}</div>`)+(lk?'</a>':'</div>');
   }).join('');
-  return `<div class="gspanel gsmob"><div class=gp>${gMobHead(q)}<div class=gsm>${cells}</div><div class=gl>${_IC_MAG}<span>${esc(q)}</span></div></div></div>`;
+  return `<div class="gspanel"><div class=gp>${gMobHead(q)}<div class=gsm>${cells}</div><div class=gl>${_IC_MAG}<span>${esc(q)}</span></div></div></div>`;
 }
 function gWebPanel(q,rows){
   const rr=rows.map(r=>{const d=nw(r.dom),f=favFor(d);
-    return `<a class=gwrow href="${esc(r.url)}" ${_BL}><div class=wt><span class=wf style="background:${f.c}">${f.l}</span>`+
+    return `<a class=gwrow${_ha(r.url)}><div class=wt><span class=wf style="background:${f.c}">${esc(f.l)}</span>`+
       `<div class=ws><span class=wn>${esc(cap1(d.split('.')[0]))}</span><span class=wu>https://www.${esc(d)}</span></div><span class=wk>&#8942;</span></div>`+
       `<span class=wi>${esc(r.title)}</span><div class=wp>${esc(r.snip)}</div></a>`;
   }).join('');
-  return `<div class="gspanel gsmob"><div class=gp>${gMobHead(q,'All')}<div class=wl>${rr}</div>`+
+  return `<div class="gspanel"><div class=gp>${gMobHead(q,'All')}<div class=wl>${rr}</div>`+
     `<div class=gn><span class=wb>&#8249;</span><div class=wi2>${_IC_MAG}<span>${esc(q)}</span>${_IC_MIC}</div><span class=wb>&#8943;</span></div></div></div>`;
 }
 function orgRows(rep){
@@ -5744,7 +5619,7 @@ function orgRows(rep){
     push((pg&&pg.url)||'https://'+dm,dm,h+' leaks — '+dm,d.n,'@'+h+"'s leaked content indexed on "+dm+' — '+fmt(d.n||0)+' files …');});
   return out;
 }
-let _gdeepSig='',_gdeepGen=0,_gdeepRows=null,_gdeepNext=0,_gdeepNP=0,_gdeepH='',_gdeepRep=null,_galsoSig='';
+let _gdeepSig='',_gdeepRows=null,_gdeepNext=0,_gdeepNP=0,_gdeepH='',_gdeepRep=null,_galsoSig='';
 function renderGoogleDeep(){
   const box=$('gsearchsec'),strip=$('gstrip');if(!box||!strip||!_lastRep)return;
   const wv=['leaks','onlyfans leaked','nudes','leaked video','gallery','sextape','xxx','porn'];
@@ -5760,7 +5635,7 @@ function renderGoogleDeep(){
   if(!rows.length){if(!box.hidden)box.hidden=true;return;}
   const sig=h+'|'+(rep.google_total||0)+'|'+rows.length+'|'+(rows[rows.length-1]?rows[rows.length-1].dom:'');
   if(sig===_gdeepSig&&strip.children.length>0)return;
-  _gdeepSig=sig;++_gdeepGen;const nP=Math.min(24,Math.ceil(rows.length/7));
+  _gdeepSig=sig;const nP=Math.min(24,Math.ceil(rows.length/7));
   $('gslead').innerHTML='Reconstructed from Google’s live index (Custom Search) — every public page where @'+esc(h)+' surfaces, as search-result links. Drag sideways to browse all '+nP+'.';
   const have=strip.children.length;
   let next=have;
@@ -5785,7 +5660,7 @@ function enableDrag(el){
 }
 
 const _grpMap=new Map(),_topMap=new Map();let _grpSig='',_topSig='',_megaSig='';
-function renderGroups(byDomain,domains){
+function renderGroups(domains){
   const wrap=$('groups');if(!wrap)return;
   const sig=domains.map(d=>d.domain+':'+d.n).join(',');
   let dirtyOpen=false;
@@ -5799,7 +5674,7 @@ function renderGroups(byDomain,domains){
     const ns=String(d.n);
     if(!rec){
       const det=ce('details');det.className='lg';det.setAttribute('data-dom',d.domain);det.dataset.want=ns;
-      det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
+      det.innerHTML=`<summary><span>${esc(d.domain)}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
       const nEl=det.querySelector('[data-n]');
       det.addEventListener('toggle',()=>{if(det.open){det._retryN=0;ld(det);}else{clearTimeout(det._retryT);det._retryT=null;}});
       det.style.order=i;
@@ -5831,13 +5706,13 @@ function renderTop(byDomain,domains){
     const ic=icon(r.kind),su=shortUrl(r.url),nf=fmt(r.n),rs=ic+'|'+r.url+'|'+nf;
     if(!rec){
       const li=ce('li');li.setAttribute('data-dom',r.domain);
-      li.innerHTML=`<span class=tk>${ic}</span><span class=td>${r.domain}</span><a class=tu href="${r.url}" target=_blank rel=noopener>${su}</a><span class=mut style="flex:0 0 auto" data-n>${nf}</span>`;
+      li.innerHTML=`<span class=tk>${ic}</span><span class=td>${esc(r.domain)}</span><a class=tu${_ha(r.url)}>${esc(su)}</a><span class=mut style="flex:0 0 auto" data-n>${nf}</span>`;
       rec={li,k:li.querySelector('.tk'),a:li.querySelector('a.tu'),n:li.querySelector('[data-n]'),sig:rs};
       _topMap.set(r.domain,rec);
     }else if(rec.sig!==rs){
       rec.sig=rs;
       _tx(rec.k,ic);
-      if(rec.a){if(rec.a.getAttribute('href')!==r.url){rec.a.setAttribute('href',r.url);rec.a.href=r.url;}_tx(rec.a,su);}
+      const u=_hu(r.url);if(rec.a){if(u)rec.a.setAttribute('href',rec.a.href=u);else rec.a.removeAttribute('href');_tx(rec.a,su);}
       _tx(rec.n,nf);
     }
     if(ol.children[i]!==rec.li)ol.insertBefore(rec.li,ol.children[i]||null);
@@ -5935,24 +5810,23 @@ function _flushFeed(list){
     const d=ce('span');d.className='d';d.textContent=ev.domain||'';
     const u=ce('span');u.className='u';u.textContent=shortUrl(ev.url);
     r.appendChild(ic);r.appendChild(d);r.appendChild(u);
-    if(ev.bucket){const b=ce('span');b.className='b '+ev.bucket;b.textContent=ev.bucket==='LIKELY'?'DMCA':'maybe';r.appendChild(b);}
+    if(ev.bucket){const b=ce('span');b.className='b '+(ev.bucket==='LIKELY'?'LIKELY':'POSSIBLE');b.textContent=ev.bucket==='LIKELY'?'DMCA':'maybe';r.appendChild(b);}
     frag.appendChild(r);
   }
   feed.insertBefore(frag,feed.firstChild);
   while(feed.children.length>60)feed.removeChild(feed.lastChild);
 }
-function pushFeed(ev,flash){_pFeed.push(ev);if(_pFeed.length>120)_pFeed.splice(0,_pFeed.length-60);_schedCommit();}
+function pushFeed(ev){_pFeed.push(ev);if(_pFeed.length>120)_pFeed.splice(0,_pFeed.length-60);_schedCommit();}
 /*@end:scan*/
 
 /*@split:report*/
-const wallSeen=new Set(),WALL_MAX=20,WALL_DRIP=140,_wallQ=[],CSE_DRIP=140,REPLAY_MEDIA_CAP=216;
+const wallSeen=new Set(),WALL_MAX=20,WALL_DRIP=140,_wallQ=[],REPLAY_MEDIA_CAP=216;
 let _wallSlot=0,_wallPump=null,_wallAt=0,_replayDone=[],_replayNext=0,_replayRest=[],_wallCnt=-1;
 function wallKey(u){try{const x=new URL(u);return (x.hostname+x.pathname).toLowerCase().replace(/\/+$/,'').replace(/-\d{2,4}x\d{2,4}(\.[a-z0-9]+)$/,'$1');}catch(e){return (u||'').split('?')[0].toLowerCase();}}
 function wallCount(){const w=$('livewall'),n=w.querySelectorAll('.wtile').length;if(n!==_wallCnt){_wallCnt=n;_tx($('wallcount'),n+' shown');}const e=w.querySelector('.wallempty');if(n&&e)e.remove();}
 function trimWall(){const w=$('livewall');while(w.querySelectorAll('.wtile').length>WALL_MAX)w.removeChild(w.lastElementChild);}
 function addWallTile(t){
   const w=$('livewall'),e=w.querySelector('.wallempty');if(e)e.remove();
-  t.onclick=()=>{const on=t.classList.toggle('show');if(on)_revealEl(t.querySelector('img'));};
   const ts=w.querySelectorAll('.wtile');
   if(ts.length>=WALL_MAX){
     const top=typeof matchMedia==='function'&&matchMedia('(max-width:720px)').matches?6:ts.length,old=ts[_wallSlot%top];
@@ -5986,9 +5860,9 @@ function pushWall(ev){
   pumpWall();
 }
 function buildWallTile(ev,im){
-  const t=ce('div');t.className='wtile';im.className='wimg';
-  if(ev.url){const a=ce('a');a.className='wlink';a.href=ev.url;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}else t.appendChild(im);
-  t.insertAdjacentHTML('beforeend',`<div class=stamp>${ev.imgsrc?'CSE':'LEAK'}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||(ev.domain||'')}</span></div>`);
+  const t=ce('div');t.className='wtile';
+  const u=_hu(ev.url);if(u){const a=ce('a');a.className='wlink';a.href=u;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}else t.appendChild(im);
+  t.insertAdjacentHTML('beforeend',`<div class=stamp>${ev.imgsrc?'CSE':'LEAK'}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||esc(ev.domain||'')}</span></div>`);
   t.onclick=()=>{const on=t.classList.toggle('show');if(on)_revealEl(im);};return t;
 }
 function addWallImg(ev,im,u){
@@ -6022,7 +5896,7 @@ function pumpWall(){
     // one image per step, never a burst: every /media call reaches a leak site
     const ev=_wallQ.shift();let delay=WALL_DRIP;
     if(ev.imgsrc){
-      const el=ce('img');el.decoding='async';_setBlur(el,ev.imgsrc);addWallImg(ev,el,ev.imgsrc);delay=CSE_DRIP;
+      const el=ce('img');el.decoding='async';_setBlur(el,ev.imgsrc);addWallImg(ev,el,ev.imgsrc);
     }else if(PHASE!=='scanning'&&!replayWants(ev)){
       const d=_replayDone[_replayNext++%_replayDone.length],el=ce('img'),c=_imgC.get(d.u);
       el.decoding='async';el.dataset.full=d.u;el.src=_isRev()?_fullSrc(d.u):((c&&c.b)||d.u);
@@ -6142,7 +6016,7 @@ function applyReport(rep,byDomain){
   _tx($('subline'),rep.total?"Real-time map of everywhere this creator's content has been reposted — grouped links, screenshots, and Google hits.":(sc?"Scanning… results are filling in live below.":"No scan yet — enter a handle below and hit Start."));
   const fe=$('feed');if(fe&&fe.hidden!==!sc)fe.hidden=!sc;
   renderBars(rep.domains);
-  if(byDomain){renderGroups(_byDom,rep.domains);renderTop(_byDom,rep.domains);}
+  if(byDomain){renderGroups(rep.domains);renderTop(_byDom,rep.domains);}
   if(rep.mega&&rep.mega.length)_need('actions',()=>renderMega((_lastRep||{}).mega),1);
   else{const s=$('megasec');if(s&&!s.hidden)s.hidden=true;}
   if(typeof renderLiveSiteTiles==='function')renderLiveSiteTiles();
@@ -6171,12 +6045,12 @@ function setStatus(s){
 function renderDM(dm){
   const row=$('dmrow');if(!row)return;row.innerHTML='';
   [['instagram','ig','Instagram','📸'],['whatsapp','wa','WhatsApp','💬'],['telegram','tg','Telegram','✈']]
-    .forEach(([k,cls,lb,ic])=>{if(dm[k]){const a=ce('a');a.className='dm '+cls;a.href=dm[k];a.target='_blank';a.rel='noopener';a.textContent=ic+' '+lb;row.appendChild(a)}});
+    .forEach(([k,cls,lb,ic])=>{const u=_hu(dm[k]);if(u){const a=ce('a');a.className='dm '+cls;a.href=u;a.target='_blank';a.rel='noopener';a.textContent=ic+' '+lb;row.appendChild(a)}});
 }
 function renderMega(packs){
   packs=packs||[];
   const sz=n=>n>=1e9?(n/1e9).toFixed(1)+' GB':n?Math.max(1,Math.round(n/1e6))+' MB':'';
-  const html=packs.map(p=>`<li><a href="${esc(p.url)}" ${_BL}>${esc(p.title)}</a><span>${[sz(p.size),p.videos&&fmt(p.videos)+' videos',p.images&&fmt(p.images)+' images',p.posted,p.site].filter(Boolean).map(esc).join(' · ')}</span></li>`).join('');
+  const html=packs.map(p=>`<li><a${_ha(p.url)}>${esc(p.title)}</a><span>${[sz(p.size),p.videos&&fmt(p.videos)+' videos',p.images&&fmt(p.images)+' images',p.posted,p.site].filter(Boolean).map(esc).join(' · ')}</span></li>`).join('');
   const sig=packs.length+'|'+html;
   if(sig===_megaSig)return;_megaSig=sig;
   const sec=$('megasec'),h=!packs.length;if(sec&&sec.hidden!==h)sec.hidden=h;
@@ -6191,11 +6065,11 @@ function renderGoogleAlso(rep){
   if(sig===_galsoSig)return;_galsoSig=sig;
   const tot=rep.google_total?'~'+fmt(rep.google_total):'';
   $('galead').innerHTML=tot?'Google is indexing <b>'+tot+' results</b> for your name across <b>'+sites.length+'+ sites</b> — the public pages anyone finds just by searching. We get them delisted from Google too.':'Public pages indexing your name across <b>'+sites.length+'+ sites</b>.';
-  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom href="${esc(s.url||'https://'+s.domain)}" ${_BL}>${esc(s.domain)}</a><span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
-  $('gtop').innerHTML=top.map(u=>`<li><a href="${esc(u)}" ${_BL}>${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
+  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom${_ha(s.url||(s.domain?'https://'+s.domain:''))}>${esc(s.domain)}</a><span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
+  $('gtop').innerHTML=top.map(u=>`<li><a${_ha(u)}>${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
   if(box.hidden)box.hidden=false;
 }
-function _makeLinkLi(l){const li=ce('li'),a=ce('a');li.dataset.u=l.url;a.href=l.url;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);li.appendChild(a);return li;}
+function _makeLinkLi(l){const li=ce('li'),a=ce('a'),u=_hu(l.url);li.dataset.u=l.url;if(u)a.href=u;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);li.appendChild(a);return li;}
 function renderDomainLinks(ul,links){
   const list=(links||[]).slice(0,800);ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
   if(!list.length){ul.innerHTML='<li class=mut data-status>…</li>';return;}
@@ -6423,7 +6297,7 @@ function resetReportTiles(){
   _grpMap.forEach(r=>{if(r&&r.det&&r.det._retryT){clearTimeout(r.det._retryT);r.det._retryT=null;}});
   _barMap.clear();_grpMap.clear();_topMap.clear();_barsSig='';_grpSig='';_topSig='';_galsoSig='';_megaSig='';_progSig='';_wallCnt=-1;
   _pSt=null;_pAst=null;_pEnd=null;_pTst=null;_pExp={busy:false};_pFeed.length=0;_pWall.length=0;_pShot.length=0;_pLog.length=0;_pLogR=null;_pScM=null;_wSS=false;_wGD=false;_pPulse=null;_pMile=null;_gdeepRows=null;_gdeepNext=0;_gdeepNP=0;_gdeepH='';_gdeepRep=null;
-  renderedShots.clear();_assetSig='';_gdeepSig='';_gdeepGen++;_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_wallAt=0;_replayDone=[];_replayNext=0;_replayRest=[];_assetsReady=false;if(_ssChunkTimer){clearTimeout(_ssChunkTimer);_ssChunkTimer=null;}
+  renderedShots.clear();_assetSig='';_gdeepSig='';_byDom={};_donePolls=0;_replayMedia=null;_replayKey='';_replayFetching=false;_replayed='';_wallSeeded='';_wallSlot=0;_wallAt=0;_replayDone=[];_replayNext=0;_replayRest=[];_assetsReady=false;
   _revU(_cardUrl);_cardUrl='';
   if($('cardpop')&&$('cardpop').classList)$('cardpop').classList.remove('show');
   if($('cardimg')){if($('cardimg').removeAttribute)$('cardimg').removeAttribute('src');else $('cardimg').src='';}
@@ -6442,7 +6316,7 @@ function maybeAutoSaveCard(done){_flushNow();   // hidden tab: the final numbers
   const k=JOB||'x';if(_cardAutoSaved===k||!((odo.s_total>0)||(_lastRep&&_lastRep.total>0)))return;_cardAutoSaved=k;buildCard({done:done===true});}
 function streamScan(){
   if(streamScan._es){try{streamScan._es.close()}catch(e){}}
-  const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;const log=$('scanlog');
+  const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;
   se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);if(s.lines&&s.lines.length){_pLog.length=0;_pLogR=s.lines.join('\n')+'\n';}_pScM=s;_schedCommit();});
   se.addEventListener('lines',e=>{const d=JSON.parse(e.data);if(d.lines&&d.lines.length){_pLog.push(...d.lines);if(_pLog.length>LOG_CAP)_pLog.splice(0,_pLog.length-LOG_CAP);}if(d.scan)_pScM=d.scan;_schedCommit();});
   se.addEventListener('end',e=>{const s=JSON.parse(e.data);_pScM=s;_pEnd=s;lastScan.running=false;se.close();
@@ -6491,7 +6365,7 @@ function onSnapshot(e){
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
   if(s.report&&s.report.phase==='scanning'){
     const seed=(s.recent||[]).slice(-40);
-    seed.forEach((ev,i)=>_scanT(()=>{if(typeof pushFeed==='function')pushFeed(ev,true);pushWall(ev);},i*120));
+    seed.forEach((ev,i)=>_scanT(()=>{if(typeof pushFeed==='function')pushFeed(ev);pushWall(ev);},i*120));
   }
 }
 function onAssets(e){
@@ -6579,20 +6453,6 @@ if(!U)__boot();
 def main():
     _tune_glibc_allocator()
     ap = argparse.ArgumentParser(description="Live 'watch the leaks grow' stream site.")
-    ap.add_argument("--mode", choices=["report", "auto", "watch", "replay"], default="report")
-    ap.add_argument("--watch", default=None,
-                    help="Growing crawl checkpoint to tap (default: newest of "
-                         "creatorj.crawl.json / campaigns/creatorj/…).")
-    ap.add_argument("--replay", default=None,
-                    help="Existing crawl.json to replay for a live demo/test.")
-    ap.add_argument("--rate", type=float, default=45.0, help="Replay leaks/sec (approx).")
-    ap.add_argument("--poll", type=float, default=2.0, help="Watch poll interval (s).")
-    ap.add_argument("--demo-fallback", action="store_true",
-                    help="In watch mode, replay the bundled crawl if no scan appears in ~20s "
-                         "(default: stay patient and keep waiting).")
-    ap.add_argument("--catch-up", action="store_true",
-                    help="In watch mode, also stream leaks that already exist in the file at "
-                         "launch (default: baseline them and stream only new discoveries).")
     ap.add_argument("--assets-dir", default=None,
                     help="Campaign dir with gallery/CSE assets (default: campaigns/<prefix>).")
     ap.add_argument("--prefix", default=os.environ.get("REPORT_PREFIX") or None,
@@ -6601,19 +6461,6 @@ def main():
     ap.add_argument("--no-open", action="store_true")
     args = ap.parse_args()
 
-    def newest(*cands):
-        got = [c for c in cands if c and os.path.exists(c)]
-        return max(got, key=os.path.getmtime) if got else (cands[0] if cands else "")
-
-    # In watch mode we poll BOTH the repo-root file (where a fresh full run writes) and the
-    # campaigns copy, so the site catches the deep scan wherever it lands.
-    watch_paths = ([args.watch] if args.watch else
-                   ["creatorj.crawl.json", "campaigns/creatorj/creatorj.crawl.json"])
-    replay_path = args.replay or newest("campaigns/creatorj/creatorj.crawl.json",
-                                        "creatorj.crawl.json")
-
-    # visual evidence catalog (gallery screenshots, CSE thumbnails, CSE grids)
-    ref_path = replay_path or (watch_paths[0] if watch_paths else "")
     # Default: start EMPTY (0) — the report fills in live when you run a deep scan. Pass
     # --prefix <name> (or $REPORT_PREFIX) to open an existing campaign instead.
     prefix = args.prefix or ""
@@ -6637,28 +6484,7 @@ def main():
     print(f"   chat={'on' if _HAVE_CHAT else 'off'}  scan={'on' if SCAN_ENABLED else 'off'}  "
           f"dm={sum(1 for v in DM.values() if v)}/3  max_scans={MAX_LIVE_SCANS}")
 
-    # Legacy stream-test modes (replay/watch/auto) drive the LANDING hub directly so the bare page
-    # shows the stream; LANDING's own per-session producer is disabled so they don't fight over it.
-    if args.mode in ("replay", "watch", "auto"):
-        LANDING.auto = False
-
-        def start_producer():
-            if args.mode == "replay":
-                producer_replay(LANDING.hub, replay_path, args.rate)
-            elif args.mode == "watch":
-                producer_watch(LANDING.hub, watch_paths, args.poll, replay_path, args.rate,
-                               args.demo_fallback, args.catch_up)
-            else:  # auto: ride a scan that's actively writing, else replay to demo the stream
-                fresh = next((p for p in watch_paths if os.path.exists(p)
-                              and time.time() - os.path.getmtime(p) < 120), None)
-                if fresh:
-                    producer_watch(LANDING.hub, watch_paths, args.poll, replay_path, args.rate,
-                                   args.demo_fallback, args.catch_up)
-                else:
-                    producer_replay(LANDING.hub, replay_path, args.rate)
-
-        threading.Thread(target=start_producer, daemon=True).start()
-    elif prefix:
+    if prefix:
         LANDING.ensure_producer()          # keep the single campaign live on the bare page
 
     host = os.environ.get("HOST", "127.0.0.1")   # Docker/VPS sets 0.0.0.0
@@ -6666,7 +6492,7 @@ def main():
     srv.daemon_threads = True
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{args.port}/"
     print(f"== live leak report → {url}  (Ctrl-C to stop) ==")
-    print(f"   mode={args.mode}  bind={host}:{args.port}  token={'on' if LIVE_TOKEN else 'off'}  "
+    print(f"   mode=report  bind={host}:{args.port}  token={'on' if LIVE_TOKEN else 'off'}  "
           f"· each scan → its own /s/<slug> link")
     if not args.no_open:
         threading.Thread(target=lambda: (time.sleep(1.0), webbrowser.open(url)),
