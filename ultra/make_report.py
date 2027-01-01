@@ -12,9 +12,9 @@ so the report and the paste-ready takedown files always agree. Adds:
     python3 make_report.py --prefix examplec --slug examplefit \
         --name "Jane Example" --brand "Example Fit" --out examplec-report.html
 
-Reads: exports/<slug>_<stamp>/metadata.jsonl, <prefix>.crawl.json, <prefix>.takedown.csv,
-optional <prefix>.live.csv.  Price anchors: 150 leaks -> €250, scaling on the old
-2500-slope but capped at €500 one-time, plus a €200–€250 recurring monthly fee.
+Reads: exports/<slug>_<stamp>/metadata.jsonl and <prefix>.crawl.json.  Price anchors:
+150 leaks -> €250, scaling on the old 2500-slope but capped at €500 one-time, plus a
+€200–€250 recurring monthly fee.
 """
 import argparse, base64, html, io, json, os, re, sys
 from datetime import date

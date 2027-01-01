@@ -396,6 +396,19 @@ def _clone_rep(rep: dict) -> dict:
     return out
 
 
+def _meta_rows(meta: str):
+    """Rows of an export's metadata.jsonl. A line that is cut, not an object, or has no text URL is skipped."""
+    with open(meta, "rb") as fh:       # bytes: one undecodable line must not lose the whole file
+        for ln in fh:
+            try:
+                r = json.loads(str(ln, "utf-8"))
+            except Exception:
+                continue
+            if (isinstance(r, dict) and isinstance(r.get("url"), str) and r["url"]
+                    and isinstance(r.get("domain", "?"), str)):
+                yield r
+
+
 def build_report(assets_dir: str, prefix: str) -> dict:
     """Load the REAL leak data into a report model (matches the make_report.py headline):
     the DMCA export metadata.jsonl (LIKELY/POSSIBLE buckets) is authoritative for counts and the
@@ -432,33 +445,25 @@ def build_report(assets_dir: str, prefix: str) -> dict:
     per_dom_cap = PER_DOMAIN_LINKS
     links_cap = LINKS_CAP
     if os.path.exists(meta):
-        jloads = json.loads
         kof = kind_of
-        with open(meta, encoding="utf-8") as fh:
-            for ln in fh:
-                try:
-                    r = jloads(ln)
-                except Exception:
-                    continue
-                dom = r.get("domain", "?")
-                url = r.get("url", "")
-                if not url:
-                    continue
-                bucket = r.get("bucket", "")
-                dom_counts[dom] = dom_counts.get(dom, 0) + 1
-                if bucket == "LIKELY":
-                    rep["likely"] += 1
-                    dom_likely[dom] = dom_likely.get(dom, 0) + 1
-                elif bucket == "POSSIBLE":
-                    rep["possible"] += 1
-                lst = by_domain.get(dom)
-                if lst is None:
-                    lst = []
-                    by_domain[dom] = lst
-                if (per_dom_cap <= 0 or len(lst) < per_dom_cap) and \
-                   (links_cap <= 0 or by_dom_total < links_cap):
-                    lst.append({"url": url, "kind": kof(url), "bucket": bucket})
-                    by_dom_total += 1
+        for r in _meta_rows(meta):
+            dom = r.get("domain", "?")
+            url = r["url"]
+            bucket = r.get("bucket", "")
+            dom_counts[dom] = dom_counts.get(dom, 0) + 1
+            if bucket == "LIKELY":
+                rep["likely"] += 1
+                dom_likely[dom] = dom_likely.get(dom, 0) + 1
+            elif bucket == "POSSIBLE":
+                rep["possible"] += 1
+            lst = by_domain.get(dom)
+            if lst is None:
+                lst = []
+                by_domain[dom] = lst
+            if (per_dom_cap <= 0 or len(lst) < per_dom_cap) and \
+               (links_cap <= 0 or by_dom_total < links_cap):
+                lst.append({"url": url, "kind": kof(url), "bucket": bucket})
+                by_dom_total += 1
     rep["total"] = rep["likely"] + rep["possible"]
     # direct media URL count (headline stat)
     if os.path.isdir(exdir):
@@ -802,31 +807,20 @@ def full_links(prefix: str, bucket: str = "") -> list:
 
 
 def _scan_links(prefix: str, bucket: str = "") -> list:
-    """Every detected leak URL for copy-all / download / mail. A webscan / live scan is driven by its
-    crawl, so it returns the de-duped MEDIA files PLUS every handle-bearing gallery PAGE (and each
-    page's locale mirrors) on confirmed-hosting sites — the full takedown-actionable URL set, matching
-    the report's headline count. A real campaign uses its classified DMCA export instead."""
-    is_scan = os.path.basename(prefix).startswith("webscan_")
-    cp = _newest_crawl(prefix)
-    tokens = _handle_tokens(prefix)
+    """Every detected leak URL for copy-all / download / mail. Matches build_report_live: once the
+    classified DMCA export metadata.jsonl exists, serve its URLs (respecting bucket); while only a
+    crawl checkpoint exists, fall back to the crawl's de-duped media + confirmed-host pages."""
     meta = os.path.join(HERE, "exports", f"{prefix}_latest", "metadata.jsonl")
-    # webscan / live scan → the crawl's de-duped media + confirmed-host pages & their locale mirrors
-    if is_scan and cp and bucket != "POSSIBLE":
-        return _crawl_media_links(cp, tokens)
     if os.path.exists(meta):
-        out = []
-        with open(meta, encoding="utf-8") as fh:
-            for ln in fh:
-                try:
-                    r = json.loads(ln)
-                except Exception:
-                    continue
-                u = r.get("url", "")
-                if u and (not bucket or r.get("bucket") == bucket):
-                    out.append(u)
-        return out
+        lkey = (meta, _file_sig(meta))
+        rows = _lru_get(_LINKS_CACHE, lkey)
+        if rows is None:
+            rows = [(r["url"], r.get("bucket")) for r in _meta_rows(meta)]
+            _lru_put(_LINKS_CACHE, lkey, rows, cap=16)
+        return [u for u, b in rows if not bucket or b == bucket]
+    cp = _newest_crawl(prefix)
     if cp and bucket != "POSSIBLE":
-        return _crawl_media_links(cp, tokens)
+        return _crawl_media_links(cp, _handle_tokens(prefix))
     return []
 
 
