@@ -16,7 +16,6 @@ Usage:
       --aliases examplefit,examplec.fit --out-dir examplec_images \
       [--per-source 8] [--engines google] [--headful]
 """
-from __future__ import annotations
 
 import argparse
 import base64
@@ -33,7 +32,7 @@ from urllib.parse import quote_plus, urlparse, parse_qs, unquote
 from netloc import registrable_domain, norm_url
 
 try:
-    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+    from playwright.sync_api import sync_playwright
 except Exception as e:  # pragma: no cover
     print("FATAL: playwright not importable:", e, file=sys.stderr)
     sys.exit(2)
@@ -503,7 +502,6 @@ def main():
                         break
                     slug = slugify(query)
                     key = f"{engine}||{query}"
-                    st = "ok"
                     try:
                         page.goto(cfg["url"](query), timeout=35000,
                                   wait_until="domcontentloaded")
@@ -553,11 +551,6 @@ def main():
                         except Exception:
                             break
                         time.sleep(0.5)
-
-                    try:
-                        html = page.content()
-                    except Exception:
-                        pass
 
                     try:
                         raw = cfg["scrape"](page)

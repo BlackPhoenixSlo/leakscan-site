@@ -110,55 +110,6 @@ steps that matter.
 reply."""
 
 
-EXAMPLE_URL_CAP = 5   # how many of the visitor's own found URLs to expose for "show me one"
-
-
-def scan_summary(scan):
-    """Compact, safe summary of a stored scan (dict from db.get_scan): at most 12
-    domains, plus up to EXAMPLE_URL_CAP of the visitor's OWN found URLs (one per site)
-    so the assistant can paste a concrete example when asked. Returns '' when there's
-    no scan context."""
-    if not scan:
-        return ""
-    hits = scan.get("hits") or []
-    best = {}
-    for h in hits:
-        d = h.get("domain")
-        if not d:
-            continue
-        best[d] = max(best.get(d, 0), h.get("occurrences", 0))
-    top = sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:12]
-    # A few example found URLs (highest-occurrence site first, one per domain). These are
-    # the SAME links the on-page report already lists — surfaced so the assistant can show
-    # one or two when the owner asks to see a leak, without pasting the whole list.
-    ex_urls, seen_d = [], set()
-    for h in sorted(hits, key=lambda x: x.get("occurrences", 0), reverse=True):
-        u, d = h.get("url"), h.get("domain")
-        if u and d and d not in seen_d:
-            seen_d.add(d)
-            ex_urls.append(u)
-        if len(ex_urls) >= EXAMPLE_URL_CAP:
-            break
-    lines = [
-        "SCAN CONTEXT:",
-        f"handle: {scan.get('handle', '')} (platform: {scan.get('platform', '')})",
-        f"total matches: {scan.get('hit_count', 0)} across {scan.get('domain_count', 0)} sites",
-    ]
-    if top:
-        lines.append("top sites: " + ", ".join(f"{d} ({c} matches)" for d, c in top))
-        extra = scan.get("domain_count", 0) - len(top)
-        if extra > 0:
-            lines.append(f"...and {extra} more sites")
-        lines.append("status: all matches were confirmed live at scan time")
-        if ex_urls:
-            lines.append("example found URLs (their OWN content — you MAY paste one or two of these "
-                         "verbatim when they ask to see a leak; NEVER paste the whole list — the "
-                         "report's Copy-all / Download buttons are for that): " + " | ".join(ex_urls))
-    else:
-        lines.append("no public leaks were found in this scan")
-    return "\n".join(lines)
-
-
 def load_kb(kb_path):
     """Read kb.json as text; '' if missing (graceful degradation)."""
     try:

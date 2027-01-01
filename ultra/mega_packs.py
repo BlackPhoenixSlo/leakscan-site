@@ -4,7 +4,6 @@ Both answer a free JSON search without a login. The mega.nz URL itself sits behi
 fetched: a pack's url is its own page on the index, which is also the takedown target. live_stream_site.py searches at
 the start of a scan, keeps the packs in {prefix}.mega.json and folds them into the report.
 """
-from __future__ import annotations
 
 import json
 import math
@@ -12,7 +11,6 @@ import os
 import re
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 

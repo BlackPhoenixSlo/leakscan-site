@@ -24,8 +24,7 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     REPORT_PREFIX=creatorj python3 live_stream_site.py   # open ONE existing campaign on /
     python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
-from __future__ import annotations
-import argparse, collections, gzip, hashlib, html, itertools, json, os, random, re, secrets, select as _select, socket as _socket, sys, threading, time, webbrowser, zlib
+import argparse, collections, gzip, hashlib, itertools, json, os, random, re, secrets, select as _select, socket as _socket, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit as _urlsplit
 
@@ -1508,18 +1507,6 @@ class Hub:
                 out["slug"] = slug
             return out
 
-    def wait_after(self, seq: int, timeout: float):
-        """Block until seq advances past `seq` or `timeout`. Return events after seq."""
-        deadline = time.monotonic() + max(0.0, timeout)
-        with self.cv:
-            while self.seq <= seq and not self.done and not self.closed:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self.cv.wait(rem)
-            new = [e for e in self.recent if e["seq"] > seq]
-            return new, self.seq, self.done
-
     def wait_after_state(self, seq: int, ver: int, timeout: float):
         deadline = time.monotonic() + max(0.0, timeout)
         with self.cv:
@@ -2449,7 +2436,7 @@ def _refresh_session(sess):
     with sess._hydrate_lock:
         if sess._deleted:
             return
-        disk_sig = _session_disk_sig(sess.assets_dir, prefix, scan)
+        disk_sig = _session_disk_sig(prefix, scan)
         if disk_sig != getattr(sess, "_hydrated_sig", None):
             try:
                 rep = build_report_live(sess.assets_dir, prefix, scan)
@@ -2512,7 +2499,7 @@ def _catalog_roots_sig(assets_dir: str, prefix: str):
     return (tuple(roots), _catalog_sig(roots, prefix)) if roots else ("empty", _file_sig(_p_cse(prefix)) if _p_cse(prefix) else None)
 
 
-def _session_disk_sig(assets_dir: str, prefix: str, scan):
+def _session_disk_sig(prefix: str, scan):
     running = bool(scan and scan.running and scan.prefix == prefix)
     sc_tup = (
         bool(scan and scan.running),
@@ -2558,7 +2545,7 @@ def _hydrate_session(sess):
             except Exception:
                 pass
         try:
-            disk_sig = _session_disk_sig(sess.assets_dir, prefix, sess.scan)
+            disk_sig = _session_disk_sig(prefix, sess.scan)
             rep = build_report_live(sess.assets_dir, prefix, sess.scan)
             hub.set_report(rep, _feed_sample(rep))
             sess._hydrated_sig = disk_sig
@@ -3118,7 +3105,7 @@ def producer_session(sess, poll: float = 1.5):
     idle_rounds = 0
     while not sess._deleted and not sess._evicted and not hub.closed:
         scan = sess.scan
-        disk_sig = _session_disk_sig(sess.assets_dir, prefix, scan)
+        disk_sig = _session_disk_sig(prefix, scan)
         if disk_sig != last_disk_sig or last_rep is None:
             rep = build_report_live(sess.assets_dir, prefix, scan)
             hub.source = (f"live crawl · {prefix}" if prefix else "(no scan yet)")
@@ -4003,16 +3990,6 @@ def make_handler(page_html: bytes):
                 self._send(304, "application/json", b"", extra=hdrs)
                 return
             self._send(200, "application/json", raw, extra=hdrs, pre_gz=gz)
-
-        def _send_json_gz(self, code, obj):
-            body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-            extra = None
-            if len(body) >= 256 and self._accepts_gzip():
-                gz = gzip.compress(body, compresslevel=5)
-                if len(gz) < len(body):
-                    body = gz
-                    extra = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
-            self._send(code, "application/json", body, extra=extra)
 
         # ── per-request session resolution (?job=<slug>) ──────────────────────
         def _job(self):

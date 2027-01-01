@@ -46,22 +46,12 @@ import socket
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from html import unescape as html_unescape
 
 import fetch_common
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CTX = fetch_common.CTX
-HEADERS = {
-    "accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-    "accept-language": "en-US,en;q=0.9",
-    "accept-encoding": "identity",
-    "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-}
 
 # candidate paths most likely to carry a takedown/abuse address — homepage FIRST
 # so the site-wide footer (often the only place an abuse address lives) is always scanned.
@@ -91,7 +81,6 @@ _BRACKET_AT = r"(?:\(\s*at\s*\)|\[\s*at\s*\]|\{\s*at\s*\})"
 _DOTSEG = r"(?:\(\s*dot\s*\)|\[\s*dot\s*\]|\{\s*dot\s*\}|\.)"
 OBFUS_BRACKET = re.compile(
     rf"([a-z0-9._%+\-]+)\s*{_BRACKET_AT}\s*([a-z0-9][a-z0-9\-]*(?:\s*{_DOTSEG}\s*[a-z0-9\-]+)+)", re.I)
-DOT_SUB = re.compile(_DOT, re.I)
 MAILTO = re.compile(r"""mailto:([^"'>?\s]+)""", re.I)
 # Cloudflare email obfuscation: <span class="__cf_email__" data-cfemail="HEX"> and
 # <a href="/cdn-cgi/l/email-protection#HEX">. First hex byte is an XOR key for the rest.
@@ -677,7 +666,7 @@ def browser_rescan(blocked, args):
     print(f"Browser pass for {len(blocked)} blocked domain(s) ...", file=sys.stderr)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        ctx = browser.new_context(user_agent=HEADERS["user-agent"])
+        ctx = browser.new_context(user_agent=fetch_common.UA)
         page = ctx.new_page()
 
         def get(u):

@@ -14,7 +14,7 @@ headless via Playwright, exactly like build_google_shots.py. Self-contained, nev
     python3 build_linkcards.py --scan janedoee-scan.json --name janedoee \
         --out-dir janedoee_images --cards 1 --rows 14
 """
-import argparse, html, json, os, re
+import argparse, html, json, os
 from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 

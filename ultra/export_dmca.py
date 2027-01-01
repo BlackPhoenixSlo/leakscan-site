@@ -15,7 +15,7 @@ Buckets (devil's-advocate 3-tier model):
 Writes exports/<slug>_<stamp>/  (stamp via --stamp, default 'latest' since time is unavailable).
 """
 import argparse, glob, json, os, re
-from netloc import registrable_domain, norm_url, is_lowvalue_subdomain, echo_only_domains
+from netloc import registrable_domain, norm_url, echo_only_domains
 
 CHUNK = 400
 

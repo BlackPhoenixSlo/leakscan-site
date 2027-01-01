@@ -20,7 +20,6 @@ Outputs:
   <out>.links.txt    unique likely+possible URLs, one per line
   <out>.status.json  per (engine,query) status summary
 """
-from __future__ import annotations
 
 import argparse
 import json
@@ -30,7 +29,7 @@ import re
 import signal
 import sys
 import time
-from urllib.parse import quote_plus, urlparse, parse_qs, unquote
+from urllib.parse import quote_plus, urlparse, parse_qs
 
 from netloc import registrable_domain, is_lowvalue_subdomain, norm_url
 
