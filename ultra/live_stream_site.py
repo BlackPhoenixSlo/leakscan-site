@@ -5075,6 +5075,7 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 <script>
 const D=document,$=id=>D.getElementById(id),ce=t=>D.createElement(t),fmt=n=>Math.round(n).toLocaleString('en-US'),nw=s=>(s||'').replace(/^www\./,''),_BL='target=_blank rel="noopener nofollow"';
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+const _hu=u=>/^(https?:|\/)/i.test(u=String(u||'').trim())?u:'',_ha=u=>(u=_hu(u))?` href="${esc(u)}" ${_BL}`:'';
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
 function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);const qs=p.toString();return path+(qs?('?'+qs):'');}
 let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_esDrop=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,_sGen=0,_lastSeq=-1,es=null;
@@ -5207,7 +5208,7 @@ function renderSessions(list){
         `<div class=grow><div class=sesshandle><span class=at>@</span>${esc(s.handle)}</div>`+
         `<div class=sessmeta>${esc(meta)}</div></div>`+
         badge+
-        `<a class=sessopen href="${sessLink(s.slug)}">Open ↗</a>`+
+        `<a class=sessopen href="${esc(sessLink(s.slug))}">Open ↗</a>`+
         `<button class=sessdel data-del="${esc(s.slug)}" title="Cancel if running, then delete this scan and its data">✕</button>`+
       `</div>`;
     });
@@ -5280,7 +5281,7 @@ function icon(k){return k==='video'?'🎬':k==='image'?'🖼':k==='page'?'📄':
 function asset(src,w){return '/asset?p='+encodeURIComponent(src)+(w?'&w='+w:'')}
 function cap1(s){s=String(s||'');return s?s[0].toUpperCase()+s.slice(1):''}
 function hostOf(u){try{return nw(new URL(u).hostname)}catch(e){return ''}}
-function hostLink(dom,url){const d=nw(dom),h=url||(d?'https://'+d:'');return h?`<a class=hostln href="${h}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${d||h}</a>`:'';}
+function hostLink(dom,url){const d=nw(dom),h=_hu(url||(d?'https://'+d:''));return h?`<a class=hostln href="${esc(h)}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${esc(d||h)}</a>`:'';}
 function shareLink(){return (location.host==='72.62.92.114:6767'?'https://jackbase.me/leakscan':location.origin)+'/s/'+JOB;}
 // Safari only copies inside the tap itself, so these two are not lazy.
 async function copyText(t){
@@ -5593,8 +5594,8 @@ function favFor(dom){const d=nw(dom||'x'),pal=['#8ab4f8','#f28b82','#fdd663','#8
 function gMasonryPanel(q,tiles,handle){
   const nm=cap1(handle),caps=['Leaks','Nudes','Panty Strip Tease','Showing Full Body','OnlyFans Sextape','Nude Pics','Leaked','tiktok Porn Video'];
   const cells=tiles.map((t,i)=>{
-    const src=nw(t.host),lk=t.page||t.src||'',st=_ssStamps[i%12];
-    return (lk?`<a class=gscell href="${esc(lk)}" ${_BL}>`:`<div class=gscell>`)+`<div class=gsthumb><img decoding=async data-src="${t.src}"><span class=lock>🔒</span>`+
+    const src=nw(t.host),lk=_ha(t.page||t.src),st=_ssStamps[i%12];
+    return (lk?`<a class=gscell${lk}>`:`<div class=gscell>`)+`<div class=gsthumb><img decoding=async data-src="${esc(t.src)}"><span class=lock>🔒</span>`+
       (st?`<span class=gm>${st}</span>`:'')+`</div><div class=gx>${esc(nm+' '+caps[i%8])}</div>`+
       (src?`<div class=gu>${esc(cap1(src))}</div>`:`<div class="gu mut">${esc(nm)}</div>`)+(lk?'</a>':'</div>');
   }).join('');
@@ -5602,7 +5603,7 @@ function gMasonryPanel(q,tiles,handle){
 }
 function gWebPanel(q,rows){
   const rr=rows.map(r=>{const d=nw(r.dom),f=favFor(d);
-    return `<a class=gwrow href="${esc(r.url)}" ${_BL}><div class=wt><span class=wf style="background:${f.c}">${f.l}</span>`+
+    return `<a class=gwrow${_ha(r.url)}><div class=wt><span class=wf style="background:${f.c}">${esc(f.l)}</span>`+
       `<div class=ws><span class=wn>${esc(cap1(d.split('.')[0]))}</span><span class=wu>https://www.${esc(d)}</span></div><span class=wk>&#8942;</span></div>`+
       `<span class=wi>${esc(r.title)}</span><div class=wp>${esc(r.snip)}</div></a>`;
   }).join('');
@@ -5673,7 +5674,7 @@ function renderGroups(domains){
     const ns=String(d.n);
     if(!rec){
       const det=ce('details');det.className='lg';det.setAttribute('data-dom',d.domain);det.dataset.want=ns;
-      det.innerHTML=`<summary><span>${d.domain}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
+      det.innerHTML=`<summary><span>${esc(d.domain)}</span><span class="mut" data-n>· ${fmt(d.n)}</span></summary><ul data-ul></ul>`;
       const nEl=det.querySelector('[data-n]');
       det.addEventListener('toggle',()=>{if(det.open){det._retryN=0;ld(det);}else{clearTimeout(det._retryT);det._retryT=null;}});
       det.style.order=i;
@@ -5705,13 +5706,13 @@ function renderTop(byDomain,domains){
     const ic=icon(r.kind),su=shortUrl(r.url),nf=fmt(r.n),rs=ic+'|'+r.url+'|'+nf;
     if(!rec){
       const li=ce('li');li.setAttribute('data-dom',r.domain);
-      li.innerHTML=`<span class=tk>${ic}</span><span class=td>${r.domain}</span><a class=tu href="${r.url}" target=_blank rel=noopener>${su}</a><span class=mut style="flex:0 0 auto" data-n>${nf}</span>`;
+      li.innerHTML=`<span class=tk>${ic}</span><span class=td>${esc(r.domain)}</span><a class=tu${_ha(r.url)}>${esc(su)}</a><span class=mut style="flex:0 0 auto" data-n>${nf}</span>`;
       rec={li,k:li.querySelector('.tk'),a:li.querySelector('a.tu'),n:li.querySelector('[data-n]'),sig:rs};
       _topMap.set(r.domain,rec);
     }else if(rec.sig!==rs){
       rec.sig=rs;
       _tx(rec.k,ic);
-      if(rec.a){if(rec.a.getAttribute('href')!==r.url){rec.a.setAttribute('href',r.url);rec.a.href=r.url;}_tx(rec.a,su);}
+      const u=_hu(r.url);if(rec.a){if(u)rec.a.setAttribute('href',rec.a.href=u);else rec.a.removeAttribute('href');_tx(rec.a,su);}
       _tx(rec.n,nf);
     }
     if(ol.children[i]!==rec.li)ol.insertBefore(rec.li,ol.children[i]||null);
@@ -5809,7 +5810,7 @@ function _flushFeed(list){
     const d=ce('span');d.className='d';d.textContent=ev.domain||'';
     const u=ce('span');u.className='u';u.textContent=shortUrl(ev.url);
     r.appendChild(ic);r.appendChild(d);r.appendChild(u);
-    if(ev.bucket){const b=ce('span');b.className='b '+ev.bucket;b.textContent=ev.bucket==='LIKELY'?'DMCA':'maybe';r.appendChild(b);}
+    if(ev.bucket){const b=ce('span');b.className='b '+(ev.bucket==='LIKELY'?'LIKELY':'POSSIBLE');b.textContent=ev.bucket==='LIKELY'?'DMCA':'maybe';r.appendChild(b);}
     frag.appendChild(r);
   }
   feed.insertBefore(frag,feed.firstChild);
@@ -5860,8 +5861,8 @@ function pushWall(ev){
 }
 function buildWallTile(ev,im){
   const t=ce('div');t.className='wtile';
-  if(ev.url){const a=ce('a');a.className='wlink';a.href=ev.url;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}else t.appendChild(im);
-  t.insertAdjacentHTML('beforeend',`<div class=stamp>${ev.imgsrc?'CSE':'LEAK'}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||(ev.domain||'')}</span></div>`);
+  const u=_hu(ev.url);if(u){const a=ce('a');a.className='wlink';a.href=u;a.target='_blank';a.rel='noopener nofollow';a.appendChild(im);t.appendChild(a);}else t.appendChild(im);
+  t.insertAdjacentHTML('beforeend',`<div class=stamp>${ev.imgsrc?'CSE':'LEAK'}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||esc(ev.domain||'')}</span></div>`);
   t.onclick=()=>{const on=t.classList.toggle('show');if(on)_revealEl(im);};return t;
 }
 function addWallImg(ev,im,u){
@@ -6044,12 +6045,12 @@ function setStatus(s){
 function renderDM(dm){
   const row=$('dmrow');if(!row)return;row.innerHTML='';
   [['instagram','ig','Instagram','📸'],['whatsapp','wa','WhatsApp','💬'],['telegram','tg','Telegram','✈']]
-    .forEach(([k,cls,lb,ic])=>{if(dm[k]){const a=ce('a');a.className='dm '+cls;a.href=dm[k];a.target='_blank';a.rel='noopener';a.textContent=ic+' '+lb;row.appendChild(a)}});
+    .forEach(([k,cls,lb,ic])=>{const u=_hu(dm[k]);if(u){const a=ce('a');a.className='dm '+cls;a.href=u;a.target='_blank';a.rel='noopener';a.textContent=ic+' '+lb;row.appendChild(a)}});
 }
 function renderMega(packs){
   packs=packs||[];
   const sz=n=>n>=1e9?(n/1e9).toFixed(1)+' GB':n?Math.max(1,Math.round(n/1e6))+' MB':'';
-  const html=packs.map(p=>`<li><a href="${esc(p.url)}" ${_BL}>${esc(p.title)}</a><span>${[sz(p.size),p.videos&&fmt(p.videos)+' videos',p.images&&fmt(p.images)+' images',p.posted,p.site].filter(Boolean).map(esc).join(' · ')}</span></li>`).join('');
+  const html=packs.map(p=>`<li><a${_ha(p.url)}>${esc(p.title)}</a><span>${[sz(p.size),p.videos&&fmt(p.videos)+' videos',p.images&&fmt(p.images)+' images',p.posted,p.site].filter(Boolean).map(esc).join(' · ')}</span></li>`).join('');
   const sig=packs.length+'|'+html;
   if(sig===_megaSig)return;_megaSig=sig;
   const sec=$('megasec'),h=!packs.length;if(sec&&sec.hidden!==h)sec.hidden=h;
@@ -6064,11 +6065,11 @@ function renderGoogleAlso(rep){
   if(sig===_galsoSig)return;_galsoSig=sig;
   const tot=rep.google_total?'~'+fmt(rep.google_total):'';
   $('galead').innerHTML=tot?'Google is indexing <b>'+tot+' results</b> for your name across <b>'+sites.length+'+ sites</b> — the public pages anyone finds just by searching. We get them delisted from Google too.':'Public pages indexing your name across <b>'+sites.length+'+ sites</b>.';
-  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom href="${esc(s.url||'https://'+s.domain)}" ${_BL}>${esc(s.domain)}</a><span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
-  $('gtop').innerHTML=top.map(u=>`<li><a href="${esc(u)}" ${_BL}>${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
+  $('gsites').innerHTML=sites.map(s=>`<div class=grow><a class=gdom${_ha(s.url||(s.domain?'https://'+s.domain:''))}>${esc(s.domain)}</a><span class=gurls>${fmt(s.occ||1)}+ URLs</span></div>`).join('')||'<span class=mut>—</span>';
+  $('gtop').innerHTML=top.map(u=>`<li><a${_ha(u)}>${esc(u)}</a></li>`).join('')||'<li class=mut>—</li>';
   if(box.hidden)box.hidden=false;
 }
-function _makeLinkLi(l){const li=ce('li'),a=ce('a');li.dataset.u=l.url;a.href=l.url;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);li.appendChild(a);return li;}
+function _makeLinkLi(l){const li=ce('li'),a=ce('a'),u=_hu(l.url);li.dataset.u=l.url;if(u)a.href=u;a.target='_blank';a.rel='noopener';a.textContent=shortUrl(l.url);li.appendChild(a);return li;}
 function renderDomainLinks(ul,links){
   const list=(links||[]).slice(0,800);ul.querySelectorAll('li[data-status]').forEach(n=>n.remove());
   if(!list.length){ul.innerHTML='<li class=mut data-status>…</li>';return;}

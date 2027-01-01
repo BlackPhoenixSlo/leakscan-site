@@ -32,6 +32,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def un(u): return re.sub(r"[^a-z0-9]", "", (u or "").lower())
 def esc(s): return html.escape(s or "", quote=True)
+def _href(u):
+    """href for a scanned URL; '' (plain text, no link) unless it is http(s)."""
+    return f' href="{esc(u)}"' if re.match(r"\s*https?://", u or "", re.I) else ""
+def _js(v):
+    """JSON for an inline <script>: a '</script>' inside a URL must not close it."""
+    return json.dumps(v).replace("<", "\\u003c")
 
 
 def _photo_sig(url):
@@ -454,7 +460,7 @@ def links_block(dom_map):
     """Collapsible, grouped, scrollable list of every URL (printed at the bottom)."""
     blocks = ""
     for d in sorted(dom_map, key=lambda x: -len(dom_map[x])):
-        items = "".join(f'<li><a href="{esc(u)}" target="_blank" rel="noopener">{esc(u)}</a></li>'
+        items = "".join(f'<li><a{_href(u)} target="_blank" rel="noopener">{esc(u)}</a></li>'
                         for u in sorted(set(dom_map[d])))
         blocks += (f'<details class="lg"><summary>{esc(d)} <span class="mut">· {len(set(dom_map[d]))}</span></summary>'
                    f'<ul class="lk">{items}</ul></details>')
@@ -464,11 +470,11 @@ def links_block(dom_map):
 def _tile(src, cap, href, portrait, is_data):
     caphtml = esc(cap)
     if href:
-        caphtml = (f'<a href="{esc(href)}" target="_blank" rel="noopener" '
+        caphtml = (f'<a{_href(href)} target="_blank" rel="noopener" '
                    f'onclick="event.stopPropagation()">{esc(cap)} ↗</a>')
     ref = '' if is_data else ' referrerpolicy="no-referrer"'
     return (f'<figure class="mt{" port" if portrait else ""}">'
-            f'<img loading="lazy"{ref} src="{src}" draggable="false" '
+            f'<img loading="lazy"{ref} src="{esc(src)}" draggable="false" '
             f'onerror="this.closest(\'figure\').classList.add(\'broken\')">'
             f'<span class="lk2">\U0001f51e tap</span>'
             f'<figcaption>{caphtml}</figcaption></figure>')
@@ -487,10 +493,10 @@ def _strip(items):
 def _gtile(src, cap, href, real=True):
     """One full-size Google-results screenshot tile for the drag-scroll row. A synthetic
     (CSE-built) tile carries an 'illustrative' badge so it is never mistaken for a live capture."""
-    caphtml = (f'<a href="{esc(href)}" target="_blank" rel="noopener">{esc(cap)} ↗</a>'
+    caphtml = (f'<a{_href(href)} target="_blank" rel="noopener">{esc(cap)} ↗</a>'
                if href else esc(cap))
     badge = "" if real else '<span class="gtag">\U0001f9ea illustrative</span>'
-    return (f'<figure class="gt"><img src="{src}" draggable="false">{badge}'
+    return (f'<figure class="gt"><img src="{esc(src)}" draggable="false">{badge}'
             f'<span class="lk2">\U0001f51e tap to reveal</span>'
             f'<figcaption>{caphtml}</figcaption></figure>')
 
@@ -551,12 +557,12 @@ def build_google(cse, k_has_shots=False):
     img_strip = ("" if k_has_shots else
                  (_strip(img_items) if img_items else ""))
     site_rows = "".join(
-        f'<div class="grow"><a href="{esc(s.get("url",""))}" target="_blank" rel="noopener" '
+        f'<div class="grow"><a{_href(s.get("url",""))} target="_blank" rel="noopener" '
         f'class="gdom">{esc(s.get("domain",""))}</a>'
         f'<span class="gurls">{s.get("occ",0)}+ URLs</span></div>'
         for s in sites)   # show ALL Google-indexed sites (glist scrolls) — backs the headline count
     top_items = "".join(
-        f'<li><a href="{esc(u)}" target="_blank" rel="noopener">{esc(u)}</a></li>'
+        f'<li><a{_href(u)} target="_blank" rel="noopener">{esc(u)}</a></li>'
         for u in top[:14])
     lead = (f"Google is indexing <b>{total_txt} results</b> for your name across "
             f"<b>{n_sites}+ sites</b> — these are the public pages anyone finds just by "
@@ -580,23 +586,23 @@ def render(**k):
     ig, tg = k.get("ig", ""), k.get("tg", "")
     aliases_chips = "".join(f'<span class="chip2">{esc(a)}</span>' for a in k["aliases"])
     google_html = build_shots(k.get("shots") or []) + build_google(k.get("cse"), bool(k.get("shots")))
-    gitems = [(g["img"] if g.get("data") else esc(g["img"]), g["domain"],
+    gitems = [(g["img"], g["domain"],
                g.get("link", ""), True, bool(g.get("data"))) for g in k["gallery"]]
     gallery_html = (_strip(gitems) if gitems else
                     '<p class="lead">Previews on these sources are video-only or hotlink-protected.</p>')
     bars = "".join(bar(d, len(u), k["top_max"]) for d, u in k["top"])
     likely_links = links_block(k["likely_dom"])
     likely_all = sorted({u for urls in k["likely_dom"].values() for u in urls})
-    likely_js = json.dumps(likely_all)
+    likely_js = _js(likely_all)
     pricepos = max(3, min(100, int(100 * (k["quote"] - 250) / 250)))
     top5 = [d for d, _ in k["top"][:5]]
-    facts = json.dumps({"n_likely": k["n_likely"], "n_domains": k["n_domains"],
+    facts = _js({"n_likely": k["n_likely"], "n_domains": k["n_domains"],
                         "n_sites_total": k.get("n_sites_total") or k["n_domains"],
                         "n_media": k["n_media"], "quote": k["quote"], "monthly": k["monthly"],
                         "top": top5, "ig": ig, "tg": tg, "name": k["name"]})
-    ds_key_js = json.dumps(k.get("ds_key") or "")
-    ds_sys_js = json.dumps(k.get("ds_sys") or "")
-    ds_model_js = json.dumps(k.get("ds_model") or "deepseek-chat")
+    ds_key_js = _js(k.get("ds_key") or "")
+    ds_sys_js = _js(k.get("ds_sys") or "")
+    ds_model_js = _js(k.get("ds_model") or "deepseek-chat")
 
     dm_btns = ""
     if ig:

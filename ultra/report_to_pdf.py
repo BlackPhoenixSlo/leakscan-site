@@ -154,8 +154,8 @@ REORDER_JS = """
       const grid = document.createElement('div');
       grid.className = 'linksgrid';
       grid.innerHTML = rows.map(r =>
-        '<div class="grow"><span class="gdom">' + r.dom +
-        '</span><span class="gurls">' + r.num + '</span></div>').join('');
+        '<div class="grow"><span class="gdom"></span><span class="gurls">' + r.num + '</span></div>').join('');
+      grid.querySelectorAll('.gdom').forEach((e, i) => { e.textContent = rows[i].dom; });
       linkCard.querySelectorAll('details.lg').forEach(d => d.remove());
       linkCard.appendChild(grid);
       const lead = linkCard.querySelector('.lead');
