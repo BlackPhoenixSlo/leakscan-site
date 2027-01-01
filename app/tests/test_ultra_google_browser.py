@@ -1,6 +1,7 @@
 """ultra/google_browser.py and its use in build_cse.py / live_stream_site.py. Browserbase, Google and playwright are faked at the seams
 (_rest, _playwright, _open_link, cse_scanner._call); the pages are made up, shaped like the real ones."""
 import asyncio
+import importlib.util
 import json
 import os
 import pathlib
@@ -15,10 +16,28 @@ import urllib.error
 import pytest
 
 ULTRA = pathlib.Path(__file__).resolve().parent.parent.parent / "ultra"
-if str(ULTRA) not in sys.path:
-    sys.path.insert(0, str(ULTRA))
 
-import google_browser as g  # noqa: E402
+
+def _ultra(*names):
+    """ultra/'s own modules, leaving no trace: app/ has a netloc, cse_scanner and build_cse too, for other tests."""
+    saved, mods, path = {n: sys.modules.pop(n, None) for n in names}, [], list(sys.path)
+    sys.path.insert(0, str(ULTRA))
+    try:
+        for n in names:
+            spec = importlib.util.spec_from_file_location(n, ULTRA / f"{n}.py")
+            sys.modules[n] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sys.modules[n])
+            mods.append(sys.modules[n])
+        return mods
+    finally:
+        sys.path[:] = path
+        for n, m in saved.items():
+            sys.modules.pop(n, None)
+            if m:
+                sys.modules[n] = m
+
+
+_, g, cse_scanner, build_cse = _ultra("netloc", "google_browser", "cse_scanner", "build_cse")
 
 KEY, PROJECT, TOKEN = "bb-test-key", "bb-test-project", "wss-test-token"
 THUMB = "data:image/jpeg;base64,/9j/%s=="
@@ -172,7 +191,6 @@ def spent(tmp_path):
 
 # ── one scan, no proxy ───────────────────────────────────────────────────────
 def test_results_come_in_cse_scanners_shapes_without_a_proxy(run):
-    import cse_scanner
     G, bb, log = run(["ok"])
     web = cse_scanner._parse_items({"items": [{"link": "https://a.example/x"}]})[0]
     img = cse_scanner._parse_image_items({"items": [{"link": "https://a.example/x", "image": {"thumbnailLink": "t"}}]})[0]
@@ -367,8 +385,6 @@ def api_item(i):
 @pytest.fixture
 def scan(run, monkeypatch, tmp_path):
     """scan(scripts, api) -> (cse.json, BB, number of CSE calls, log). `api(query, search_type)` -> items; None: no CSE keys."""
-    import build_cse
-
     def go(scripts, api=None, keys=True):
         calls, bb = [], BB(scripts)
         monkeypatch.setattr(g, "_rest", bb.rest)
@@ -444,7 +460,6 @@ def test_without_browserbase_keys_nothing_changes(scan, tmp_path):
 
 
 def test_inline_thumbnails_are_taken_as_they_are_and_checked():
-    import build_cse
     ok = THUMB % "AAAA"
     assert build_cse._fetch_thumb(ok) == ok
     for bad in ('data:image/jpeg;base64,AA"onerror=x', "data:image/svg+xml;base64,AAAA", "data:text/html;base64,AAAA", THUMB % ("A" * 600_000)):
@@ -454,6 +469,7 @@ def test_inline_thumbnails_are_taken_as_they_are_and_checked():
 # ── the scan does not wait for Google ────────────────────────────────────────
 @pytest.mark.parametrize("keys", [True, False])
 def test_deep_crawl_waits_for_google_only_without_browserbase(monkeypatch, tmp_path, keys):
+    monkeypatch.syspath_prepend(str(ULTRA))
     import live_stream_site as L
     for k in ("BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"):
         monkeypatch.setenv(k, "x") if keys else monkeypatch.delenv(k, raising=False)
