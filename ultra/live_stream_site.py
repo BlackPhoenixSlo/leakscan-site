@@ -490,7 +490,7 @@ def _empty_report(aliases=None) -> dict:
     return {"likely": 0, "possible": 0, "total": 0, "pages": 0, "direct_media": 0,
             "domains": [], "by_domain": {}, "aliases": aliases or [], "phase": "idle",
             "cse_sites": [], "top_leaks": [], "google_total": 0,
-            "mega": [], "handle": (aliases or [""])[0], "n_hosting": 0, "n_sites": 0, "quote": 0}
+            "mega": [], "handle": (aliases or [""])[0], "n_hosting": 0, "n_sites": 0, "quote": 0, "monthly": 0}
 
 
 def _newest_crawl(prefix: str):
@@ -1486,7 +1486,7 @@ class Hub:
                 "report": {k: self.report.get(k) for k in
                            ("likely", "possible", "total", "pages", "direct_media",
                             "domains", "aliases", "phase", "cse_sites", "top_leaks",
-                            "google_total", "handle", "n_hosting", "n_sites", "quote", "mega")},
+                            "google_total", "handle", "n_hosting", "n_sites", "quote", "monthly", "mega")},
                 "by_domain": _preview_by_domain(self.report.get("by_domain", {}),
                                                 self.report.get("domains", [])),
                 "scan": scan_obj,
