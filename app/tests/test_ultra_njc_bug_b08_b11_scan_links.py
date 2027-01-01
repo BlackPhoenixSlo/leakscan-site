@@ -74,3 +74,38 @@ def test_b11_non_dict_jsonl_lines_do_not_crash_build_report_or_scan_links(tmp_pa
     assert rep["likely"] == 1 and rep["total"] == 1
     links = L._scan_links("webscans/webscan_bad")
     assert links == ["https://site01.example/janedoee/ok.jpg"]
+
+
+def test_b11_broken_rows_are_skipped_and_links_still_match_report(tmp_path, monkeypatch):
+    """A non-text url/domain or a line cut inside a multi-byte character must not lose the good rows."""
+    L = _load_L()
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    exdir = tmp_path / "exports" / "webscans" / "webscan_cut_latest"
+    exdir.mkdir(parents=True)
+    ok = "https://site01.example/janedoee/ok.jpg"
+    (exdir / "metadata.jsonl").write_bytes(
+        b'{"domain": "x.example", "url": 42}\n{"domain": "x.example", "url": ["a"]}\n'
+        b'{"domain": ["x"], "url": "https://x.example/a"}\n\xff\xfe\n'
+        + json.dumps({"domain": "site01.example", "url": ok, "bucket": "LIKELY"}).encode()
+        + b'\n{"domain": "x.example", "url": "https://x.example/caf\xc3')
+
+    assert L.build_report(str(tmp_path), "webscans/webscan_cut")["total"] == 1
+    assert L._scan_links("webscans/webscan_cut") == [ok]
+
+
+def test_scan_links_parses_an_unchanged_export_once(tmp_path, monkeypatch):
+    L = _load_L()
+    monkeypatch.setattr(L, "HERE", str(tmp_path))
+    exdir = tmp_path / "exports" / "webscans" / "webscan_once_latest"
+    exdir.mkdir(parents=True)
+    meta = exdir / "metadata.jsonl"
+    row = {"domain": "site01.example", "url": "https://site01.example/janedoee/1.jpg", "bucket": "LIKELY"}
+    meta.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    parses, real = [], L._meta_rows
+    monkeypatch.setattr(L, "_meta_rows", lambda m: parses.append(m) or real(m))
+    for bucket in ("", "LIKELY", "POSSIBLE", ""):
+        L._scan_links("webscans/webscan_once", bucket)
+    assert len(parses) == 1
+    row2 = dict(row, url="https://site01.example/janedoee/22.jpg")
+    meta.write_text(json.dumps(row) + "\n" + json.dumps(row2) + "\n", encoding="utf-8")
+    assert L._scan_links("webscans/webscan_once") == [row["url"], row2["url"]]
