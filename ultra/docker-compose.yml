@@ -17,7 +17,7 @@ services:
     container_name: leakstream-app
     init: true
     restart: unless-stopped
-    # GOOGLE_* (CSE), DEEPSEEK_* (chat), DM_* (contact buttons) written by deploy_stream.sh (chmod 600).
+    # BROWSERBASE_* (google.com in a remote browser), GOOGLE_* (CSE, its backup), DEEPSEEK_* (chat), DM_* (contact buttons) written by deploy_stream.sh (chmod 600).
     env_file:
       - .env
     environment:

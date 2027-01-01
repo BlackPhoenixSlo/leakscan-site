@@ -2,7 +2,8 @@
 """
 build_cse.py — generate the `<prefix>.cse.json` the report's "Also all over Google"
 section needs, HEADLESSLY via the Google CSE API (GOOGLE_API_KEY / GOOGLE_CSE_ID in
-.env — no browser, no Incogniton).
+.env — no browser, no Incogniton). With BROWSERBASE_API_KEY / BROWSERBASE_PROJECT_ID set,
+google_browser.py reads google.com first and the CSE API is its backup.
 
 Multi-seed widening (cse_search_wide) surfaces the sites Google indexes the creator
 on; thumbnails are downloaded and base64-embedded so the report stays self-contained
@@ -15,6 +16,7 @@ clean url per registrable domain.
 import argparse, base64, json, os, re, sys, urllib.request
 
 import cse_scanner
+import google_browser
 from netloc import registrable_domain, canon_url, load_top_drop
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,7 +60,12 @@ def _alias_group(tokens, cap=3):
     return f'({" OR ".join(seen)})' if len(seen) > 1 else seen[0]
 
 
+_INLINE = re.compile(r"data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+")
+
+
 def _fetch_thumb(url, timeout=15):
+    if url.startswith("data:"):         # a browser result brings its thumbnail along
+        return url if len(url) <= 540_000 and _INLINE.fullmatch(url) else None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -71,7 +78,35 @@ def _fetch_thumb(url, timeout=15):
         return None
 
 
-def build(name, tokens, max_calls=15, img_limit=40, top_n=12, drop=None, image_calls=6, early_out=None):
+def _google(G, queries, image_queries, max_calls, image_calls, log):
+    """Every kind of result from the cheapest route that has it: google.com without a proxy (already run), the CSE
+    API, google.com through the paid proxy when there is still nothing at all, the client's last saved results.
+    -> (image rows, web rows, total)"""
+    images, web, total = G.images, G.web, G.total
+    api = cse_scanner.cse_available()
+    if not web and api:
+        web, total = cse_scanner.cse_search_wide(queries, max_calls=max_calls, on_progress=log, give_up=2)
+    if not images and api and (web or cse_scanner.calls_tried() < 2):
+        images = cse_scanner.cse_image_search(image_queries, max_calls=image_calls, on_progress=log, give_up=2)
+    if not images and not web:
+        G.run("proxy")
+        images, web, total = G.images, G.web, G.total
+    G.save(images, web, total)
+    old = G.load_saved() if not (images and web) else {}
+    if not images and old.get("images"):
+        log("images: none now, showing the last saved ones")
+        images = old["images"]
+    if not web and old.get("web"):
+        log("web results: none now, showing the last saved ones")
+        web, total = old["web"], old.get("total")
+    calls = cse_scanner.calls_spent()
+    log(f"cost: {G.proxy_bytes / 1e6:.2f} MB proxy (${G.proxy_bytes / 1e9 * google_browser.USD_GB:.4f}) + {calls} CSE "
+        f"calls (${calls * 0.005:.3f}) + {G.browser_s:.0f} s browser (${G.browser_s / 3600 * google_browser.USD_HOUR:.4f})"
+        f" · {G.seconds:.1f} s on google.com")
+    return images, web, total
+
+
+def build(name, tokens, max_calls=15, img_limit=40, top_n=12, drop=None, image_calls=6, early_out=None, G=None):
     handle = tokens[0]
     grp = _alias_group(tokens)         # '(alias1 OR alias2 OR alias3)' — covers every spelling in one call
     cse_scanner.reset_calls()          # zero the billed-query meter for this run
@@ -155,19 +190,29 @@ def build(name, tokens, max_calls=15, img_limit=40, top_n=12, drop=None, image_c
     # incremental write, so the wall paints its first tiles as soon as the FIRST couple land (not after
     # all 20 download behind a serial 15s-timeout each). FULLY GUARDED — any failure just falls through
     # to the normal flow below (never breaks the step).
-    if early_out:
+    image_queries = [f"{grp} nude leaks", f"{grp} onlyfans leaks", f"{grp} porn videos"]
+    if G:
+        G.queries = {"images": image_queries, "web": queries}
+        G.on_images = lambda rows: (_add_images(rows), _write_early("first Google images"))
+        G.run("direct")
+    elif early_out:
         try:
             _add_images_fast(cse_scanner.cse_image_search(
-                [f"{grp} nude leaks", f"{grp} onlyfans leaks"], max_calls=2,
+                image_queries[:2], max_calls=2,
                 on_progress=lambda m: print(f"  [cse-fast] {m}", file=sys.stderr)))
             _write_early("fast first-paint")
         except Exception as e:
             print(f"  [cse-fast] first-paint skipped: {e}", file=sys.stderr)
 
     # ── full web search (sites + top public results + more thumbnails) ───────────────────────
-    results, total = cse_scanner.cse_search_wide(
-        queries, max_calls=max_calls,
-        on_progress=lambda m: print(f"  [cse] {m}", file=sys.stderr))
+    if G:
+        found, results, total = _google(G, queries, image_queries, max_calls, image_calls,
+                                        lambda m: print(f"  [google] {m}", file=sys.stderr))
+        _add_images(found)
+    else:
+        results, total = cse_scanner.cse_search_wide(
+            queries, max_calls=max_calls,
+            on_progress=lambda m: print(f"  [cse] {m}", file=sys.stderr))
     sites = [{"domain": s["domain"], "url": s.get("url", ""), "occ": s.get("occurrences", 0)}
              for s in cse_scanner.summarize_cse(results)]
     seen = set()
@@ -189,9 +234,8 @@ def build(name, tokens, max_calls=15, img_limit=40, top_n=12, drop=None, image_c
 
     # Dedicated IMAGE search enrichment → MORE Google-indexed leak thumbnails. FULLY GUARDED.
     try:
-        _add_images(cse_scanner.cse_image_search(
-            [f"{grp} nude leaks", f"{grp} onlyfans leaks", f"{grp} porn videos"],
-            max_calls=image_calls,
+        _add_images([] if G else cse_scanner.cse_image_search(
+            image_queries, max_calls=image_calls,
             on_progress=lambda m: print(f"  [cse-img] {m}", file=sys.stderr)))
     except Exception as e:
         print(f"  [cse-img] enrichment skipped: {e}", file=sys.stderr)
@@ -218,14 +262,18 @@ def main():
                          "videos) to enrich the leak-image thumbnails. 0 = web thumbnails only.")
     ap.add_argument("--top-drop", default=TOP_DROP,
                     help="verified-empty result URLs to drop from top_leaks (default: ./top_drop.txt)")
+    ap.add_argument("--client-names", default="",
+                    help="Comma list of ALL the client's names: they share one proxy budget and one set of saved results.")
     args = ap.parse_args()
     load_env()
     tokens = [t.strip() for t in args.strong.split(",") if t.strip()]
     drop = load_top_drop(args.top_drop)
     # early_out=args.out → build() publishes the web-result thumbnails to cse.json ~half the scan
     # sooner (the live wall seeds from them); this final dump then overwrites with the complete set.
+    G = google_browser.Google([*tokens, *args.client_names.split(",")], os.path.dirname(os.path.abspath(args.out)),
+                              log=lambda m: print(f"  [google] {m}", file=sys.stderr)) if google_browser.configured() else None
     cse, results = build(args.name, tokens, max_calls=args.max_calls, drop=drop,
-                         image_calls=args.image_calls, early_out=args.out)
+                         image_calls=args.image_calls, early_out=args.out, G=G)
     tmp_out = f"{args.out}.tmp.{os.getpid()}"
     try:
         with open(tmp_out, "w", encoding="utf-8") as fh:
