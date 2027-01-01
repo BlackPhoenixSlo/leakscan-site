@@ -18,7 +18,6 @@ import argparse, os, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable or "python3"
-NODE = "node"
 
 # ── major aggregators ALWAYS deep-crawled, even when the presence scan didn't flag them ──
 # The deep crawl is normally restricted to hosts the presence scan hit (written to `-scan.csv`),
@@ -218,20 +217,11 @@ STEPS = [
                          *(["--no-cache"] if os.path.dirname(c["prefix"]) and not c.get("web") else []),
                          "--name", c["name"], "--tokens", c["strong"],
                          "--out", _out(c, f"{c['prefix']}.seed_slugs.json")]
-                        # web isolates the slug cache per scan (mirrors the crawl step) so a public
-                        # scan never merges its harvested slugs into the shared slugs_cache.json.
-                        + (["--cache", f"{c['prefix']}.slugs_cache.json"] if c.get("web") else [])
                         if os.path.exists(_p(c, "discovery_seed.py")) else None),
          optional=True),
     dict(id="crawl", title="2 · Deep crawl",
          desc="leak_crawler.py — real slugs → FULL gallery depth (grid-walk / idx_max) → media",
-         # web mode with NO scan hits = the presence scan found nothing, so there is nothing to
-         # deep-crawl. SKIP rather than fall through — a 0-hit public submission triggering a heavy
-         # crawl is a cost/DoS amplifier. Keyed on `_scan_hits` (did the presence scan flag anything)
-         # NOT on `domains`, because domains now always carries the forced MAJOR_SITES; keying on
-         # domains would defeat the guard. A normal (non-web) run always crawls hits ∪ MAJOR_SITES.
-         cmd=lambda c: None if (c.get("web") and not c.get("_scan_hits")) else
-                       [PY, "leak_crawler.py", "--names-file", c["aliases_file"],
+         cmd=lambda c: [PY, "leak_crawler.py", "--names-file", c["aliases_file"],
                         "--out", f"{c['prefix']}.crawl", "--workers", "28", "--politeness", "0.4"]
                        + _opt(c, "--seed-slugs", f"{c['prefix']}.seed_slugs.json") + [
                         # budget was 25s to stop dead hosts stalling the tail — but the crawl is
@@ -262,23 +252,6 @@ STEPS = [
                        # force-disables --expand inside leak_crawler, so it stays cheap.
                        + (["--fast", "--timeout", "8", "--max-pages", "3",
                            "--per-domain-budget", "45", "--item-depth", "60"] if c.get("fast") else [])
-                       # web = public_app's "big scan": bound the crawl for latency (last-wins over
-                       # the 120/400 base, same trick --fast uses) but WITHOUT the crawler's --fast
-                       # flag, so the screenshot steps (gcapture/gshots/gallery) still run — unlike
-                       # --fast, which disables them. Ignored when --fast is also set (fast wins).
-                       # Caps ~2x the original 4/40/80 (raised 2026-07-04): a bounded --web crawl of
-                       # the deep hosts was the real ceiling on the public number (~6.2k), NOT the
-                       # triage/alias layer — leakgallery/fapeza carry the handle in-URL and were
-                       # always kept; they were just crawled shallowly. 8 pages / 90s / 200 items
-                       # roughly doubles per-domain reach (~10-12k) for ~1.5-2x wall-clock. Must stay
-                       # under PIPE_DISCOVERY_TIMEOUT (raised to 900s in tandem) or the crawl truncates.
-                       + (["--timeout", "8", "--max-pages", "8",
-                           "--per-domain-budget", "90", "--item-depth", "200"]
-                          if c.get("web") and not c.get("fast") else [])
-                       # web isolates the slug cache PER SCAN (<prefix>.slugs_cache.json, cleaned
-                       # with the scratch) so concurrent public scans never corrupt — or bleed
-                       # another person's cached slugs into — the shared repo-root slugs_cache.json.
-                       + (["--slug-cache", f"{c['prefix']}.slugs_cache.json"] if c.get("web") else [])
                        # live two-wave crawl: a fast partial pass already seeded {prefix}.crawl.json
                        # with the first FOUND domains; --resume makes THIS full pass MERGE onto it
                        # (carry those productive domains forward, don't re-crawl them) so the live
@@ -445,12 +418,6 @@ STEPS = [
                           if os.path.isdir(_p(c, _resolve(c, f"{c['prefix']}_images"))) else [])
                        + _opt(c, "--gallery-file", f"{c['prefix']}_gallery.txt")
                        + (["--live-chat"] if c.get("live_chat") else ["--no-live-chat"])),
-    dict(id="protect", title="9 · Password-protect (opt)",
-         desc="protect_report.js — AES-GCM gate; password = handle + leak count",
-         cmd=lambda c: ([NODE, "protect_report.js", f"{c['prefix']}-report.html",
-                         f"{c['prefix']}-report-protected.html", c["password"]]
-                        if c.get("password") else None),
-         optional=True),
     dict(id="pdf", title="10 · PDF snapshot (opt)",
          desc="report_to_pdf.py — flatten the report to one PDF (reveals the gallery, unwraps the "
               "drag-rows so EVERY tile prints). Renders the PLAINTEXT report → keep LOCAL, never publish.",
@@ -478,8 +445,7 @@ def build_ctx(args):
     return {
         "name": args.name, "brand": args.brand, "slug": args.slug, "prefix": args.prefix,
         "aliases_file": args.aliases_file, "alias_csv": alias_csv, "strong": args.strong,
-        "domains": args.domains, "fast": args.fast, "password": args.password,
-        "web": getattr(args, "web", False),
+        "domains": args.domains, "fast": args.fast,
         "resume_crawl": getattr(args, "resume_crawl", False),
         "partial_crawl": getattr(args, "partial_crawl", False),
         "live_chat": args.live_chat,
@@ -563,15 +529,9 @@ def run(args):
         # Hand the scan's hit-domains to the crawl so it doesn't walk all 375 — but ALWAYS union in
         # the major aggregators (MAJOR_SITES) so a false-negative presence probe can't silently drop
         # a big host (the leakgallery-missing-from-reports bug). An explicit --domains (e.g. the live
-        # partial-crawl preview waves) is honored verbatim. `_scan_hits` records whether the presence
-        # scan itself found anything, so the web-mode DoS guard below still skips a genuine 0-hit run.
-        if step["id"] == "crawl":
-            if ctx.get("domains"):
-                ctx["_scan_hits"] = True
-            else:
-                hits = _hit_domains(ctx["prefix"])
-                ctx["_scan_hits"] = bool(hits)
-                ctx["domains"] = _union_domains(hits, _major_sites())
+        # partial-crawl preview waves) is honored verbatim.
+        if step["id"] == "crawl" and not ctx.get("domains"):
+            ctx["domains"] = _union_domains(_hit_domains(ctx["prefix"]), _major_sites())
         argv = step["cmd"](ctx)
         print(f"\n=== [{step['id']}] {step['title']} ===\n    {step['desc']}", file=sys.stderr)
         if argv is None:
@@ -602,7 +562,6 @@ def main():
     ap.add_argument("--aliases-file", default="examplec-aliases.txt")
     ap.add_argument("--strong", default="examplefit,examplefitness")
     ap.add_argument("--domains", default="")
-    ap.add_argument("--password", default="")
     ap.add_argument("--live-chat", action=argparse.BooleanOptionalAction, default=True,
                     help="Bake a live DeepSeek assistant into the report (needs DEEPSEEK_API_KEY in "
                          ".env). ON BY DEFAULT (pass --no-live-chat to disable); degrades to canned "
@@ -622,11 +581,6 @@ def main():
     ap.add_argument("--solve-wait", type=int, default=300,
                     help="Seconds to wait per captcha wall in --solve mode (default 300).")
     ap.add_argument("--fast", action="store_true", help="80/20 mode: capped crawl, skip search/images.")
-    ap.add_argument("--web", action="store_true",
-                    help="public_app 'big scan' preset: bound the crawl for latency (like --fast) "
-                         "but KEEP the screenshot steps (gcapture/gshots/gallery) that --fast disables. "
-                         "Pair with --only scan,seed,crawl,clean,triage,cse,gcapture,gallery,gshots "
-                         "--google-shots auto --no-solve. Ignored when --fast is also passed.")
     ap.add_argument("--partial-crawl", action="store_true",
                     help="Ultra-shallow FAST PREVIEW crawl (first grid page only, tight budget, low "
                          "politeness) — the live stream's wave-1 pass so the first real leak images "

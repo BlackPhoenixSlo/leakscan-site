@@ -28,7 +28,7 @@ import argparse, json, os, re, sys
 from urllib.parse import urlsplit
 
 from netloc import registrable_domain
-from leak_evidence import url_shape
+from leak_evidence import norm, url_shape
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GLOBAL_KEEP = os.path.join(HERE, "recovery_hosts.txt")   # GLOBAL clean-host allowlist (all campaigns)
@@ -43,10 +43,6 @@ THEME_FILES = ("close_popup", "ico-", "sprite", "favicon", "logo.", "button")
 # Exempt them from the catch-all pass so we don't drop genuine leaks.
 HASHED_HOSTS = {"thothd.com", "erothots.com", "picazor.com", "leakgallery.com",
                 "fapello.pics", "fapello.com", "thothub.to", "thothub.lol"}
-
-
-def norm(s):
-    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
 def load_block(path, inline):

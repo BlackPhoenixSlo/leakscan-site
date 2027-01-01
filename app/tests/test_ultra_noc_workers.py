@@ -41,7 +41,7 @@ def test_pipeline_crawler_workers_scaled_without_weakening_politeness():
     ctx = {
         "name": "janedoee", "brand": "janedoee", "slug": "janedoee", "prefix": "webscans/webscan_x",
         "aliases_file": "aliases.txt", "strong": "janedoee", "domains": "fapello.com",
-        "fast": False, "web": False, "partial_crawl": False, "resume_crawl": True, "_scan_hits": True,
+        "fast": False, "partial_crawl": False, "resume_crawl": True,
     }
     argv = step["cmd"](ctx)
     w = int(argv[argv.index("--workers") + 1])

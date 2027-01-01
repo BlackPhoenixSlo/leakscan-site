@@ -54,7 +54,6 @@ html,body{background:#0e1020 !important}
 .gt img{height:auto !important;object-fit:contain !important}
 .mt,.mt.port{width:30% !important;height:auto !important}
 .mt img{width:100% !important;height:auto !important;object-fit:contain !important}
-.gt,.mt,.stat,.bar{break-inside:avoid}
 /* chrome that only works with a mouse/JS — pointless in a PDF */
 .toggle,.pill.warn,.qr,.btn,.cform{display:none !important}
 /* FAQ card (replaces the live chat) */
@@ -155,8 +154,8 @@ REORDER_JS = """
       const grid = document.createElement('div');
       grid.className = 'linksgrid';
       grid.innerHTML = rows.map(r =>
-        '<div class="grow"><span class="gdom">' + r.dom +
-        '</span><span class="gurls">' + r.num + '</span></div>').join('');
+        '<div class="grow"><span class="gdom"></span><span class="gurls">' + r.num + '</span></div>').join('');
+      grid.querySelectorAll('.gdom').forEach((e, i) => { e.textContent = rows[i].dom; });
       linkCard.querySelectorAll('details.lg').forEach(d => d.remove());
       linkCard.appendChild(grid);
       const lead = linkCard.querySelector('.lead');
