@@ -453,3 +453,41 @@ setImmediate(() => {
   }
 });
 """)
+
+
+def test_card_popup_still_opens_after_a_live_scan_with_one_build():
+    """Fails before fix: after a scan that ends well the auto-saved card cancelled the results popup, so it never opened."""
+    _run_node(_HARNESS + r"""
+const g2d = new Proxy({}, { get: (_t, k) => k === 'measureText' ? t => ({ width: String(t).length }) : () => new Proxy({}, { get: () => () => {} }), set: () => true });
+let builds = 0, saves = 0;
+doc.createElement = tag => {
+  const el = makeEl(tag);
+  if (tag === 'canvas') { el.getContext = () => g2d; el.toBlob = cb => { builds++; cb({}); }; }
+  if (tag === 'a') el.click = () => { saves++; };
+  return el;
+};
+byId.cardimg.complete = true; byId.cardimg.naturalWidth = 1080;
+const fire = ms => { for (const [id, t] of [...activeTimeouts.entries()]) if (t.ms === ms) { activeTimeouts.delete(id); t.fn(); } };
+const settle = async () => { for (let i = 0; i < 12; i++) { await new Promise(r => setImmediate(r)); fire(0); } };
+const shown = () => byId.cardpop.classList.contains('show');
+const fail = m => { console.error(m, { builds, saves, shown: shown() }); process.exit(1); };
+const done = { phase: 'done', total: 20, likely: 20, possible: 0, pages: 0, direct_media: 20, handle: 'janedoee', domains: [], aliases: [] };
+
+(async () => {
+  // 1) usual end: auto-save 900 ms after 'end', popup due 1500 ms after 'done'
+  ctx.setPhase('done'); ctx.applyReport(done, {}); ctx.maybeAutoSaveCard(true);
+  await settle(); fire(1500); await settle();
+  if (builds !== 1 || saves !== 1 || !shown()) fail('live scan end must save the card once and open the popup from the same build');
+  fire(4000);
+  if (revokedBlobs.includes(byId.carddl.href)) fail('popup download link was revoked while the popup is open');
+
+  // 2) 'end' came late: the preview popup opened first and was closed; the auto-save must not open it again
+  ctx.resetReportTiles(); vm.runInContext("_cardAutoSaved=''", ctx); builds = saves = 0;
+  if (shown()) fail('new scan must close the popup');
+  ctx.applyReport(done, {}); fire(1500); await settle();
+  if (builds !== 1 || !shown()) fail('late end: preview popup must open');
+  byId.cardclose.onclick();
+  ctx.maybeAutoSaveCard(true); await settle();
+  if (saves !== 1 || shown()) fail('late end: auto-save must not reopen the closed popup');
+})().catch(e => { console.error(e); process.exit(1); });
+""")

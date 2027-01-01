@@ -5930,7 +5930,9 @@ async function buildCard(opts){
       if(_sGen!==g)return;
       const url=URL.createObjectURL(bl),nm='leakscan-'+h+(run?'-partial':'')+'.png';
       if(opts&&opts.preview===true)return showCardPop(url,nm);
-      const a=ce('a');a.href=url;a.download=nm;D.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000);toast('Results card saved 📸');},'image/png');
+      const a=ce('a');a.href=url;a.download=nm;D.body.appendChild(a);a.click();a.remove();toast('Results card saved 📸');
+      if(fd&&_cardPopped===true)showCardPop(url,nm);   // the auto-saved card is the popup too: one build
+      else setTimeout(()=>URL.revokeObjectURL(url),4000);},'image/png');
   }catch(e){toast('Card failed: '+(e.message||e));}
   btn.textContent=old;btn.disabled=false;
 }
@@ -5941,7 +5943,7 @@ function showCardPop(url,nm){if(_cardUrl&&_cardUrl!==url)_revU(_cardUrl);_cardUr
 function maybeShowCardPopup(rep){
   if(_cardPopped||!rep||rep.phase==='scanning'||!(rep.total>0)||_cardAutoSaved===(JOB||'x'))return;
   _cardPopped=true;
-  _scanT(()=>{if(_cardAutoSaved!==(JOB||'x'))_need('card',()=>buildCard({preview:true,done:true}),1);},1500);
+  _scanT(()=>{if(_cardAutoSaved!==(JOB||'x')){_cardPopped=2;_need('card',()=>buildCard({preview:true,done:true}),1);}},1500);
 }
 /*@end:report*/
 
@@ -6079,7 +6081,7 @@ function seedWallFromCSE(){
    the leaks flooding in ("brrr") AND fills every generated panel exactly like a live run. */
 let _replayMedia=null,_replayKey='',_replayFetching=false,_replayed='',_wallSeeded='';
 function ensureReplayMedia(){
-  if(PHASE!=='done'||D.body.classList.contains('scandone'))return;
+  if(PHASE!=='done'||_wasScan||D.body.classList.contains('scandone'))return;
   const k=JOB||PREFIX||'x',g=_sGen;if(_replayKey===k||_replayFetching||!(_lastRep&&_lastRep.total>0))return;
   _replayFetching=1;
   fetch(api('/api/replay-media')).then(r=>{if(!r.ok)throw 0;return r.json();})
@@ -6103,7 +6105,7 @@ function replayPool(){
   return out.concat(gal);
 }
 function maybeReplay(){
-  if(PHASE!=='done'||D.body.classList.contains('scandone')||!_assetsReady)return;
+  if(PHASE!=='done'||_wasScan||D.body.classList.contains('scandone')||!_assetsReady)return;
   const k=JOB||PREFIX||'x';if(_replayed===k)return;
   const w=$('livewall'),sub=$('wallsub');
   if(_wallSeeded!==k){
@@ -6507,7 +6509,7 @@ function onSnapshot(e){
   applyReport(s.report,s.by_domain);setStatus(s);_maybeStopPoll();
   if(PHASE==='idle'&&U&&U.sessions)_idleForm();
   if(s.assets){_pAst=s.assets;_schedCommit();}
-  if(PHASE==='done'&&!D.body.classList.contains('scandone'))
+  if(PHASE==='done'&&!_wasScan&&!D.body.classList.contains('scandone'))
     requestAnimationFrame(()=>setTimeout(ensureReplayMedia,0));
   if(s.report&&s.report.phase==='scanning'){
     const seed=(s.recent||[]).slice(-40);
