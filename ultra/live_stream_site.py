@@ -42,7 +42,11 @@ def _load_env_file(path):
                 ln = ln.strip()
                 if ln and not ln.startswith("#") and "=" in ln:
                     k, v = ln.split("=", 1)
-                    os.environ.setdefault(k.strip(), v.strip())
+                    k, v = k.strip(), v.strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                        v = v[1:-1]
+                    if k:
+                        os.environ.setdefault(k, v)
     except OSError:
         pass
 
