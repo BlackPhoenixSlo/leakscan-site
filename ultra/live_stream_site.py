@@ -22,9 +22,8 @@ Stdlib only (ThreadingHTTPServer + SSE), matching public_app.py's http.server st
     python3 live_stream_site.py                       # multi-user live app, port 8090
     PORT=9100 python3 live_stream_site.py --no-open
     REPORT_PREFIX=creatorj python3 live_stream_site.py   # open ONE existing campaign on /
-    python3 live_stream_site.py --mode replay --rate 60      # legacy: TEST the stream plumbing
 """
-import argparse, collections, gzip, hashlib, itertools, json, os, random, re, secrets, select as _select, socket as _socket, sys, threading, time, webbrowser, zlib
+import argparse, collections, gzip, hashlib, itertools, json, os, re, secrets, select as _select, socket as _socket, sys, threading, time, webbrowser, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit as _urlsplit
 
@@ -42,7 +41,11 @@ def _load_env_file(path):
                 ln = ln.strip()
                 if ln and not ln.startswith("#") and "=" in ln:
                     k, v = ln.split("=", 1)
-                    os.environ.setdefault(k.strip(), v.strip())
+                    k, v = k.strip(), v.strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                        v = v[1:-1]
+                    if k:
+                        os.environ.setdefault(k, v)
     except OSError:
         pass
 
@@ -1372,9 +1375,6 @@ class Hub:
             self.closed = True
             self.cv.notify_all()
 
-    def emit(self, domain: str, url: str, kind: str, count: bool = True):
-        self.emit_many(((domain, url, kind),), count=count)
-
     def emit_many(self, items, count: bool = True) -> int:
         if not items:
             return 0
@@ -1401,13 +1401,6 @@ class Hub:
                     self.recent = self.recent[-self._RECENT_CAP:]
                 self.cv.notify_all()
         return emitted
-
-    def seed_seen(self, urls):
-        """Mark URLs as already-seen WITHOUT emitting — used to baseline a file that already
-        has stale content at launch, so watch streams only leaks discovered from now on."""
-        with self.cv:
-            self._seen.update(urls)
-            self._seen_norm.update(_base_image_id(u) for u in urls)
 
     def set_report(self, rep: dict, feed: list):
         """Publish the full report state (real leak data) and refresh the live link feed. Only
@@ -1458,12 +1451,6 @@ class Hub:
             if s != self.status:
                 self.status = s
                 self.cv.notify_all()
-
-    def finish(self):
-        with self.cv:
-            self.done = True
-            self.status = "complete"
-            self.cv.notify_all()
 
     def snapshot(self, scan=None, prefix="", slug="", _ver_out=None, _assets_out=None,
                  slim=False, for_batch=False, include_cmd=True):
@@ -2111,7 +2098,7 @@ class LiveSession:
         self.hub = Hub()
         self.scan = ScanJob()
         self.readonly = readonly            # lazily rebuilt from disk (a done link) — no live scan
-        self.auto = True                    # False on LANDING under legacy --mode replay/watch/auto
+        self.auto = True                    # False = the caller feeds the hub itself (tests)
         self.created = time.time()
         self.last_used = self.created
         self.viewers = 0
@@ -2129,7 +2116,7 @@ class LiveSession:
                                  slim=slim, for_batch=for_batch, include_cmd=include_cmd)
 
     def ensure_producer(self):
-        if not self.auto:                   # a legacy replay/watch producer owns this hub instead
+        if not self.auto:
             return
         with self._prod_lock:
             if self._producer and self._producer.is_alive():
@@ -2697,38 +2684,6 @@ LANDING = LiveSession("", handle="")            # shared idle 0-state for the ba
 
 
 # ── producers ────────────────────────────────────────────────────────────────
-def interleave(records):
-    """Round-robin media across domains so the whole grid grows together, not one bar at a time."""
-    lanes = []
-    for r in records:
-        seq = [(r["domain"], u, kind_of(u)) for u in r["media"]]
-        seq += [(r["domain"], u, "page") for u in r["pages"]]
-        if seq:
-            lanes.append(seq)
-    i = 0
-    while lanes:
-        lane = lanes[i % len(lanes)]
-        yield lane.pop(0)
-        if not lane:
-            lanes.remove(lane)
-        else:
-            i += 1
-
-
-def producer_replay(hub: Hub, path: str, rate: float):
-    records = load_crawl(path)
-    total = sum(len(r["media"]) + len(r["pages"]) for r in records)
-    hub.mode = "replay"
-    hub.source = os.path.basename(path)
-    hub.set_status(f"replaying {total} leaks @ ~{int(rate)}/s")
-    delay = 1.0 / max(1.0, rate)
-    for domain, url, kind in interleave(records):
-        hub.emit(domain, url, kind)
-        # small jitter + occasional burst so the stream looks alive, not metronomic
-        time.sleep(delay * random.uniform(0.3, 1.6))
-    hub.finish()
-
-
 def _feed_sample(rep: dict, cap: int = 240):
     """Round-robin links across domains so the live feed shows a spread, not one domain's dump."""
     lanes = [list(rep["by_domain"].get(d["domain"], [])) for d in rep["domains"]]
@@ -3159,68 +3114,6 @@ def producer_session(sess, poll: float = 1.5):
             sess._wake.clear()
             if sess._deleted or sess._evicted or hub.closed:
                 return
-
-
-def producer_watch(hub: Hub, paths, poll: float, replay_fallback: str, rate: float,
-                   demo_fallback: bool, catch_up: bool = False):
-    """Poll one or more growing crawl checkpoints forever and emit each poll's NEW leaks.
-
-    Stays patient: if started BEFORE the scan, it waits (status shows 'waiting') and picks the
-    stream up the moment the scan writes its first checkpoint. Only if --demo-fallback is set and
-    nothing appears in ~20s does it replay the bundled crawl instead (to prove the plumbing).
-
-    By default, content that ALREADY exists in a watched file at launch is baselined (counted as
-    seen, not streamed), so pointing at a stale checkpoint doesn't dump thousands of old leaks —
-    only leaks discovered from now on grow the site. Pass catch_up=True to stream the backlog too."""
-    if isinstance(paths, str):
-        paths = [paths]
-    hub.mode = "watch"
-    hub.source = " | ".join(dict.fromkeys(paths))   # distinct rel-paths (root vs campaigns/…)
-    if not catch_up:
-        base = 0
-        for p in paths:
-            if os.path.exists(p):
-                urls = [u for r in load_crawl(p) for u in (r["media"] + r["pages"])]
-                hub.seed_seen(urls)
-                base += len(urls)
-        if base:
-            hub.set_status(f"baselined {base} existing leaks — streaming only new discoveries …")
-    hub.set_status("waiting for the deep scan to write its first checkpoint …")
-    waited = 0.0
-    last_sizes: dict[str, int] = {}
-    stale = 0
-    while True:
-        emitted_before = hub.seq
-        active = None
-        for path in paths:
-            if not os.path.exists(path):
-                continue
-            for r in load_crawl(path):
-                for u in r["media"]:
-                    hub.emit(r["domain"], u, kind_of(u))
-                for u in r["pages"]:
-                    hub.emit(r["domain"], u, "page")
-            try:
-                sz = os.path.getsize(path)
-            except OSError:
-                sz = -1
-            if sz != last_sizes.get(path):
-                active = os.path.basename(path)
-            last_sizes[path] = sz
-        grew = hub.seq > emitted_before
-        stale = 0 if (grew or active) else stale + 1
-        waited += poll
-        if hub.seq == 0:
-            if demo_fallback and waited >= 20 and os.path.exists(replay_fallback):
-                hub.set_status("no live scan yet — replaying bundled crawl to test the stream")
-                return producer_replay(hub, replay_fallback, rate)
-            hub.set_status(f"waiting for the deep scan … ({int(waited)}s)")
-        else:
-            live = grew or active or stale <= 2
-            hub.set_status(f"{hub.total} media / {len(hub.domains)} domains"
-                           + (f" · live ({active})" if live and active else
-                              " · live" if live else " · idle (scan paused?)"))
-        time.sleep(poll)
 
 
 def _safe_inline_json(obj) -> bytes:
@@ -6579,20 +6472,6 @@ if(!U)__boot();
 def main():
     _tune_glibc_allocator()
     ap = argparse.ArgumentParser(description="Live 'watch the leaks grow' stream site.")
-    ap.add_argument("--mode", choices=["report", "auto", "watch", "replay"], default="report")
-    ap.add_argument("--watch", default=None,
-                    help="Growing crawl checkpoint to tap (default: newest of "
-                         "creatorj.crawl.json / campaigns/creatorj/…).")
-    ap.add_argument("--replay", default=None,
-                    help="Existing crawl.json to replay for a live demo/test.")
-    ap.add_argument("--rate", type=float, default=45.0, help="Replay leaks/sec (approx).")
-    ap.add_argument("--poll", type=float, default=2.0, help="Watch poll interval (s).")
-    ap.add_argument("--demo-fallback", action="store_true",
-                    help="In watch mode, replay the bundled crawl if no scan appears in ~20s "
-                         "(default: stay patient and keep waiting).")
-    ap.add_argument("--catch-up", action="store_true",
-                    help="In watch mode, also stream leaks that already exist in the file at "
-                         "launch (default: baseline them and stream only new discoveries).")
     ap.add_argument("--assets-dir", default=None,
                     help="Campaign dir with gallery/CSE assets (default: campaigns/<prefix>).")
     ap.add_argument("--prefix", default=os.environ.get("REPORT_PREFIX") or None,
@@ -6601,19 +6480,6 @@ def main():
     ap.add_argument("--no-open", action="store_true")
     args = ap.parse_args()
 
-    def newest(*cands):
-        got = [c for c in cands if c and os.path.exists(c)]
-        return max(got, key=os.path.getmtime) if got else (cands[0] if cands else "")
-
-    # In watch mode we poll BOTH the repo-root file (where a fresh full run writes) and the
-    # campaigns copy, so the site catches the deep scan wherever it lands.
-    watch_paths = ([args.watch] if args.watch else
-                   ["creatorj.crawl.json", "campaigns/creatorj/creatorj.crawl.json"])
-    replay_path = args.replay or newest("campaigns/creatorj/creatorj.crawl.json",
-                                        "creatorj.crawl.json")
-
-    # visual evidence catalog (gallery screenshots, CSE thumbnails, CSE grids)
-    ref_path = replay_path or (watch_paths[0] if watch_paths else "")
     # Default: start EMPTY (0) — the report fills in live when you run a deep scan. Pass
     # --prefix <name> (or $REPORT_PREFIX) to open an existing campaign instead.
     prefix = args.prefix or ""
@@ -6637,28 +6503,7 @@ def main():
     print(f"   chat={'on' if _HAVE_CHAT else 'off'}  scan={'on' if SCAN_ENABLED else 'off'}  "
           f"dm={sum(1 for v in DM.values() if v)}/3  max_scans={MAX_LIVE_SCANS}")
 
-    # Legacy stream-test modes (replay/watch/auto) drive the LANDING hub directly so the bare page
-    # shows the stream; LANDING's own per-session producer is disabled so they don't fight over it.
-    if args.mode in ("replay", "watch", "auto"):
-        LANDING.auto = False
-
-        def start_producer():
-            if args.mode == "replay":
-                producer_replay(LANDING.hub, replay_path, args.rate)
-            elif args.mode == "watch":
-                producer_watch(LANDING.hub, watch_paths, args.poll, replay_path, args.rate,
-                               args.demo_fallback, args.catch_up)
-            else:  # auto: ride a scan that's actively writing, else replay to demo the stream
-                fresh = next((p for p in watch_paths if os.path.exists(p)
-                              and time.time() - os.path.getmtime(p) < 120), None)
-                if fresh:
-                    producer_watch(LANDING.hub, watch_paths, args.poll, replay_path, args.rate,
-                                   args.demo_fallback, args.catch_up)
-                else:
-                    producer_replay(LANDING.hub, replay_path, args.rate)
-
-        threading.Thread(target=start_producer, daemon=True).start()
-    elif prefix:
+    if prefix:
         LANDING.ensure_producer()          # keep the single campaign live on the bare page
 
     host = os.environ.get("HOST", "127.0.0.1")   # Docker/VPS sets 0.0.0.0
@@ -6666,7 +6511,7 @@ def main():
     srv.daemon_threads = True
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{args.port}/"
     print(f"== live leak report → {url}  (Ctrl-C to stop) ==")
-    print(f"   mode={args.mode}  bind={host}:{args.port}  token={'on' if LIVE_TOKEN else 'off'}  "
+    print(f"   mode=report  bind={host}:{args.port}  token={'on' if LIVE_TOKEN else 'off'}  "
           f"· each scan → its own /s/<slug> link")
     if not args.no_open:
         threading.Thread(target=lambda: (time.sleep(1.0), webbrowser.open(url)),
