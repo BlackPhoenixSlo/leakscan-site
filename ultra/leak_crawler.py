@@ -530,7 +530,12 @@ def adapter_leakgallery(domain, info, aliases, args):
                     slugs.add(u)
 
     real = []
-    for slug in sorted(slugs)[: args.max_profiles]:
+    queue = sorted(slugs)
+    queued = {s.lower() for s in queue}
+    i = 0
+    while i < len(queue) and i < args.max_profiles and len(out["media"]) < args.max_media:
+        slug = queue[i]
+        i += 1
         page, total, got, valid = 1, None, 0, False
         encslug = urllib.parse.quote(slug)
         while page <= 500:  # safety cap; real stop is mediaCount / max-media below
@@ -553,8 +558,9 @@ def adapter_leakgallery(domain, info, aliases, args):
                 valid = True
                 for old in (d.get("profile", {}).get("old_usernames") or "").split(","):
                     old = old.strip()
-                    if old and old not in real:
-                        slugs.add(old)
+                    if old and old.lower() not in queued:
+                        queued.add(old.lower())
+                        queue.append(old)
             for m in medias:
                 src = f"https://leakgallery.com/{slug}/{m['id']}" if m.get("id") else f"https://leakgallery.com/{slug}"
                 if m.get("id"):
