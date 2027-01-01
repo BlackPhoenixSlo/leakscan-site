@@ -99,46 +99,52 @@ _ALT_STOP = {'', 'logo', 'search', 'home', 'menu', 'premium', 'go premium', 'log
              'play onlyfans videos', 'categories', 'models', 'tags', 'channels'}
 
 
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+_END_PRIO = {"div": 150, "td": 160, "th": 160, "tr": 170, "thead": 180, "tbody": 180, "tfoot": 180,
+             "table": 190, "head": 200, "body": 200, "html": 220}
+
+
 class _AnchorExtractor(HTMLParser):
-    """Stdlib HTML anchor extractor: captures each <a href=...> with its attrs,
-    stripped inner text, and first descendant <img> attrs (no bs4/lxml dep)."""
+    """Each <a href> with its attrs, text and first <img>, closed where lxml closes it: at the next
+    <a>, or at the end tag of an element opened before it (an end tag never closes a stronger element)."""
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.anchors = []
-        self._stack = []
+        self._cur = None
+        self._open = []
 
     def handle_starttag(self, tag, attrs):
-        t = tag.lower()
-        ad = {k.lower(): (v or "") for k, v in attrs if k}
-        if t == "a":
-            rec = {"attrs": ad, "text": [], "img": None} if "href" in ad else None
-            self._stack.append(rec)
-            if rec is not None:
-                self.anchors.append(rec)
-        elif t == "img" and self._stack:
-            for rec in reversed(self._stack):
-                if rec is not None and rec["img"] is None:
-                    rec["img"] = ad
-                    break
+        ad = {}
+        for k, v in attrs:
+            ad.setdefault(k, v or "")
+        if tag == "a":
+            if "a" in self._open:
+                del self._open[self._open.index("a"):]
+            self._cur = {"attrs": ad, "text": [], "img": None} if "href" in ad else None
+            if self._cur:
+                self.anchors.append(self._cur)
+        elif tag == "img" and self._cur and self._cur["img"] is None:
+            self._cur["img"] = ad
+        if tag not in _VOID and len(self._open) < 500:
+            self._open.append(tag)
 
     def handle_startendtag(self, tag, attrs):
-        t = tag.lower()
-        if t == "img":
-            self.handle_starttag(tag, attrs)
-        elif t == "a":
-            ad = {k.lower(): (v or "") for k, v in attrs if k}
-            if "href" in ad:
-                self.anchors.append({"attrs": ad, "text": [], "img": None})
+        self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
-        if tag.lower() == "a" and self._stack:
-            self._stack.pop()
+        prio = _END_PRIO.get(tag, 100)
+        for i in range(len(self._open) - 1, -1, -1):
+            if self._open[i] == tag:
+                if "a" in self._open[i:]:
+                    self._cur = None
+                del self._open[i:]
+                return
+            if _END_PRIO.get(self._open[i], 100) > prio:
+                return
 
     def handle_data(self, data):
-        if self._stack and data:
-            for rec in self._stack:
-                if rec is not None:
-                    rec["text"].append(data)
+        if self._cur:
+            self._cur["text"].append(data)
 
 
 def _anchor_text(a):
@@ -221,8 +227,11 @@ def extract_tiles(base_url, html):
         href = (href or '').strip()
         if not href or href.startswith(('#', 'javascript:', 'mailto:')):
             return
-        full = urljoin(base_url, href)
-        p = urlparse(full)
+        try:
+            full = urljoin(base_url, href)
+            p = urlparse(full)
+        except ValueError:                                 # "http://[x": one bad link must not end the page
+            return
         if p.netloc and reg and reg not in p.netloc:       # off-site (ads, socials) — skip
             return
         path = p.path
@@ -262,7 +271,10 @@ def extract_tiles(base_url, html):
     if not tiles:                                          # C. sluggy last-segment tiles
         for a in anchors:
             href = a["attrs"]["href"]
-            segs = [s for s in urlparse(href).path.split('/') if s]
+            try:
+                segs = [s for s in urlparse(href).path.split('/') if s]
+            except ValueError:
+                continue
             if segs and _SLUGGY.match(segs[-1]) and not _NAV.search(href):
                 add(href, _title_of(a))
     return tiles

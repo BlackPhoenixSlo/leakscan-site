@@ -100,6 +100,7 @@ seed_step = next(s for s in ps.STEPS if s["id"] == "seed")
 seed_argv = seed_step["cmd"](ctx)
 assert "--prefix" in seed_argv and seed_argv[seed_argv.index("--prefix") + 1] == "webscans/webscan_abc123", seed_argv
 assert seed_argv[seed_argv.index("--out") + 1] == "webscans/webscan_abc123.seed_slugs.json", seed_argv
+assert "--no-cache" in seed_argv, "live seeds must not reach the slugs_cache.json every handle shares"
 
 triage_step = next(s for s in ps.STEPS if s["id"] == "triage")
 # Force scan file check by checking cmd logic directly with a temp file
@@ -112,10 +113,12 @@ with tempfile.TemporaryDirectory() as td:
         for fn in ("slug_triage.py", "seed_url_crawl.py", "recovery_hosts.txt",
                    "webscans/webscan_abc123-scan.json", "webscans/webscan_abc123.crawl.json"):
             open(os.path.join(td, fn), "w").write("[]")
-        t_argv = triage_step["cmd"](ctx)
+        assert triage_step["cmd"](ctx) is None, "a live scan's export holds crawl URLs only: a DROP could only hide them"
+        open(os.path.join(td, "janedoee-scan.json"), "w").write("[]")
+        t_argv = triage_step["cmd"](dict(ctx, prefix="janedoee"))
         assert t_argv is not None, "triage step returned None"
-        assert "--scan" in t_argv and t_argv[t_argv.index("--scan") + 1] == "webscans/webscan_abc123-scan.json", t_argv
-        assert "--prefix" in t_argv and t_argv[t_argv.index("--prefix") + 1] == "webscans/webscan_abc123", t_argv
+        assert "--scan" in t_argv and t_argv[t_argv.index("--scan") + 1] == "janedoee-scan.json", t_argv
+        assert "--prefix" in t_argv and t_argv[t_argv.index("--prefix") + 1] == "janedoee", t_argv
         assert "--politeness" in t_argv and float(t_argv[t_argv.index("--politeness") + 1]) >= 0.4, t_argv
 
         su_step = next(s for s in ps.STEPS if s["id"] == "seedurl")

@@ -213,6 +213,9 @@ STEPS = [
               "reach (fapello.com/creator-jay-58) and the Q1 sibling probe fills the family.",
          cmd=lambda c: ([PY, "discovery_seed.py", "--campaign", os.path.basename(c["prefix"]),
                          "--prefix", c["prefix"],
+                         # A live scan (webscans/ prefix) shares slugs_cache.json with every other handle:
+                         # its seeds reach its own crawl through --seed-slugs only.
+                         *(["--no-cache"] if os.path.dirname(c["prefix"]) and not c.get("web") else []),
                          "--name", c["name"], "--tokens", c["strong"],
                          "--out", _out(c, f"{c['prefix']}.seed_slugs.json")]
                         # web isolates the slug cache per scan (mirrors the crawl step) so a public
@@ -316,7 +319,9 @@ STEPS = [
                          "--prefix", c["prefix"], "--scan", f"{c['prefix']}-scan.json",
                          "--name", c["name"], "--render", "off",
                          "--politeness", "0.4", "--workers", "8", "--timeout", "8"]
-                        if os.path.exists(_p(c, "slug_triage.py"))
+                        # Not on a live scan (webscans/ prefix): its export holds crawl URLs only, so a
+                        # DROP could only hide links the page already showed, for 1-3 extra requests a host.
+                        if not os.path.dirname(c["prefix"]) and os.path.exists(_p(c, "slug_triage.py"))
                         and os.path.exists(_p(c, f"{c['prefix']}-scan.json")) else None),
          optional=True),
     dict(id="expand", title="3 · Language + re-upload variants",
