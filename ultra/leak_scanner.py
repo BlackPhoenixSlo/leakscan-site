@@ -33,7 +33,6 @@ import fetch_common
 import leak_evidence
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HEADERS = fetch_common.HEADERS
 
 
 def norm(s):

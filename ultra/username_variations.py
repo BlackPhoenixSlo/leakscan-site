@@ -20,7 +20,6 @@ The scanner/crawler/probe expose a `--variations` flag that calls this directly.
 
 import argparse
 import re
-import sys
 
 SEPS = ["", "_", "-", "."]
 # tag words creators append when re-uploading

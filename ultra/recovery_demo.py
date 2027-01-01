@@ -34,7 +34,6 @@ from slug_probe import build_target, load_tokens
 from clean_crawl import bad as cc_bad, host_reg as cc_host_reg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif")
 VID_EXT = (".mp4", ".m3u8", ".webm", ".mov")
 
 # residual site chrome that clean_crawl's is_theme() doesn't name — icons/badges/emoji/og-images.
@@ -48,11 +47,6 @@ CHROME = re.compile(r"(apple-touch-icon|favicon|og[-_]image|/twemoji/|/emoji/|/a
 
 def _is_chrome(u):
     return bool(CHROME.search(u or ""))
-
-
-def _is_img(u):
-    b = (u or "").lower().split("?")[0]
-    return b.endswith(IMG_EXT)
 
 
 def _is_vid(u):

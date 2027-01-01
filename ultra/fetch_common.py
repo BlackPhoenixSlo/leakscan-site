@@ -36,13 +36,11 @@ the rest. The stdlib fallback, which has no fingerprint to protect, sends the fu
 The fallback is deliberate but must not be silent: if ``curl_cffi`` is missing, the
 process is back to the 33%-blocked path. Check ``BACKEND`` and say so.
 """
-from __future__ import annotations
 
 import gzip
 import re
 import ssl
 import urllib.error
-import urllib.parse
 import urllib.request
 
 # ── transport ────────────────────────────────────────────────────────────────

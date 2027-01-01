@@ -45,7 +45,7 @@ def discovered_urls_by_domain(campaign, strong, names):
     return out
 
 
-def fetch_media(url, strong, blocked, timeout=10):
+def fetch_media(url, blocked, timeout=10):
     """Fetch one profile URL, return its content media (trap/theme/block/chrome filtered)."""
     try:
         st, fu, html = lc.fetch(url, timeout)
@@ -99,7 +99,7 @@ def main():
         media, pairs, pages = [], [], []
         seen = set()
         for u in urls:
-            st, med = fetch_media(u, strong, blocked, a.timeout)
+            st, med = fetch_media(u, blocked, a.timeout)
             if med:
                 pages.append(u)
             for m in med:
