@@ -15,6 +15,7 @@ services:
       dockerfile: Dockerfile.report      # same image as leakreport: python-slim + Pillow, runs live_stream_site.py
     image: leakstream-app
     container_name: leakstream-app
+    init: true
     restart: unless-stopped
     # GOOGLE_* (CSE), DEEPSEEK_* (chat), DM_* (contact buttons) written by deploy_stream.sh (chmod 600).
     env_file:
