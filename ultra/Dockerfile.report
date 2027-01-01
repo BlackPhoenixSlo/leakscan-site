@@ -11,7 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \
     PORT=8090
 
-RUN pip install --no-cache-dir Pillow qrcode curl_cffi==0.16.3 playwright
+RUN pip install --no-cache-dir Pillow qrcode curl_cffi==0.16.3 playwright==1.66.1
 # playwright (python package only, no browsers): google_browser.py drives a remote one. Its node driver needs libatomic.so.1, which -slim lacks.
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/*
 

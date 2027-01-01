@@ -91,10 +91,11 @@ class Page:
         web = "tbm=isch" not in url
         at = 10 * len([1 for _, u in self.bb.loads if "tbm=isch" not in u]) if web else 0
         self.html = {"captcha": CAPTCHA, "js": JS_WALL, "none": EMPTY}.get(kind) or (web_page(at=at) if web else images_page())
-        if kind == "flood":                     # a page that never stops downloading, 100 KB at a time
-            for _ in range(200):
+        if kind == "flood":                     # a page that never stops; like Chrome: no encoded size until it is complete
+            self.cdp.on_["Network.requestWillBeSent"]({"requestId": "flood", "request": {"url": url}})
+            while not any(n == "Page.stopLoading" for n, _ in self.cdp.sent):
                 self.bb.bytes[self.sid] += 100_000
-                self.cdp.traffic(url, 100_000)
+                self.cdp.on_["Network.dataReceived"]({"requestId": "flood", "encodedDataLength": 0, "dataLength": 100_000})
                 await asyncio.sleep(0.001)
         self.bb.bytes[self.sid] += self.bb.page_bytes
         self.cdp.traffic(url, self.bb.page_bytes)
@@ -303,6 +304,26 @@ def test_links_open_at_googles_pace_and_fall_back_to_the_site(monkeypatch):
     assert calls.count("/goto?url=T1") == 2 and calls.count("/goto?url=T2") == 1
 
 
+@pytest.mark.parametrize("target", ["http://127.0.0.1:8090/janedoee", "http://localhost/janedoee", "http://10.0.0.5/janedoee", "http://[::1]/janedoee",
+                                    "http://2130706433/janedoee", "http://printer.local/janedoee", "https://[bad/janedoee", "javascript:alert(1)",
+                                    "https://www.google.com/sorry/index?continue=x", "https://consent.google.com/ml"])
+def test_a_link_to_a_private_host_or_googles_own_wall_becomes_the_site(monkeypatch, target):
+    monkeypatch.setattr(g, "_open_link", lambda link: (target, None))
+    rows, closed = g.open_links([g.parse_web(web_page(1))], 1)
+    assert [r["link"] for r in rows] == ["https://www.web0.example"] and closed == 1
+
+
+def test_an_address_with_markup_gives_no_host():
+    bad = "https://a.example&quot;&gt;&lt;img src=x&gt;/janedoee"
+    assert g.parse_images(f'<div data-lpage="{bad}"></div><img src="{THUMB % "AAAA"}">')[0]["host"] == ""
+    assert g.open_links([g.parse_web(f'<a href="{bad}"><h3>t</h3></a>')], 1)[0] == []
+
+
+def test_a_snippet_saying_no_results_does_not_lose_the_page():
+    assert g.classify("https://www.google.com/search", web_page(2).replace("snippet 1", "No results found for janedoee")) == "results"
+    assert g.classify("https://www.google.com/search", "<p>No results found for janedoee</p>" + web_page(2)) == "none"
+
+
 # ── the proxy budget ─────────────────────────────────────────────────────────
 def test_proxied_session_is_charged_browserbases_own_count(run, tmp_path):
     G, bb, log = run(["ok"], "proxy")
@@ -314,7 +335,7 @@ def test_proxied_session_is_charged_browserbases_own_count(run, tmp_path):
 def test_cap_hit_in_the_middle_of_a_page_cuts_the_download(run, tmp_path):
     G, bb, log = run(["flood"], "proxy")
     assert "stopped: proxy bytes" in log and len(bb.created) == 1
-    assert any(n == "Network.emulateNetworkConditions" and a["offline"] for _, n, a in bb.cdp_log)
+    assert [n for _, n, _ in bb.cdp_log][-2:] == ["Page.stopLoading", "Page.close"]
     assert bb.bytes["0"] * 1.04 <= g.RESERVE and spent(tmp_path) == [int(bb.bytes["0"] * 1.04)]
 
 
@@ -339,7 +360,7 @@ def test_rescans_and_aliases_share_one_budget_and_never_pass_it(run, tmp_path):
         total += sum(int(b * 1.04) for b in bb.bytes.values())
         if not bb.created:
             break
-    assert "no proxy budget left" in log and i > 2
+    assert "no proxy budget left" in log and i > 1
     assert total <= g.LIMIT and spent(tmp_path) == [total]
     assert run(["ok"], "proxy", names=["someoneelse"])[1].created       # another client has a budget of its own
 
@@ -350,8 +371,20 @@ def test_two_scans_at_once_cannot_reserve_more_than_the_limit(tmp_path):
     ts = [threading.Thread(target=lambda: got.append(g.Ledger(str(tmp_path)).reserve(["janedoee"]))) for _ in range(12)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    assert len(got) == 12 and 3 <= len([x for x in got if x]) <= g.LIMIT // g.RESERVE + 1
-    assert spent(tmp_path)[0] <= g.LIMIT
+    assert len(got) == 12 and len([x for x in got if x]) == 1
+    assert spent(tmp_path) == [g.RESERVE]
+
+
+def test_the_size_of_a_page_counts_while_it_loads_and_is_corrected_when_complete():
+    s = g._Session("0", "rid", 2_000_000)
+    s._request({"requestId": "1", "request": {"url": "https://www.google.com/search"}})
+    s._data({"requestId": "1", "encodedDataLength": 0, "dataLength": 1_650_000})
+    assert (s.live, s.got, s.over.is_set()) == (1_652_000, 0, False)
+    s._finished({"requestId": "1", "encodedDataLength": 580_000})
+    assert (s.live, s.got) == (582_000, 580_000)
+    s._request({"requestId": "2", "request": {"url": "https://www.google.com/search"}})
+    s._data({"requestId": "2", "encodedDataLength": 0, "dataLength": 1_500_000})
+    assert s.over.is_set()
 
 
 def test_a_low_count_makes_later_sessions_stop_earlier(tmp_path):
@@ -362,7 +395,9 @@ def test_a_low_count_makes_later_sessions_stop_earlier(tmp_path):
     assert led.reserve(["janedoee"])[1] == stop - 300_000
 
 
-@pytest.mark.parametrize("content", [None, "", "{}", "[]", '{"gap": 0, "clients": [{"ids": ["x"]}]}'])
+@pytest.mark.parametrize("content", [None, "", "{}", "[]", '{"gap": 0, "clients": [{"ids": ["x"]}]}',
+                                     '{"gap": -9000000, "clients": []}',
+                                     '{"gap": 0, "clients": [{"ids": ["x"], "spent": NaN, "open": {}}]}'])
 def test_no_usable_ledger_means_no_proxy(run, tmp_path, content):
     (tmp_path / g.LEDGER).unlink()
     if content is not None:
@@ -375,6 +410,14 @@ def test_init_never_replaces_a_ledger(tmp_path):
     g.init_ledger(str(tmp_path))
     with pytest.raises(SystemExit):
         g.init_ledger(str(tmp_path))
+
+
+def test_a_shared_alias_does_not_hand_over_another_models_results(tmp_path):
+    def G(*names):
+        return g.Google(names, str(tmp_path))
+    G("jane", "janedoee").save([{"image": "a"}], [{"link": "l"}], 1)
+    assert not G("janesmithh", "jane").load_saved()
+    assert G("janedoee", "jane").load_saved()["images"] and G("jane").load_saved()["images"]
 
 
 # ── build_cse.py ─────────────────────────────────────────────────────────────

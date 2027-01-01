@@ -15,6 +15,7 @@ import contextlib
 import fcntl
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -33,10 +35,10 @@ from netloc import registrable_domain
 
 API = "https://api.browserbase.com/v1"
 LIMIT = 10_000_000         # owner: proxy bytes per client, all sessions and rescans together
-RESERVE = 3_000_000        # most one proxied session may use
-MARGIN = 1_200_000         # stop this far below the allowance: bytes on the way while the session closes
-PAGE_MAX = 1_000_000       # a page is opened only with this much left (measured: images 0.7 MB, web 0.3 MB)
-THROTTLE = 1_500_000       # proxied download bytes/s, so MARGIN covers 0.8 s of reaction time
+RESERVE = 7_500_000        # most one proxied session may use
+MARGIN = 4_700_000         # stop this far below the allowance: Chrome fetches up to 6.3 MB of a page before it reports it
+PAGE_MAX = 1_800_000       # a page is opened only with this much left: while it loads its unpacked size counts (images 1.65 MB)
+THROTTLE = 1_500_000       # proxied page bytes/s, so that little more is fetched until the cut arrives
 USD_GB, USD_HOUR = 12, 0.12
 SESSION_S = 90             # Browserbase ends a session by itself after this (its minimum is 60)
 ENOUGH_IMAGES = 40         # build_cse keeps 40 thumbnails
@@ -95,7 +97,7 @@ def _locked(path, default=None):
 
 def _ids(names):
     """Hashed ids of a client's names: 'Jane_Doee' and 'janedoee' are one client."""
-    norm = (re.sub(r"[\W_]", "", (n or "").casefold()) for n in names)
+    norm = (re.sub(r"[\W_]", "", unicodedata.normalize("NFKC", n or "").casefold()) for n in names)
     return list(dict.fromkeys(hashlib.sha256(n.encode()).hexdigest()[:20] for n in norm if n))
 
 
@@ -110,8 +112,9 @@ class Ledger:
         ids = _ids(names)
         try:
             with _locked(self.path) as d:
-                for c in d["clients"]:                  # one damaged entry may be this client's: KeyError, no proxy
-                    c["ids"], c["spent"] + sum(c["open"].values())
+                sizes = [d["gap"]] + [n for c in d["clients"] for n in (c["spent"], *c["open"].values())]
+                if any(type(n) is not int or n < 0 for n in sizes):     # a damaged entry may be this client's: no proxy
+                    return None
                 mine = [c for c in d["clients"] if set(c["ids"]) & set(ids)]
                 c = {"ids": sorted({i for m in mine for i in m["ids"]} | set(ids)),
                      "spent": sum(m["spent"] for m in mine), "open": {k: v for m in mine for k, v in m["open"].items()}}
@@ -126,13 +129,13 @@ class Ledger:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
 
-    def settle(self, rid, live, billed):
+    def settle(self, rid, counted, billed):
         """Charge a closed session Browserbase's count, the whole reservation when that is unknown (None)."""
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError), _locked(self.path) as d:
             c = next(c for c in d["clients"] if rid in c["open"])
             allow = c["open"].pop(rid)
-            c["spent"] += allow if billed is None else billed
-            d["gap"] = max(d["gap"], (billed or 0) - live)   # our count ran low: every later session stops earlier
+            c["spent"] += max(allow, counted) if billed is None else billed
+            d["gap"] = max(d["gap"], (billed or 0) - counted)   # our count ran low: every later session stops earlier
 
 
 def init_ledger(state_dir):
@@ -151,6 +154,7 @@ def forget(state_dir, names):
 
 # ── the results page ─────────────────────────────────────────────────────────
 _IDS = re.compile(r"""\sid=["']?(rso|search|captcha-form|recaptcha)["'\s>]""")
+_FIRST = re.compile(r"""\sid=["']?rso["'\s>]|\sdata-lpage=""")
 _NO_RESULTS = ("did not match any", "no results found for", "looks like there aren")
 _TAG = re.compile(r"<[^>]+>")
 _TILE = re.compile(r'<div\b[^>]*\bdata-lpage="([^"]+)"[^>]*>')
@@ -167,11 +171,12 @@ WALLS = ("captcha", "consent", "js")
 def classify(url, page):
     """"captcha" | "consent" | "js" (walls) | "results" | "none" (Google says so) | "shell" (results frame, empty)."""
     parts, ids = urlsplit(url), set(_IDS.findall(page))
+    first = _FIRST.search(page)
     if (parts.hostname or "").startswith("consent."):
         return "consent"
     if "/sorry/" in parts.path or ids & {"captcha-form", "recaptcha"}:
         return "captcha"
-    low = page.lower()
+    low = page[:first.start() if first else None].lower()     # Google says it above the results; a snippet may say it too
     if any(t in low for t in _NO_RESULTS):
         return "none"
     if "rso" in ids or "data-lpage=" in page:
@@ -184,8 +189,24 @@ def _text(s):
 
 
 def _host(url):
-    h = (urlsplit(url).hostname or "").lower()
+    try:
+        h = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    if not re.fullmatch(r"[\w.:-]+", h):                # markup in the address: hosts are shown on the page
+        return ""
     return h[4:] if h.startswith("www.") else h
+
+
+def _public(url):
+    """An http(s) address on a public host: links come from outside and end up on the page and in the crawl's seeds."""
+    h = _host(url).rstrip(".")
+    if not url.startswith(("http://", "https://")) or "." not in h and ":" not in h or h.endswith((".local", ".localhost", ".internal")):
+        return False
+    try:
+        return ipaddress.ip_address(h).is_global
+    except ValueError:
+        return not h.rsplit(".", 1)[-1].isdigit()
 
 
 def parse_images(page):
@@ -214,9 +235,10 @@ def parse_web(page):
             link = parse_qs(urlsplit(link).query).get("q", [""])[0]
         if link.startswith(("http://", "https://", "/goto?")):
             end = nxt.start() if nxt else len(page)
-            sn, site = _SNIP.search(page, h.end(), end), _CITE.search(page, h.end(), end)
+            sn, cite = _SNIP.search(page, h.end(), end), _CITE.search(page, h.end(), end)
+            site = html.unescape(cite[1]) if cite else ""
             out.append({"title": _text(h[1] or h[2] or ""), "link": link, "snippet": _text(sn[1]) if sn else "",
-                        "host": _host(link), "image": None, "site": html.unescape(site[1]) if site else ""})
+                        "host": _host(link), "image": None, "site": site if _public(site) else ""})
     return out
 
 
@@ -255,7 +277,8 @@ def open_links(pages, seconds):
                 time.sleep(wait)
                 target, wait = _open_link(r["link"])
                 link = target or link
-            out.append(link if link.startswith(("http://", "https://")) else "")
+            # a link that leads to Google itself is its captcha or consent page: the site is what is known
+            out.append(link if _public(link) and registrable_domain(link) != "google.com" else "")
         return out
 
     with ThreadPoolExecutor(8) as ex:
@@ -286,6 +309,8 @@ async def _playwright():
     return await async_playwright().start()
 
 
+# proxied: of google.com only the pages themselves and the captcha; Chrome's throttle does not slow the rest down
+_BLOCK_PAID = [{"urlPattern": "https://*google.com/*", "resourceType": t} for t in ("XHR", "Fetch", "Ping", "Script", "Other")]
 _BLOCK = {"patterns": [{"urlPattern": "*", "resourceType": t} for t in ("Image", "Media", "Font", "Stylesheet")]
           + [{"urlPattern": p} for p in ("*/xjs/*", "*/shared_dict/*", "*/complete/s*")]}
 
@@ -306,33 +331,40 @@ class _Session:
         await ctx.add_cookies(CONSENT)
         self.cdp = await ctx.new_cdp_session(self.page)
         self.cdp.on("Network.requestWillBeSent", self._request)
-        self.cdp.on("Network.dataReceived", lambda e: self._count(e, e.get("encodedDataLength", 0)))
+        self.cdp.on("Network.dataReceived", self._data)
         self.cdp.on("Network.loadingFinished", self._finished)
         self.cdp.on("Fetch.requestPaused", lambda e: asyncio.ensure_future(self._paused(e)))
         await self.cdp.send("Network.enable")
-        await self.cdp.send("Fetch.enable", _BLOCK)
+        await self.cdp.send("Fetch.enable", {"patterns": _BLOCK["patterns"] + (_BLOCK_PAID if self.rid else [])})
         if self.rid:
             await self.cdp.send("Network.emulateNetworkConditions", {
                 "offline": False, "latency": 0, "downloadThroughput": THROTTLE, "uploadThroughput": -1})
 
     def _request(self, e):
         host = urlsplit(e["request"]["url"]).hostname or ""
-        self.hosts[e["requestId"]] = [host.endswith("google.com"), 0]
-        self._count(e, 0, 2000)                         # the request and both header blocks
+        self.hosts[e["requestId"]] = [host.endswith("google.com"), 0, 0]    # proxied?, bytes in `live`, in `got`
+        self._count(e, 0, 0, 2000)                      # the request and both header blocks
 
-    def _count(self, e, n, extra=0):
+    def _data(self, e):
+        """Chrome reports 0 encoded bytes for a page until it is complete: until then its unpacked size counts."""
+        enc = e.get("encodedDataLength", 0)
+        self._count(e, max(enc, e.get("dataLength", 0)), enc)
+
+    def _count(self, e, n, sure, extra=0):
         r = self.hosts.get(e["requestId"])
         if r and r[0]:                                  # only google.com goes through the proxy
             r[1] += n
-            self.got += n
+            r[2] += sure
+            self.got += sure
             self.live += n + extra
             if self.rid and self.live >= self.stop and not self.over.is_set():
                 self.over.set()
 
     def _finished(self, e):
         r = self.hosts.get(e["requestId"])
-        if r:                                           # the final size, when it is more than the chunks reported
-            self._count(e, max(0, e.get("encodedDataLength", 0) - r[1]))
+        if r:
+            size = max(r[2], e.get("encodedDataLength", 0))
+            self._count(e, size - r[1], size - r[2])
 
     async def _paused(self, e):
         keep = "/recaptcha/" in e["request"]["url"]     # the solver needs its images and styles
@@ -377,14 +409,18 @@ class Google:
         with contextlib.suppress(OSError):
             os.makedirs(os.path.join(self.dir, SAVED), exist_ok=True)
             _write(os.path.join(self.dir, SAVED, ids[0] + ".json"),
-                   {"images": images[:ENOUGH_IMAGES] or old.get("images", []), "web": web or old.get("web", []),
+                   {"ids": ids, "images": images[:ENOUGH_IMAGES] or old.get("images", []), "web": web or old.get("web", []),
                     "total": total if web else old.get("total")})
 
     def load_saved(self):
-        for i in _ids(self.names):
-            with contextlib.suppress(OSError, ValueError), \
+        """Saved under any of the client's names, by a scan that knew this one's too: one shared alias may be another model."""
+        ids = _ids(self.names)
+        for i in ids:
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError), \
                     open(os.path.join(self.dir, SAVED, i + ".json"), encoding="utf-8") as fh:
-                return json.load(fh)
+                d = json.load(fh)
+                if ids[0] in d["ids"]:
+                    return d
         return {}
 
     def run(self, route):
@@ -429,7 +465,7 @@ class Google:
 
     async def _all(self, proxied, workers, budget):
         asyncio.get_running_loop().set_exception_handler(lambda *a: None)   # its default prints session URLs
-        pw = await _playwright()
+        pw = await asyncio.wait_for(_playwright(), 10)
         try:
             tasks = [asyncio.create_task(self._worker(pw, proxied)) for _ in range(workers)]
             end, late = time.monotonic() + budget, tasks
@@ -607,15 +643,16 @@ class Google:
         return None if s.live else 0
 
     async def _close(self, s):
-        if s.over.is_set():
-            with contextlib.suppress(Exception):        # cuts the download a round trip before the release does
-                await asyncio.wait_for(s.cdp.send("Network.emulateNetworkConditions", {
-                    "offline": True, "latency": 0, "downloadThroughput": 0, "uploadThroughput": 0}), 1)
+        for stop in ("Page.stopLoading", "Page.close") if s.rid else ():
+            with contextlib.suppress(Exception):        # cuts the download also when the release below fails; going
+                await asyncio.wait_for(s.cdp.send(stop), 1)     # "offline" does not in new Chromes, it ends the throttle
         await asyncio.to_thread(self._release, s.id)
         self.browser_s += time.monotonic() - s.t0
         if s.rid:
             billed = await asyncio.to_thread(self._billed, s)
-            await asyncio.to_thread(self.ledger.settle, s.rid, s.live, billed)
+            # a page cut short: what Chrome had fetched and not reported is what MARGIN is for, not a count that ran low
+            counted = s.live + (MARGIN if self.capped else 0)
+            await asyncio.to_thread(self.ledger.settle, s.rid, counted, billed)
             self.proxy_bytes += s.live if billed is None else billed
             self.log(f"proxied session closed: {s.live} bytes counted, "
                      + ("bill unknown, its whole allowance is charged" if billed is None else f"{billed} billed"))
