@@ -19,6 +19,7 @@ optional <prefix>.live.csv.  Price anchors: 150 leaks -> €250, scaling on the 
 import argparse, base64, html, io, json, os, re, sys
 from datetime import date
 from netloc import registrable_domain, echo_only_domains, canon_url, load_top_drop
+from web_common import load_env
 
 try:
     from PIL import Image
@@ -41,21 +42,6 @@ def _photo_sig(url):
     base = url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1].lower()
     nums = re.findall(r"\d+", base)
     return "n" + nums[0] if nums else base or url
-
-
-def _load_env(path=None):
-    """Minimal .env loader so the client CTA can read DM_INSTAGRAM / DM_TELEGRAM."""
-    path = path or os.path.join(HERE, ".env")
-    if not os.path.exists(path):
-        return
-    for ln in open(path, encoding="utf-8"):
-        ln = ln.strip()
-        if not ln or ln.startswith("#") or "=" not in ln:
-            continue
-        key, val = ln.split("=", 1)
-        key, val = key.strip(), val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = val
 
 
 def data_uri(path, maxpx=1000, quality=70):
@@ -408,7 +394,7 @@ def main():
     cse_site_doms = {registrable_domain(s.get("domain", "")) for s in (cse.get("sites") if cse else [])}
     cse_site_doms.discard("")
     n_sites_total = len({registrable_domain(d) for d in likely_dom} | cse_site_doms)
-    _load_env()
+    load_env(os.path.join(HERE, ".env"))
     ig = os.environ.get("DM_INSTAGRAM", "").strip().lstrip("@")
     tg = os.environ.get("DM_TELEGRAM", "").strip().lstrip("@")
 

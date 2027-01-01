@@ -119,7 +119,7 @@ def unwrap(href: str) -> str | None:
             if k in qs and qs[k]:
                 return qs[k][0]
         return None
-    # Bing redirect /ck/a?...&u=a1<base64>
+    # Bing redirect /ck/a?...&u=a1<base64>: people paste these in Reddit posts
     if host.endswith("bing.com") and "/ck/a" in p.path:
         qs = parse_qs(p.query)
         u = qs.get("u", [None])[0]
@@ -371,8 +371,6 @@ def run_query(page, engine: str, query: str, cfg: dict, max_per: int,
         })
         kept += 1
 
-    if kept == 0 and not raw:
-        return "empty"
     if kept == 0:
         return "empty"
     return status

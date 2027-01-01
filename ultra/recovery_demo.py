@@ -31,7 +31,7 @@ from netloc import registrable_domain, newest_path
 from slug_probe import build_target, load_tokens
 # reuse clean_crawl's REAL pre-pass-4 filters so the demo shows exactly what the proposed
 # pipeline (passes 1-3 + block unchanged, pass-4 provenance-aware) would keep — not raw media.
-from clean_crawl import bad as cc_bad, host_reg as cc_host_reg
+from clean_crawl import bad as cc_bad, host_reg as cc_host_reg, load_block as cc_load_block
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VID_EXT = (".mp4", ".m3u8", ".webm", ".mov")
@@ -52,16 +52,6 @@ def _is_chrome(u):
 def _is_vid(u):
     b = (u or "").lower().split("?")[0]
     return b.endswith(VID_EXT)
-
-
-def _load_block(path):
-    doms = set()
-    if path and os.path.exists(path):
-        for ln in open(path, encoding="utf-8"):
-            ln = ln.split("#", 1)[0].strip().lower()
-            if ln:
-                doms.add(ln)
-    return doms
 
 
 def provenance_ok(page_url, strong, blocked):
@@ -303,7 +293,7 @@ def main():
 
     tokens = load_tokens(a.campaign, a.tokens)
     strong, names = build_target(tokens, a.name)
-    blocked = _load_block(a.block_file)
+    blocked = cc_load_block(a.block_file, "")
 
     if a.klass == 2:
         sections = gather_class2(a.campaign, strong, blocked)

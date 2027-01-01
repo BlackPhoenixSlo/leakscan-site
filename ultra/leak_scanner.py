@@ -25,7 +25,6 @@ import concurrent.futures as cf
 import csv
 import json
 import os
-import re
 import sys
 import urllib.parse
 
@@ -33,11 +32,7 @@ import fetch_common
 import leak_evidence
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-def norm(s):
-    """Lowercase, keep only alphanumerics — so jdoeex.1 / jdoeex_1 / jdoeex1 all match."""
-    return re.sub(r"[^a-z0-9]", "", s.lower())
+norm = leak_evidence.norm
 
 
 def fetch(url, timeout):
@@ -62,11 +57,15 @@ def check(domain, info, alias, timeout, min_occ):
     # Classify the evidence so search-echo false positives (a search page that
     # 200s and echoes the handle but hosts none of the creator's content) can be
     # dropped downstream. Reuses the body we already fetched — no extra request.
-    evidence = leak_evidence.classify(url, info["method"], body, alias) if hit else None
-    content_occ = 0
-    if evidence in ("search-verified", "search-echo"):
-        content_occ = leak_evidence.content_matches(
-            body, leak_evidence.handle_variants(alias))[0]
+    evidence, content_occ = None, 0
+    if hit:
+        shape = leak_evidence.url_shape(url, info["method"])
+        if shape in ("google", "profile", "tag"):
+            evidence = shape
+        else:
+            content_occ = leak_evidence.content_matches(
+                body, leak_evidence.handle_variants(alias))[0]
+            evidence = "search-verified" if content_occ > 0 else "search-echo"
     return {
         "domain": domain,
         "method": info["method"],

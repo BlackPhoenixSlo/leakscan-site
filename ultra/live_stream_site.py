@@ -3623,27 +3623,14 @@ def make_handler(page_html: bytes):
     bundles = _build_static_bundles(page_html)
     static_files = bundles.get("files", {})
     static_names = bundles.get("names", set())
-    if bundles:
-        landing_html, landing_gz = bundles["landing_html"], bundles["landing_gz"]
-        running_html, running_gz = bundles["running_html"], bundles["running_gz"]
-        prefix_html, prefix_gz = bundles["prefix_html"], bundles["prefix_gz"]
-        boot_pre = bundles["boot_pre"]
-        boot_mid = bundles["boot_mid"]
-        boot_tail_plain = bundles["boot_tail_plain"]
-        boot_assets_pre = bundles["boot_assets_pre"]
-        boot_assets_post = bundles["boot_assets_post"]
-    else:
-        page_html_gz = gzip.compress(page_html, compresslevel=6)
-        landing_html, landing_gz = page_html, page_html_gz
-        running_html, running_gz = page_html, page_html_gz
-        prefix_html, prefix_gz = page_html, page_html_gz
-        page_head, page_tail = page_html.split(b"<script>\n", 1)
-        page_body_tail, page_end = page_tail.rsplit(b"</body></html>", 1)
-        boot_pre = page_head + b'<script id="__init" type="application/json">'
-        boot_mid = b"</script>\n<script>\n" + page_body_tail
-        boot_tail_plain = b"</body></html>" + page_end
-        boot_assets_pre = b'<script id="__assets" type="application/json">'
-        boot_assets_post = b"</script>\n<script>if(window.__bootAssets)window.__bootAssets();</script></body></html>" + page_end
+    landing_html, landing_gz = bundles["landing_html"], bundles["landing_gz"]
+    running_html, running_gz = bundles["running_html"], bundles["running_gz"]
+    prefix_html, prefix_gz = bundles["prefix_html"], bundles["prefix_gz"]
+    boot_pre = bundles["boot_pre"]
+    boot_mid = bundles["boot_mid"]
+    boot_tail_plain = bundles["boot_tail_plain"]
+    boot_assets_pre = bundles["boot_assets_pre"]
+    boot_assets_post = bundles["boot_assets_post"]
     _assets_ser_lock = threading.Lock()
     _assets_ser_cache: "collections.OrderedDict" = collections.OrderedDict()
     _json_cache_lock = threading.Lock()
@@ -3677,10 +3664,10 @@ def make_handler(page_html: bytes):
             h_sig = (hub.seq, hub._ver, hub._asset_ver, hub.status, hub.done, hub._rep_id)
         with sc.cv:
             sc_sig = (sc.seq, sc.handle, sc.running, sc.status, sc.phase, sc.rc, sc.cmd)
-        return h_sig, sc_sig, sc_sig[6]
+        return h_sig, sc_sig
 
     def _get_sse_state_bytes(sess, inc_cmd: bool) -> bytes:
-        h_sig, sc_sig, _ = _sse_sigs(sess)
+        h_sig, sc_sig = _sse_sigs(sess)
         ckey = (sess.slug, sess.hub.run_id, h_sig, sc_sig, inc_cmd)
         with _sse_cache_lock:
             hit = _sse_state_cache.get(ckey)
@@ -3688,7 +3675,7 @@ def make_handler(page_html: bytes):
                 _sse_state_cache.move_to_end(ckey)
                 return hit
         with _slug_lock(sess.slug):
-            h_sig, sc_sig, _ = _sse_sigs(sess)
+            h_sig, sc_sig = _sse_sigs(sess)
             ckey = (sess.slug, sess.hub.run_id, h_sig, sc_sig, inc_cmd)
             with _sse_cache_lock:
                 hit = _sse_state_cache.get(ckey)
@@ -3707,7 +3694,7 @@ def make_handler(page_html: bytes):
             return raw
 
     def _get_sse_snap_bundle(sess):
-        h_sig, sc_sig, _ = _sse_sigs(sess)
+        h_sig, sc_sig = _sse_sigs(sess)
         run = sess.hub.run_id
         ckey = (sess.slug, run, h_sig, sc_sig)
         with _sse_cache_lock:
@@ -3716,7 +3703,7 @@ def make_handler(page_html: bytes):
                 _sse_snap_cache.move_to_end(ckey)
                 return hit
         with _slug_lock(sess.slug):
-            h_sig, sc_sig, _ = _sse_sigs(sess)
+            h_sig, sc_sig = _sse_sigs(sess)
             ckey = (sess.slug, run, h_sig, sc_sig)
             with _sse_cache_lock:
                 hit = _sse_snap_cache.get(ckey)
@@ -3750,7 +3737,7 @@ def make_handler(page_html: bytes):
             return bundle
 
     def _get_sse_batch_frame(sess, start_seq: int, evs: list, cur_seq: int, cur_ver: int, inc_cmd: bool) -> bytes:
-        h_sig, sc_sig, _ = _sse_sigs(sess)
+        h_sig, sc_sig = _sse_sigs(sess)
         run = sess.hub.run_id
         ckey = (sess.slug, run, start_seq, cur_seq, cur_ver, h_sig, sc_sig, inc_cmd)
         with _sse_cache_lock:
@@ -3759,7 +3746,7 @@ def make_handler(page_html: bytes):
                 _sse_batch_cache.move_to_end(ckey)
                 return hit
         with _slug_lock(sess.slug):
-            h_sig, sc_sig, _ = _sse_sigs(sess)
+            h_sig, sc_sig = _sse_sigs(sess)
             ckey = (sess.slug, run, start_seq, cur_seq, cur_ver, h_sig, sc_sig, inc_cmd)
             with _sse_cache_lock:
                 hit = _sse_batch_cache.get(ckey)
@@ -4361,8 +4348,8 @@ def make_handler(page_html: bytes):
                         break
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[scan-sse] {type(exc).__name__}: {exc}", file=sys.stderr)
             finally:
                 self.close_connection = True
 
@@ -4481,7 +4468,7 @@ def make_handler(page_html: bytes):
                     sess.ensure_producer()
                 elif sess.auto:
                     _refresh_session(sess)
-                use_gz = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                use_gz = self._accepts_gzip()
                 comp = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gz else None
 
                 def send_sse(raw: bytes):
@@ -4586,8 +4573,8 @@ def make_handler(page_html: bytes):
                         break
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[sse] {type(exc).__name__}: {exc}", file=sys.stderr)
             finally:
                 self.close_connection = True
                 ev = 0
