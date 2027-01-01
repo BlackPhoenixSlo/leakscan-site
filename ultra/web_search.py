@@ -119,6 +119,20 @@ def unwrap(href: str) -> str | None:
             if k in qs and qs[k]:
                 return qs[k][0]
         return None
+    # Bing redirect /ck/a?...&u=a1<base64>: people paste these in Reddit posts
+    if host.endswith("bing.com") and "/ck/a" in p.path:
+        qs = parse_qs(p.query)
+        u = qs.get("u", [None])[0]
+        if u:
+            import base64
+            v = u[2:] if u[:2] in ("a1", "a2", "a3") else u
+            v = v.replace("-", "+").replace("_", "/")
+            v += "=" * (-len(v) % 4)
+            try:
+                return base64.b64decode(v).decode("utf-8", "ignore")
+            except Exception:
+                return None
+        return None
     if not p.scheme:
         return None
     return href

@@ -43,7 +43,6 @@ def test_pr_d_dead_branches_and_duplicates_removed():
     assert '("empty" if not raw else "empty")' not in ci
 
     ws = (ULTRA / "web_search.py").read_text(encoding="utf-8")
-    assert 'host.endswith("bing.com")' not in ws
     assert "if kept == 0 and not raw:" not in ws
 
     rd = (ULTRA / "recovery_demo.py").read_text(encoding="utf-8")
@@ -116,3 +115,18 @@ def test_pr_d_sse_logs_unexpected_error_and_stays_quiet_on_disconnect(capsys):
     assert h_err.close_connection is True
     err_out = capsys.readouterr().err
     assert "[sse] RuntimeError: unexpected sse boom" in err_out
+
+
+def test_pr_d_web_search_still_unwraps_bing_redirects():
+    import ast
+    import base64
+    from urllib.parse import parse_qs, urlparse
+
+    src = (ULTRA / "web_search.py").read_text(encoding="utf-8")
+    fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "unwrap")
+    ns = {"parse_qs": parse_qs, "urlparse": urlparse}
+    exec(compile(ast.Module([fn], []), "web_search.py", "exec"), ns)
+    url = "https://site01.example/janedoee/?a=b~c"
+    enc = base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    assert ns["unwrap"](f"https://www.bing.com/ck/a?p=1&u=a1{enc}") == url
+    assert ns["unwrap"]("https://www.bing.com/ck/a?p=1") is None

@@ -25,7 +25,6 @@ import concurrent.futures as cf
 import csv
 import json
 import os
-import re
 import sys
 import urllib.parse
 
