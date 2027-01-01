@@ -5416,7 +5416,7 @@ function icon(k){return k==='video'?'🎬':k==='image'?'🖼':k==='page'?'📄':
 function asset(src,w){return '/asset?p='+encodeURIComponent(src)+(w?'&w='+w:'')}
 function cap1(s){s=String(s||'');return s?s[0].toUpperCase()+s.slice(1):''}
 function hostOf(u){try{return nw(new URL(u).hostname)}catch(e){return ''}}
-function hostLink(dom,url){const d=nw(dom),h=url||(d?'https://'+d:'');return h?`<a class=hostln href="${esc(h)}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${esc(d||h)}</a>`:'';}
+function hostLink(dom,url){const d=nw(dom),h=url||(d?'https://'+d:'');return h?`<a class=hostln href="${h}" target=_blank rel="noopener noreferrer nofollow" onclick="event.stopPropagation()">${d||h}</a>`:'';}
 function shareLink(){return (location.host==='72.62.92.114:6767'?'https://jackbase.me/leakscan':location.origin)+'/s/'+JOB;}
 // Safari only copies inside the tap itself, so these two are not lazy.
 async function copyText(t){
