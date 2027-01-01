@@ -23,10 +23,12 @@ def _inline_jscss_bytes(html_text: str):
 def test_pr_b_dead_css_js_absent():
     src = (ULTRA / "live_stream_site.py").read_text(encoding="utf-8")
     for dead in (".wtile .cap .c{", "_ssChunkTimer", "_gdeepGen", "gsmob", "im.className='wimg'",
-                 "CSE_DRIP", "id=asksend", "streamScan._es=se;const log=$('scanlog');",
-                 "if(featInit&&Object.values(DM).some(Boolean))_need('actions',()=>renderDM(DM),1);"):
+                 "CSE_DRIP", "id=asksend", "streamScan._es=se;const log=$('scanlog');"):
         assert dead not in src, f"dead CSS/JS/HTML token still present: {dead}"
     assert 'class="gspanel"' in src, "gspanel double quotes must be preserved for fake-DOM guard tests"
+
+    # Not dead: the only retry of renderDM when actions.js failed on the landing page (featInit is already true there).
+    assert "if(featInit&&Object.values(DM).some(Boolean))_need('actions',()=>renderDM(DM),1);" in src
 
     mr = (ULTRA / "make_report.py").read_text(encoding="utf-8")
     assert "@keyframes marq" not in mr and ".strip .track" not in mr
@@ -48,4 +50,4 @@ def test_pr_b_report_inline_jscss_shrunk_under_cap():
     raw, gz = _inline_jscss_bytes(rep_html)
     assert gz < 21_692, f"report inline JS+CSS wire exceeded cap: {gz}"
     assert gz <= 21_630, f"expected PR B shrinkage vs 21,684 B baseline, got {gz}"
-    assert raw <= 61_900, f"expected PR B raw shrinkage vs 62,136 B baseline, got {raw}"
+    assert raw <= 61_950, f"expected PR B raw shrinkage vs 62,136 B baseline, got {raw}"

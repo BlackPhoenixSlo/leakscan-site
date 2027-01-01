@@ -5442,6 +5442,8 @@ async function copyText(t){
 }
 async function copyShareLink(){if(!JOB)return;const url=shareLink();
   toast(await copyText(url)?'Report link copied — anyone can open it to watch live':'Copy blocked — '+url);}
+// second try for the contact buttons: actions.js can fail while the landing page is open
+if(featInit&&Object.values(DM).some(Boolean))_need('actions',()=>renderDM(DM),1);
 [['copyall','actions',()=>copyLinks('')],['mailbtn','actions',()=>sendMailLinks()],['sharebtn','',()=>copyShareLink()],['cardbtn','card',()=>buildCard()]].forEach(([id,k,f])=>{$(id).onclick=()=>_need(k,f);});
 const _revU=u=>u&&URL.revokeObjectURL&&URL.revokeObjectURL(u);
 const _hidePop=()=>{$('cardpop').classList.remove('show');const im=$('cardimg');if(im)im.removeAttribute('src');_revU(_cardUrl);_cardUrl='';};
