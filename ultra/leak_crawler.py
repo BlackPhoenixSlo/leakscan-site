@@ -469,6 +469,8 @@ def merge_domain_result(old, new):
     for m, src in new.get("media_pairs", []):
         pairs.setdefault(m, src)
     old["slugs"] = slugs
+    if old.get("old_slugs") or new.get("old_slugs"):
+        old["old_slugs"] = sorted(set(old.get("old_slugs") or []) | set(new.get("old_slugs") or []))
     old["pages"] = pages
     old["media"] = sorted(pairs)
     old["media_pairs"] = [[m, src] for m, src in sorted(pairs.items())]
@@ -529,8 +531,14 @@ def adapter_leakgallery(domain, info, aliases, args):
                 if st_a in norm(u) or difflib.SequenceMatcher(None, st_a, norm(u)).ratio() >= 0.85:
                     slugs.add(u)
 
-    real = []
-    for slug in sorted(slugs)[: args.max_profiles]:
+    real, old_slugs = [], []
+    own = {norm(a) for a in aliases}
+    queue = sorted(slugs)[: args.max_profiles]
+    queued, n_main = {s.lower() for s in queue}, len(queue)
+    for i, slug in enumerate(queue):        # old names are appended while this runs
+        is_old = i >= n_main
+        if is_old and len(out["media"]) >= args.max_media:
+            break
         page, total, got, valid = 1, None, 0, False
         encslug = urllib.parse.quote(slug)
         while page <= 500:  # safety cap; real stop is mediaCount / max-media below
@@ -550,11 +558,18 @@ def adapter_leakgallery(domain, info, aliases, args):
                 total = d.get("mediaCount")
                 if not medias:
                     break
+                prof = d.get("profile") or {}
+                user = str(prof.get("username") or slug).lower()
+                if is_old and user != slug.lower() and user in queued:
+                    break                   # the old name answers with a profile already walked
                 valid = True
-                for old in (d.get("profile", {}).get("old_usernames") or "").split(","):
+                # Only the scanned handle's own profile vouches for its old names: not a lookalike
+                # the 0.85 match let in, and not whoever took an old name over.
+                for old in str(prof.get("old_usernames") or "").split(",") if not is_old and norm(slug) in own else ():
                     old = old.strip()
-                    if old and old not in real:
-                        slugs.add(old)
+                    if old and old.lower() not in queued and len(queue) < args.max_profiles:
+                        queued.add(old.lower())
+                        queue.append(old)
             for m in medias:
                 src = f"https://leakgallery.com/{slug}/{m['id']}" if m.get("id") else f"https://leakgallery.com/{slug}"
                 if m.get("id"):
@@ -568,7 +583,9 @@ def adapter_leakgallery(domain, info, aliases, args):
             page += 1
         if valid:
             real.append(slug)
-    out["slugs"] = real
+            if is_old:
+                old_slugs.append(slug)
+    out["slugs"], out["old_slugs"] = real, old_slugs
     out["media_pairs"] = [[m, src] for m, src in sorted(out["media"].items())]
     out["pages"] = sorted(out["pages"])
     out["media"] = sorted(out["media"])
@@ -961,7 +978,8 @@ def main():
     # on productive domains are MERGED (never replaced), so their pass-1 content is preserved.
     if args.expand:
         seed_stems = {stem(a) for a in aliases}
-        discovered = {s for r in results for s in r["slugs"]}
+        # an old leakgallery name stays on leakgallery: pass 2 would ask every other site for it
+        discovered = {s for r in results for s in r["slugs"] if s not in r.get("old_slugs", ())}
         new_ids = sorted(s for s in discovered
                          if norm(s) and not any(st in norm(s) for st in seed_stems))
         rescan = {r["domain"]: dmap[r["domain"]] for r in results
