@@ -437,6 +437,8 @@ def build_report(assets_dir: str, prefix: str) -> dict:
                     r = jloads(ln)
                 except Exception:
                     continue
+                if not isinstance(r, dict):
+                    continue
                 dom = r.get("domain", "?")
                 url = r.get("url", "")
                 if not url:
@@ -799,17 +801,10 @@ def full_links(prefix: str, bucket: str = "") -> list:
 
 
 def _scan_links(prefix: str, bucket: str = "") -> list:
-    """Every detected leak URL for copy-all / download / mail. A webscan / live scan is driven by its
-    crawl, so it returns the de-duped MEDIA files PLUS every handle-bearing gallery PAGE (and each
-    page's locale mirrors) on confirmed-hosting sites — the full takedown-actionable URL set, matching
-    the report's headline count. A real campaign uses its classified DMCA export instead."""
-    is_scan = os.path.basename(prefix).startswith("webscan_")
-    cp = _newest_crawl(prefix)
-    tokens = _handle_tokens(prefix)
+    """Every detected leak URL for copy-all / download / mail. Matches build_report_live: once the
+    classified DMCA export metadata.jsonl exists, serve its URLs (respecting bucket); while only a
+    crawl checkpoint exists, fall back to the crawl's de-duped media + confirmed-host pages."""
     meta = os.path.join(HERE, "exports", f"{prefix}_latest", "metadata.jsonl")
-    # webscan / live scan → the crawl's de-duped media + confirmed-host pages & their locale mirrors
-    if is_scan and cp and bucket != "POSSIBLE":
-        return _crawl_media_links(cp, tokens)
     if os.path.exists(meta):
         out = []
         with open(meta, encoding="utf-8") as fh:
@@ -818,12 +813,15 @@ def _scan_links(prefix: str, bucket: str = "") -> list:
                     r = json.loads(ln)
                 except Exception:
                     continue
+                if not isinstance(r, dict):
+                    continue
                 u = r.get("url", "")
                 if u and (not bucket or r.get("bucket") == bucket):
                     out.append(u)
         return out
+    cp = _newest_crawl(prefix)
     if cp and bucket != "POSSIBLE":
-        return _crawl_media_links(cp, tokens)
+        return _crawl_media_links(cp, _handle_tokens(prefix))
     return []
 
 
