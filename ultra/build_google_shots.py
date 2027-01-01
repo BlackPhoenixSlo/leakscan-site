@@ -492,6 +492,8 @@ def main():
                          "but only when the host yielded at least this many images (else it's "
                          "skipped). Needs --crawl. 0 disables the per-domain grids.")
     a = ap.parse_args()
+    with sync_playwright() as p:
+        p.chromium.launch().close()     # no local browser (the VPS image): fail now, before any download
     cse = json.load(open(a.cse, encoding="utf-8"))
     query = cse.get("query") or "leaks"
     handle = _handle_from_query(query)
