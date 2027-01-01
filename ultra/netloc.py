@@ -90,7 +90,6 @@ def echo_only_domains(triage_path: str) -> set:
     confirmed media (leakgallery) is NOT echo-only and is never returned. Shared by export_dmca
     and make_report so both sides of the report filter identically."""
     import json
-    import os
     if not triage_path or not os.path.exists(triage_path):
         return set()
     try:

@@ -16,7 +16,7 @@ Reads: exports/<slug>_<stamp>/metadata.jsonl, <prefix>.crawl.json, <prefix>.take
 optional <prefix>.live.csv.  Price anchors: 150 leaks -> €250, scaling on the old
 2500-slope but capped at €500 one-time, plus a €200–€250 recurring monthly fee.
 """
-import argparse, base64, csv, html, io, json, os, re, sys
+import argparse, base64, html, io, json, os, re, sys
 from datetime import date
 from netloc import registrable_domain, echo_only_domains, canon_url, load_top_drop
 
@@ -231,23 +231,6 @@ def load_json(path):
     return None
 
 
-def load_contacts(path):
-    out = {}
-    if path and os.path.exists(path):
-        for r in csv.DictReader(open(path, encoding="utf-8-sig")):
-            if r.get("domain"):
-                out[r["domain"]] = r
-    return out
-
-
-def load_live(path):
-    out = {}
-    if path and os.path.exists(path):
-        for r in csv.DictReader(open(path, encoding="utf-8-sig")):
-            out[r.get("url", "")] = r.get("state", "")
-    return out
-
-
 def main():
     ap = argparse.ArgumentParser(description="Build a shareable client leak report (v2).")
     ap.add_argument("--prefix", default="examplec")
@@ -259,8 +242,8 @@ def main():
     ap.add_argument("--strong", default="examplefit,examplefitness")
     ap.add_argument("--crawl", default=None)
     ap.add_argument("--export-dir", default=None)
-    ap.add_argument("--contacts", default=None)
-    ap.add_argument("--live", default=None)
+    ap.add_argument("--contacts", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--live", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--gallery-max", type=int, default=42)
     ap.add_argument("--images-dir", default=None,
                     help="collect_images.py out-dir (reads shots.json for the live-capture slideshow).")
@@ -290,8 +273,6 @@ def main():
     crawl = load_json(args.crawl or f"{pre}.crawl.json") or []
     export_dir = args.export_dir or os.path.join("exports", f"{args.slug}_{args.stamp}")
     meta = load_jsonl(os.path.join(export_dir, "metadata.jsonl"))
-    contacts = load_contacts(args.contacts or f"{pre}.takedown.csv")
-    live = load_live(args.live or f"{pre}.live.csv")
     out_path = args.out or f"{pre}-report.html"
     strong = [un(t) for t in args.strong.split(",") if un(t)]
     aliases = [ln.strip() for ln in open(args.aliases_file, encoding="utf-8")] if os.path.exists(args.aliases_file) else []
@@ -390,10 +371,6 @@ def main():
             gallery = woven[:max(args.gallery_max, len(curated) + 6)]
 
     n_likely, n_possible = len(likely), len(possible)
-    # liveness over LIKELY urls if available
-    up = sum(1 for r in likely if live.get(r["url"]) == "up")
-    dead = sum(1 for r in likely if live.get(r["url"]) == "dead")
-    have_live = bool(live)
     quote = price_for(n_likely)
     monthly = monthly_for(quote)
     stamp = date.today().isoformat()
@@ -469,11 +446,10 @@ def main():
 
     htmlout = render(
         name=args.name, brand=args.brand, stamp=stamp, aliases=aliases, gallery=gallery,
-        quote=quote, monthly=monthly, n_likely=n_likely, n_possible=n_possible, n_media=media_count,
+        quote=quote, monthly=monthly, n_likely=n_likely, n_media=media_count,
         n_domains=len(likely_dom), n_sites_total=n_sites_total,
-        likely_dom=likely_dom, possible_dom=possible_dom,
-        contacts=contacts, up=up, dead=dead, have_live=have_live, top=top, top_max=top_max,
-        n_scanned=375, export_dir=export_dir, shots=shots, cse=cse, ig=ig, tg=tg,
+        likely_dom=likely_dom, top=top, top_max=top_max,
+        n_scanned=375, shots=shots, cse=cse, ig=ig, tg=tg,
         ds_key=ds_key, ds_sys=ds_sys, ds_model=ds_model,
     )
     open(out_path, "w", encoding="utf-8").write(htmlout)
@@ -488,21 +464,7 @@ def bar(label, val, mx):
             f'<span class="bv">{val}</span></div>')
 
 
-def dom_table(dom_map, contacts, show_contact, cls_badge):
-    rows = ""
-    for d in sorted(dom_map, key=lambda x: -len(dom_map[x])):
-        urls = dom_map[d]
-        contact = ""
-        if show_contact:
-            em = (contacts.get(d, {}) or {}).get("best_email", "")
-            contact = f'<td><code>{esc(em)}</code></td>' if em else '<td><span class="mut">—</span></td>'
-        rows += (f'<tr><td class="dom">{esc(d)} {cls_badge}</td>'
-                 f'<td class="num">{len(urls)}</td>{contact}'
-                 f'<td><a href="{esc(urls[0])}" target="_blank" rel="noopener">open ↗</a></td></tr>')
-    return rows
-
-
-def links_block(dom_map, kind):
+def links_block(dom_map):
     """Collapsible, grouped, scrollable list of every URL (printed at the bottom)."""
     blocks = ""
     for d in sorted(dom_map, key=lambda x: -len(dom_map[x])):
@@ -526,10 +488,10 @@ def _tile(src, cap, href, portrait, is_data):
             f'<figcaption>{caphtml}</figcaption></figure>')
 
 
-def _strip(items, dur=0):
+def _strip(items):
     """Drag-to-scroll horizontal image strip (same behaviour as the Google-shots
-    row): grab & drag or trackpad-scroll on hover, tap a tile to reveal. `dur` is
-    kept for call-compat but unused. items: (src, cap, href, portrait, is_data)."""
+    row): grab & drag or trackpad-scroll on hover, tap a tile to reveal.
+    items: (src, cap, href, portrait, is_data)."""
     if not items:
         return ""
     row = "".join(_tile(*it) for it in items)
@@ -601,7 +563,7 @@ def build_google(cse, k_has_shots=False):
     # thumbnails twice). Falls back to a thumbnail marquee if no screenshot ran.
     img_items = [(u, "Google Images", "", True, True) for u in imgs]
     img_strip = ("" if k_has_shots else
-                 (_strip(img_items, max(24, len(img_items) * 3)) if img_items else ""))
+                 (_strip(img_items) if img_items else ""))
     site_rows = "".join(
         f'<div class="grow"><a href="{esc(s.get("url",""))}" target="_blank" rel="noopener" '
         f'class="gdom">{esc(s.get("domain",""))}</a>'
@@ -634,10 +596,10 @@ def render(**k):
     google_html = build_shots(k.get("shots") or []) + build_google(k.get("cse"), bool(k.get("shots")))
     gitems = [(g["img"] if g.get("data") else esc(g["img"]), g["domain"],
                g.get("link", ""), True, bool(g.get("data"))) for g in k["gallery"]]
-    gallery_html = (_strip(gitems, max(30, len(gitems) * 3)) if gitems else
+    gallery_html = (_strip(gitems) if gitems else
                     '<p class="lead">Previews on these sources are video-only or hotlink-protected.</p>')
     bars = "".join(bar(d, len(u), k["top_max"]) for d, u in k["top"])
-    likely_links = links_block(k["likely_dom"], "likely")
+    likely_links = links_block(k["likely_dom"])
     likely_all = sorted({u for urls in k["likely_dom"].values() for u in urls})
     likely_js = json.dumps(likely_all)
     pricepos = max(3, min(100, int(100 * (k["quote"] - 250) / 250)))
@@ -733,10 +695,6 @@ background:linear-gradient(135deg,#241b4d,#1c1e3d);border:1px solid #3a2f6b;bord
 border:1px solid var(--line);padding:7px 13px;border-radius:999px;font-size:13px}}
 .toggle .dot{{width:34px;height:19px;border-radius:999px;background:#33365e;position:relative;transition:.2s}}
 .toggle .dot::after{{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;transition:.2s}}
-.strip{{overflow:hidden;position:relative;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}}
-.strip .track{{display:flex;gap:14px;width:max-content;padding:14px 0;animation:marq var(--dur,60s) linear infinite}}
-.strip:hover .track{{animation-play-state:paused}}
-@keyframes marq{{from{{transform:translateX(0)}}to{{transform:translateX(-50%)}}}}
 .mt{{position:relative;margin:0;height:220px;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#0e131c;cursor:pointer;flex:0 0 auto}}
 .mt:first-child{{margin-left:14px}}
 .mt.port{{width:165px}}.mt img{{height:100%;width:auto;max-width:none;display:block;object-fit:cover;filter:blur(20px) brightness(.7);transform:scale(1.06);transition:.25s}}

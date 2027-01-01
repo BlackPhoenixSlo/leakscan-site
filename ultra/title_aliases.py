@@ -30,7 +30,6 @@ import concurrent.futures
 import os
 import re
 import sys
-import urllib.parse
 
 from leak_crawler import fetch
 

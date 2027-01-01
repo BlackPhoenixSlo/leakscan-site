@@ -35,22 +35,12 @@ import re
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 import fetch_common
 from netloc import registrable_domain
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CTX = fetch_common.CTX
-HEADERS = {
-    "accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
-    "accept-language": "en-US,en;q=0.9",
-    "accept-encoding": "identity",
-    "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-}
 
 # cap how many aliases a single domain probes for slugs — a junk-expanded identity
 # list (search phrases, encoded blobs) otherwise multiplies fetches on slow hosts.

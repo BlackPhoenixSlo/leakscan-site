@@ -130,7 +130,7 @@ def extract_tiles(base_url, html):
     reg = '.'.join(host.split('.')[-2:]) if host else ''
     tiles, seen = [], {}
 
-    def add(href, title, img_src=None):
+    def add(href, title):
         href = (href or '').strip()
         if not href or href.startswith(('#', 'javascript:', 'mailto:')):
             return
@@ -171,7 +171,7 @@ def extract_tiles(base_url, html):
                    or a.get_text(' ', strip=True) or '').strip()
             if _is_ad_or_chrome(alt, img.get('src') or img.get('data-src')):
                 continue
-            add(a['href'], alt, img.get('src'))
+            add(a['href'], alt)
     if not tiles:                                          # C. sluggy last-segment tiles
         for a in anchors:
             segs = [s for s in urlparse(a['href']).path.split('/') if s]
