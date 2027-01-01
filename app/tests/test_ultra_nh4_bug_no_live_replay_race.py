@@ -1,4 +1,4 @@
-"""Regression guard (NH4 BUG): a live scan flipping to 'done' before SSE 'end' must not trigger /api/replay-media or re-request images."""
+"""Regression guards (NH4 BUG): live-scan replay gating on normal end vs dropped-connection missed end."""
 import os
 import shutil
 import subprocess
@@ -212,7 +212,10 @@ function drain() {
 def test_live_scan_flipping_done_before_scan_end_never_fetches_replay_media():
     """Fails before fix: when /api/stream delivers phase='done' shortly before /api/scan/stream 'end' (scandone), maybeReplay/ensureReplayMedia fires /api/replay-media and re-requests images."""
     _run_node(_HARNESS + r"""
-// 1) Watch a live scan
+// 1) Watch a live scan with healthy /api/stream + /api/scan/stream (no disconnect)
+ctx.streamScan();
+const scanEs = FakeES.instances.find(x => x.url.includes('/api/scan/stream'));
+const mainEs = FakeES.instances.find(x => x.url.includes('/api/stream'));
 ctx.onSnapshot({ data: JSON.stringify({
   seq: 1, mode: 'report', status: 'scanning', done: false, scan_enabled: true,
   report: { phase: 'scanning', total: 20, likely: 20, possible: 0, pages: 0, direct_media: 20,
@@ -221,43 +224,156 @@ ctx.onSnapshot({ data: JSON.stringify({
   scan: { running: true, handle: 'janedoee', status: 'phase 2/2' },
   recent: [{ domain: 'a.example', url: 'https://a.example/img1.jpg', kind: 'image' }],
 }) });
+ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
 drain();
 imgReqs.length = 0;
 
-// 2) Scan ends or is cancelled: /api/stream flips to phase='done' BEFORE /api/scan/stream delivers 'end' (so body has NO 'scandone' yet!)
-ctx.onBatch({ data: JSON.stringify({
-  events: [],
-  state: {
-    seq: 2, mode: 'report', status: 'done', done: true,
-    report: { phase: 'done', total: 60, likely: 60, possible: 0, pages: 0, direct_media: 60,
-      handle: 'janedoee', domains: [{ domain: 'a.example', n: 60, s: 2 }], aliases: [] },
-    by_domain: { 'a.example': [{ url: 'https://a.example/img1.jpg', kind: 'image' }] },
-    scan: { running: false, handle: 'janedoee', status: 'done' },
-  },
-}) });
-ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
-// Also simulate an SSE reconnect snapshot arriving in the gap before 'end'
-ctx.onSnapshot({ data: JSON.stringify({
+// 2) Normal scan end/cancel race: /api/stream flips to phase='done' shortly BEFORE /api/scan/stream delivers 'end' (no disconnect)
+const doneState = {
   seq: 2, mode: 'report', status: 'done', done: true,
   report: { phase: 'done', total: 60, likely: 60, possible: 0, pages: 0, direct_media: 60,
     handle: 'janedoee', domains: [{ domain: 'a.example', n: 60, s: 2 }], aliases: [] },
   by_domain: { 'a.example': [{ url: 'https://a.example/img1.jpg', kind: 'image' }] },
   scan: { running: false, handle: 'janedoee', status: 'done' },
-}) });
+};
+ctx.onBatch({ data: JSON.stringify({ events: [], state: doneState }) });
+ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
+drain();
+
+// 3) Live stream delivers normal 'end' (scandone); even a later disconnect/reconnect after scandone must NOT replay
+scanEs.emit('end', { rc: 0, status: 'complete' });
+drain();
+mainEs.readyState = 0; mainEs.onerror();
+mainEs.readyState = 1; mainEs.onopen();
+ctx.onSnapshot({ data: JSON.stringify(doneState) });
+ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
 drain();
 
 setImmediate(() => {
   drain();
   if (replayFetches.length !== 0) {
-    console.error('live scan fetched /api/replay-media before scandone:', replayFetches);
+    console.error('live scan fetched /api/replay-media despite normal live end:', replayFetches);
     process.exit(1);
   }
   if (body.classList.contains('replaying') || vm.runInContext('REPLAY', ctx)) {
-    console.error('live scan entered REPLAY mode before scandone');
+    console.error('live scan entered REPLAY mode despite normal live end');
     process.exit(1);
   }
   if (imgReqs.length !== 0) {
     console.error('live scan re-requested images via replay:', imgReqs);
+    process.exit(1);
+  }
+});
+""")
+
+
+def test_dropped_connection_missing_scan_end_replays_once_without_refetching_seen():
+    """Fails before fix: if the connection drops mid-scan and the scan finishes before reconnect (no live scandone), replay never runs so panels stay incomplete until reload."""
+    _run_node(_HARNESS + r"""
+ctx.streamScan();
+const mainEs = FakeES.instances.find(x => x.url.includes('/api/stream'));
+const scanEs = FakeES.instances.find(x => x.url.includes('/api/scan/stream'));
+
+// 1) Watch live scan and receive img1 before connection drops
+ctx.onSnapshot({ data: JSON.stringify({
+  seq: 1, mode: 'report', status: 'scanning', done: false, scan_enabled: true,
+  report: { phase: 'scanning', total: 20, likely: 20, possible: 0, pages: 0, direct_media: 20,
+    handle: 'janedoee', domains: [{ domain: 'a.example', n: 20, s: 1 }], aliases: [] },
+  by_domain: { 'a.example': [{ url: 'https://a.example/img1.jpg', kind: 'image' }] },
+  scan: { running: true, handle: 'janedoee', status: 'crawling' },
+  recent: [],
+}) });
+ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
+ctx.pushWall({ domain: 'a.example', url: 'https://a.example/img1.jpg', kind: 'image' });
+drain();
+imgReqs.length = 0;
+
+// 2) Connection drops mid-scan (e.g. phone locked); scan ends on server while offline
+mainEs.readyState = 0;
+mainEs.onerror();
+
+// 3) Connection returns after scan finished (even if catch-up scan stream also delivers 'end')
+const doneSnap = {
+  seq: 25, mode: 'report', status: 'done', done: true,
+  report: { phase: 'done', total: 120, likely: 120, possible: 0, pages: 0, direct_media: 120,
+    handle: 'janedoee', domains: [{ domain: 'a.example', n: 60, s: 2 }, { domain: 'b.example', n: 60, s: 2 }], aliases: [] },
+  by_domain: { 'a.example': [{ url: 'https://a.example/img1.jpg', kind: 'image' }] },
+  scan: { running: false, handle: 'janedoee', status: 'complete' },
+};
+scanEs.emit('end', { rc: 0, status: 'complete' });
+mainEs.readyState = 1;
+mainEs.onopen();
+ctx.onSnapshot({ data: JSON.stringify(doneSnap) });
+ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
+drain();
+
+setImmediate(() => {
+  drain();
+  // A second reconnect snapshot/assets on the same scan must NOT refetch /api/replay-media
+  ctx.onSnapshot({ data: JSON.stringify(doneSnap) });
+  ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
+  drain();
+  setImmediate(() => {
+    drain();
+    if (replayFetches.length !== 1) {
+      console.error('expected exactly 1 /api/replay-media fetch after missed scan end, got:', replayFetches.length);
+      process.exit(1);
+    }
+    if (!body.classList.contains('replaying') || !vm.runInContext('REPLAY', ctx)) {
+      console.error('missed scan end did not enter REPLAY mode to fill missing panels');
+      process.exit(1);
+    }
+    if (imgReqs.some(u => u.includes('img1.jpg'))) {
+      console.error('replay re-requested img1.jpg that was already seen before disconnect:', imgReqs);
+      process.exit(1);
+    }
+    if (!imgReqs.some(u => u.includes('img2.jpg')) || !imgReqs.some(u => u.includes('img3.jpg'))) {
+      console.error('replay did not fetch unseen images missed while offline:', imgReqs);
+      process.exit(1);
+    }
+  });
+});
+""")
+
+
+def test_midscan_blip_reconnecting_while_still_scanning_does_not_replay():
+    """A brief disconnect that reconnects while the scan is still running must clear the drop flag and NOT replay on normal end."""
+    _run_node(_HARNESS + r"""
+ctx.streamScan();
+const mainEs = FakeES.instances.find(x => x.url.includes('/api/stream'));
+const scanState = {
+  seq: 1, mode: 'report', status: 'scanning', done: false, scan_enabled: true,
+  report: { phase: 'scanning', total: 20, likely: 20, possible: 0, pages: 0, direct_media: 20,
+    handle: 'janedoee', domains: [{ domain: 'a.example', n: 20, s: 1 }], aliases: [] },
+  by_domain: {}, scan: { running: true, handle: 'janedoee', status: 'crawling' }, recent: [],
+};
+ctx.onSnapshot({ data: JSON.stringify(scanState) });
+ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
+drain();
+
+// Drop, then reconnect while scan is STILL running
+mainEs.readyState = 0; mainEs.onerror();
+mainEs.readyState = 1; mainEs.onopen();
+ctx.onBatch({ data: JSON.stringify({ events: [], state: Object.assign({}, scanState, { seq: 2 }) }) });
+drain();
+
+// Now scan ends normally (phase='done' before scandone) -> must NOT replay
+ctx.onBatch({ data: JSON.stringify({
+  events: [],
+  state: {
+    seq: 3, mode: 'report', status: 'done', done: true,
+    report: { phase: 'done', total: 60, likely: 60, possible: 0, pages: 0, direct_media: 60,
+      handle: 'janedoee', domains: [{ domain: 'a.example', n: 60, s: 2 }], aliases: [] },
+    by_domain: {}, scan: { running: false, handle: 'janedoee', status: 'complete' },
+  },
+}) });
+ctx.onAssets({ data: JSON.stringify({ gallery: [], cse: [], grids: [], linkcards: [], gimages: [] }) });
+drain();
+
+setImmediate(() => {
+  drain();
+  if (replayFetches.length !== 0) {
+    console.error('brief mid-scan blip that recovered before end must not replay:', replayFetches);
     process.exit(1);
   }
 });
