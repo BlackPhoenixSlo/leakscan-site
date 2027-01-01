@@ -12,7 +12,10 @@ detection map (appDMCA #31), same URLs, same UA:
     VPS (datacenter)   plain urllib   45/375 domains blocked    6677/20343 leaks (33%)
     VPS (datacenter)   curl_cffi      24/375 domains blocked     110/20343 leaks (1%)
 
-A third of the corpus, recovered by changing nothing but the TLS handshake —
+Re-measured 2027-01-01 from the live VPS, 380 verified check URLs: 37 blocked with urllib,
+32 with curl_cffi; 103 vs 104 hits. The gap above has mostly closed.
+
+Then: a third of the corpus, recovered by changing nothing but the TLS handshake —
 picazor.com (2549 leaks), fapeza.com (1628), fapexy.com (1177), wildskirts.com
 (477), leakedmodels.com (263), fapello.com (225) among them. Cloudflare is
 fingerprinting the JA3, not reading the User-Agent header.
@@ -81,11 +84,22 @@ def http_get(url, timeout=15, extra_headers=None, max_bytes=DEFAULT_MAX_BYTES):
     """
     if _curl is not None:
         try:
-            r = _curl.get(url, impersonate=IMPERSONATE, timeout=timeout,
+            # stream=True: stop reading at max_bytes, or a page URL that turns out to be a
+            # video is pulled into memory whole by every worker.
+            with _curl.Session() as s:
+                r = s.get(url, impersonate=IMPERSONATE, timeout=timeout,
                           headers=extra_headers or None, allow_redirects=True,
-                          verify=False)
-            body = r.text or ""
-            return r.status_code, str(r.url or url), body[:max_bytes]
+                          verify=False, stream=True)
+                try:
+                    raw = bytearray()
+                    for chunk in r.iter_content():
+                        raw += chunk
+                        if len(raw) >= max_bytes:
+                            break
+                    return (r.status_code, str(r.url or url),
+                            bytes(raw[:max_bytes]).decode("utf-8", "replace"))
+                finally:
+                    r.close()
         except Exception:
             return 0, url, ""
 
