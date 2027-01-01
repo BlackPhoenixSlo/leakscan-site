@@ -5201,7 +5201,7 @@ a.gwrow{cursor:pointer}a.gwrow:hover{background:rgba(255,255,255,.03)}a.gwrow:ho
 <script>
 const D=document,$=id=>D.getElementById(id),ce=t=>D.createElement(t),fmt=n=>Math.round(n).toLocaleString('en-US'),nw=s=>(s||'').replace(/^www\./,''),_BL='target=_blank rel="noopener nofollow"';
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-const _hu=u=>/^https?:\/\//i.test(u=String(u||'').trim())?u:'',_ha=u=>(u=_hu(u))?` href="${esc(u)}" ${_BL}`:'';
+const _hu=u=>/^(https?:|\/)/i.test(u=String(u||'').trim())?u:'',_ha=u=>(u=_hu(u))?` href="${esc(u)}" ${_BL}`:'';
 let JOB=(location.pathname.match(/^\/s\/([A-Za-z0-9_-]{6,24})/)||[])[1]||'';
 function api(path,params){const p=new URLSearchParams(params||{});if(JOB)p.set('job',JOB);const qs=p.toString();return path+(qs?('?'+qs):'');}
 let DM={},PREFIX='',featInit=false,PHASE='',REPLAY=false,domCount={},repPages=0,_byDom={},_doms=[],_lastRep=null,_lastAssets=null,_assetsReady=false,_assetSig='',_donePolls=0,_wasScan=false,_esDrop=false,_pollId=0,_cardAutoSaved='',_cardPopped=false,_sGen=0,_lastSeq=-1,es=null;

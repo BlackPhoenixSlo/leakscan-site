@@ -148,6 +148,8 @@ const mp = api.gMasonryPanel('janedoee', [
 ], 'janedoee');
 assertSafeHtml('gMasonryPanel', mp);
 if (!mp.includes('href="https://site01.example/janedoee/1.jpg"')) throw new Error('gMasonryPanel broke valid https');
+const own = api.gMasonryPanel('janedoee', [{ host: 'site01.example', page: '', src: '/asset?p=c.jpg' }], 'janedoee');
+if (!own.includes('href="/asset?p=c.jpg"')) throw new Error('gMasonryPanel lost the link to our own image');
 
 // 3. gWebPanel (including favFor initial char '<')
 const wp = api.gWebPanel('janedoee', [
@@ -322,3 +324,38 @@ def test_b09_hostile_domain_and_url_in_real_browser(tmp_path):
         except Exception:
             proc.kill()
             proc.wait()
+
+
+def _render_report(extra):
+    sys.path.insert(0, str(ULTRA))
+    try:
+        import make_report as R
+    finally:
+        sys.path.remove(str(ULTRA))
+    dom = {HOSTILE_DOM: [HOSTILE_ATTR_URL], "js.example": [JS_URL], "up.example": [JS_UPPER_URL],
+           "data.example": [DATA_URL], "site01.example": [SAFE_URL, *extra]}
+    k = dict(brand="b", name="</script><script>window.__xss=1</script>", aliases=[], shots=[], likely_dom=dom,
+             top=[(d, u) for d, u in dom.items()], top_max=1, quote=250, monthly=200, n_likely=6,
+             n_domains=5, n_media=1, contacts={}, stamp="", n_scanned=1, ig="", tg="",
+             gallery=[{"img": "data:image/png;base64,AA==", "domain": "site01.example", "link": SAFE_URL, "data": True}],
+             cse={"images": ['x" onerror="window.__xss=1'], "sites": [{"domain": HOSTILE_DOM, "url": JS_URL}],
+                  "top_leaks": [DATA_URL, SAFE_URL], "total": 1})
+    return R.render(**k)
+
+
+def test_b09_report_html_refuses_hostile_urls_and_keeps_good_ones():
+    """Fails without the make_report.py half: '</script>' in a URL ended the inline script, javascript:/data: links were clickable."""
+    good = "https://site01.example/a(b)?x=1&y=%20z&copy=2#f"
+    hostile = "https://site01.example/</script><script>window.__xss=1</script>"
+    page = _render_report([good, hostile])
+    assert page.count("</script>") == 1
+    assert not re.search(r'href="\s*(?:javascript|data|vbscript):', page, re.I)
+    assert "<img src=x" not in page and '" onerror="window' not in page and '" onmouseover="' not in page
+    assert 'href="https://site01.example/a(b)?x=1&amp;y=%20z&amp;copy=2#f"' in page
+    links = json.loads(re.search(r"const LINKS=(\[.*?\]), F=", page).group(1))
+    assert good in links and hostile in links
+
+
+def test_b09_pdf_step_does_not_rebuild_domains_as_html():
+    src = (ULTRA / "report_to_pdf.py").read_text(encoding="utf-8")
+    assert "r.dom +" not in src and ".textContent = rows[i].dom" in src
