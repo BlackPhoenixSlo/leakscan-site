@@ -18,16 +18,18 @@ search-echo verdict (leak_evidence.classify) stays the only thing with drop auth
 Reuses leak_crawler.fetch (real UA, gzip, throttle, retry) and leak_evidence.url_shape.
 """
 import argparse
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 from collections import Counter
+from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
-from bs4 import BeautifulSoup
-
 # Reuse the existing pipeline plumbing so this reads like the rest of the repo.
+import leak_crawler
 from leak_crawler import fetch, MEDIA_NOISE          # (status, final_url, html) + logo/avatar regex
 from netloc import newest_path
 from leak_evidence import url_shape, handle_variants, norm, _NAV
@@ -97,17 +99,96 @@ _ALT_STOP = {'', 'logo', 'search', 'home', 'menu', 'premium', 'go premium', 'log
              'play onlyfans videos', 'categories', 'models', 'tags', 'channels'}
 
 
+class _AnchorExtractor(HTMLParser):
+    """Stdlib HTML anchor extractor: captures each <a href=...> with its attrs,
+    stripped inner text, and first descendant <img> attrs (no bs4/lxml dep)."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.anchors = []
+        self._stack = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        ad = {k.lower(): (v or "") for k, v in attrs if k}
+        if t == "a":
+            rec = {"attrs": ad, "text": [], "img": None} if "href" in ad else None
+            self._stack.append(rec)
+            if rec is not None:
+                self.anchors.append(rec)
+        elif t == "img" and self._stack:
+            for rec in reversed(self._stack):
+                if rec is not None and rec["img"] is None:
+                    rec["img"] = ad
+                    break
+
+    def handle_startendtag(self, tag, attrs):
+        t = tag.lower()
+        if t == "img":
+            self.handle_starttag(tag, attrs)
+        elif t == "a":
+            ad = {k.lower(): (v or "") for k, v in attrs if k}
+            if "href" in ad:
+                self.anchors.append({"attrs": ad, "text": [], "img": None})
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "a" and self._stack:
+            self._stack.pop()
+
+    def handle_data(self, data):
+        if self._stack and data:
+            for rec in self._stack:
+                if rec is not None:
+                    rec["text"].append(data)
+
+
+def _anchor_text(a):
+    return " ".join(" ".join(a["text"]).split())
+
+
 def _title_of(a):
     """Best title for an anchor: its title attr, its text, or a child img's alt/title."""
-    for cand in (a.get('title'), a.get_text(' ', strip=True)):
+    for cand in (a["attrs"].get("title"), _anchor_text(a)):
         if cand and cand.strip():
             return cand.strip()
-    img = a.find('img')
+    img = a["img"]
     if img:
-        for cand in (img.get('alt'), img.get('title'), img.get('data-title')):
+        for cand in (img.get("alt"), img.get("title"), img.get("data-title")):
             if cand and cand.strip():
                 return cand.strip()
-    return ''
+    return ""
+
+
+def _is_private_url(url):
+    """SSRF guard: refuse non-http(s), localhost, and private/loopback/link-local targets."""
+    try:
+        p = urlparse(url or "")
+    except ValueError:
+        return True
+    if p.scheme.lower() not in ("http", "https"):
+        return True
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith((".localhost", ".local")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        # Loopback stub harness blocks DNS and routes http.client directly via ULTRA_STUB_PORT
+        return not (os.environ.get("ULTRA_STUB_PORT") or os.environ.get("ULTRA_EXAMPLE_STUB_PORT"))
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return True
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return True
+    return False
 
 
 def _is_ad_or_chrome(alt, src):
@@ -125,7 +206,13 @@ def extract_tiles(base_url, html):
       B. thumbnail tiles — <a> wrapping an <img> with a real alt (nudogram /models/<slug>/ grids)
       C. sluggy tiles — a title-shaped last path segment (last-ditch)
     B and C only fire if A found nothing, so the working HTTP cases are unchanged."""
-    soup = BeautifulSoup(html, 'lxml')
+    parser = _AnchorExtractor()
+    try:
+        parser.feed(html or "")
+        parser.close()
+    except Exception:
+        pass
+    anchors = parser.anchors
     host = urlparse(base_url).netloc
     reg = '.'.join(host.split('.')[-2:]) if host else ''
     tiles, seen = [], {}
@@ -158,25 +245,26 @@ def extract_tiles(base_url, html):
         seen[key] = rec
         tiles.append(rec)
 
-    anchors = soup.find_all('a', href=True)
     for a in anchors:                                      # A. route tiles
-        if _DETAIL_ROUTE.search(a['href']):
-            add(a['href'], _title_of(a))
+        href = a["attrs"]["href"]
+        if _DETAIL_ROUTE.search(href):
+            add(href, _title_of(a))
     if not tiles:                                          # B. thumbnail (model-slug) tiles
         for a in anchors:
-            img = a.find('img')
+            img = a["img"]
             if not img:
                 continue
-            alt = (img.get('alt') or img.get('title') or a.get('title')
-                   or a.get_text(' ', strip=True) or '').strip()
+            alt = (img.get('alt') or img.get('title') or a["attrs"].get('title')
+                   or _anchor_text(a) or '').strip()
             if _is_ad_or_chrome(alt, img.get('src') or img.get('data-src')):
                 continue
-            add(a['href'], alt)
+            add(a["attrs"]["href"], alt)
     if not tiles:                                          # C. sluggy last-segment tiles
         for a in anchors:
-            segs = [s for s in urlparse(a['href']).path.split('/') if s]
-            if segs and _SLUGGY.match(segs[-1]) and not _NAV.search(a['href']):
-                add(a['href'], _title_of(a))
+            href = a["attrs"]["href"]
+            segs = [s for s in urlparse(href).path.split('/') if s]
+            if segs and _SLUGGY.match(segs[-1]) and not _NAV.search(href):
+                add(href, _title_of(a))
     return tiles
 
 
@@ -216,13 +304,21 @@ def render_html_batch(urls, timeout=30, wait_ms=3500, log=lambda *a: None):
 
 
 def probe(url, strong, names, timeout, html_override=None):
+    shape = url_shape(url)
     if html_override is not None:                          # rendered HTML supplied by caller
         status, final_url, html = (200 if html_override else 0), url, html_override
+    elif _is_private_url(url):
+        return {'url': url, 'final_url': url, 'status': 0, 'shape': shape,
+                'html_bytes': 0, 'rendered': False, 'tiles': [], 'counts': {},
+                'verdict': 'FETCH-FAIL (blocked-private)'}
     else:
-        status, final_url, html = fetch(url, timeout=timeout)
-        if status in (403, 503, 0):                        # bot-filtered — retry with alt headers
-            status, final_url, html = fetch(url, timeout=timeout, hdrs=_ALT_HDRS)
-    shape = url_shape(url)
+        status, final_url, html = fetch(url, timeout=timeout, retries=1)
+        if status in (403, 503, 0):                        # bot-filtered — retry once with alt headers
+            status, final_url, html = fetch(url, timeout=timeout, retries=0, hdrs=_ALT_HDRS)
+        if final_url and _is_private_url(final_url):
+            return {'url': url, 'final_url': final_url, 'status': 0, 'shape': shape,
+                    'html_bytes': 0, 'rendered': False, 'tiles': [], 'counts': {},
+                    'verdict': 'FETCH-FAIL (blocked-private)'}
     rec = {'url': url, 'final_url': final_url, 'status': status, 'shape': shape,
            'html_bytes': len(html or ''), 'rendered': html_override is not None,
            'tiles': [], 'counts': {}, 'verdict': ''}
@@ -298,15 +394,19 @@ def print_report(records, strong, names, show):
 
 
 # ----------------------------------------------------------------------------- cli
-def load_tokens(campaign, tokens_arg):
+def load_tokens(campaign, tokens_arg, prefix=None):
     toks = []
-    if campaign:
-        # newest of root (mid-run_az fresh artifact) vs campaigns/ (tidied prior run)
-        f = newest_path(f'campaigns/{campaign}/{campaign}-aliases.txt', f'{campaign}-aliases.txt')
+    if campaign or prefix:
+        cands = []
+        if prefix:
+            cands.append(f'{prefix}-aliases.txt')
+        if campaign:
+            cands.extend((f'campaigns/{campaign}/{campaign}-aliases.txt', f'{campaign}-aliases.txt'))
+        f = newest_path(*cands)
         if f:
             toks += [l.strip() for l in open(f) if l.strip()]
         else:
-            print(f"[warn] no alias file for {campaign} (tried campaigns/ and repo root)", file=sys.stderr)
+            print(f"[warn] no alias file for {prefix or campaign} (tried campaigns/ and repo root)", file=sys.stderr)
     if tokens_arg:
         toks += [t.strip() for t in tokens_arg.split(',') if t.strip()]
     return toks
@@ -316,13 +416,16 @@ def main():
     ap = argparse.ArgumentParser(description="Live-confirm per-tile padding on leak-site result pages.")
     ap.add_argument('urls', nargs='*', help="page URLs to probe")
     ap.add_argument('--campaign', help="load campaigns/<name>/<name>-aliases.txt for the target tokens")
+    ap.add_argument('--prefix', default=None, help="optional path prefix (e.g. webscans/webscan_<sha>)")
     ap.add_argument('--tokens', help="extra comma-separated handle tokens")
     ap.add_argument('--name', default='', help='display name, e.g. "Creator Jay" (adds name tokens)')
     ap.add_argument('--urls-file', help="read one URL per line (e.g. <prefix>.search.links.txt)")
     ap.add_argument('--out', help="write the full JSON log here")
     ap.add_argument('--show', type=int, default=12, help="max tiles to print per class")
     ap.add_argument('--timeout', type=int, default=15)
+    ap.add_argument('--politeness', type=float, default=0.4)
     a = ap.parse_args()
+    leak_crawler.MIN_INTERVAL = max(0.0, a.politeness)
 
     urls = list(a.urls)
     if a.urls_file and os.path.exists(a.urls_file):
@@ -331,7 +434,7 @@ def main():
     if not urls:
         ap.error("no URLs given (positional or --urls-file)")
 
-    tokens = load_tokens(a.campaign, a.tokens)
+    tokens = load_tokens(a.campaign, a.tokens, prefix=a.prefix)
     if not tokens and not a.name:
         ap.error("no target tokens — pass --campaign, --tokens, or --name")
     strong, names = build_target(tokens, a.name)

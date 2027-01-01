@@ -27,16 +27,16 @@ from clean_crawl import bad as cc_bad, host_reg as cc_host_reg, load_block
 from recovery_demo import _is_chrome
 from leak_evidence import url_shape
 from netloc import registrable_domain, newest_path
-from slug_probe import build_target, load_tokens
+from slug_probe import build_target, load_tokens, _is_private_url
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def discovered_urls_by_domain(campaign, strong, names):
+def discovered_urls_by_domain(campaign, strong, names, prefix=None):
     """{registrable_domain: [profile URLs]} from the discovery artifacts (same harvest as the seed)."""
     cdir = os.path.join(HERE, "campaigns", campaign)
     out = {}
-    for u in ds._iter_source_urls(cdir, campaign):
+    for u in ds._iter_source_urls(cdir, campaign, prefix=prefix):
         if url_shape(u) != "profile" or not ds._slug_from_url(u, strong, names):
             continue
         out.setdefault(registrable_domain(u), [])
@@ -47,8 +47,12 @@ def discovered_urls_by_domain(campaign, strong, names):
 
 def fetch_media(url, blocked, timeout=10):
     """Fetch one profile URL, return its content media (trap/theme/block/chrome filtered)."""
+    if _is_private_url(url):
+        return "BLOCKED-PRIVATE", []
     try:
         st, fu, html = lc.fetch(url, timeout)
+        if fu and _is_private_url(fu):
+            return "BLOCKED-PRIVATE", []
         if st != 200:
             return st, []
         _, media = lc.extract_urls(url, html)
@@ -62,6 +66,7 @@ def fetch_media(url, blocked, timeout=10):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--campaign", required=True)
+    ap.add_argument("--prefix", default=None, help="optional path prefix, e.g. webscans/webscan_<sha>")
     ap.add_argument("--keep-file", default=None,
                     help="per-campaign recovery_keep.txt additions (the GLOBAL recovery_hosts.txt "
                          "clean-host allowlist is always loaded too)")
@@ -71,18 +76,23 @@ def main():
     ap.add_argument("--per-domain", type=int, default=6, help="max profile URLs to fetch per domain")
     ap.add_argument("--block-file", default=os.path.join(HERE, "fake_aggregators.txt"))
     ap.add_argument("--timeout", type=int, default=10)
+    ap.add_argument("--politeness", type=float, default=0.4)
     a = ap.parse_args()
+    lc.MIN_INTERVAL = max(0.0, a.politeness)
 
     pre = a.campaign
     cdir = os.path.join(HERE, "campaigns", pre)
-    crawl_f = a.crawl or newest_path(os.path.join(cdir, f"{pre}.crawl.json"), f"{pre}.crawl.json")
+    crawl_cands = [os.path.join(cdir, f"{pre}.crawl.json"), f"{pre}.crawl.json"]
+    if a.prefix:
+        crawl_cands.insert(0, f"{a.prefix}.crawl.json")
+    crawl_f = a.crawl or newest_path(*crawl_cands)
     data = json.load(open(crawl_f, encoding="utf-8"))
-    tokens = load_tokens(pre, a.tokens)
+    tokens = load_tokens(pre, a.tokens, prefix=a.prefix)
     strong, names = build_target(tokens, a.name)
     keep = load_block(os.path.join(HERE, "recovery_hosts.txt"), "") | load_block(a.keep_file or "", "")
     blocked = load_block(a.block_file, "")
 
-    by_dom = discovered_urls_by_domain(pre, strong, names)
+    by_dom = discovered_urls_by_domain(pre, strong, names, prefix=a.prefix)
     have = {r.get("domain", "") for r in data if isinstance(r, dict) and (r.get("media") or [])}
     # class-3 targets: keep-file domains that the crawl collected 0 media from
     targets = {d: by_dom[d][: a.per_domain] for d in by_dom

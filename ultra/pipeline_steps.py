@@ -100,7 +100,7 @@ def _out(c, name):
       campaign, so the output isn't orphaned at the root with no mover to tidy it.
     The distinguishing signal is `--only` (partial), NOT whether campaigns/<base>/ happens to
     exist — a run_az.sh RE-run of an existing model is still a full run and must write to root."""
-    if c.get("only") and os.path.isdir(_p(c, _camp_dir(c))):
+    if c.get("only") and os.path.isdir(_p(c, _camp_dir(c))) and not os.path.dirname(name):
         return os.path.join(_camp_dir(c), name)
     return name
 
@@ -212,6 +212,7 @@ STEPS = [
               "cache, so the crawl VISITS real profile pages its own echo-page discovery can't "
               "reach (fapello.com/creator-jay-58) and the Q1 sibling probe fills the family.",
          cmd=lambda c: ([PY, "discovery_seed.py", "--campaign", os.path.basename(c["prefix"]),
+                         "--prefix", c["prefix"],
                          "--name", c["name"], "--tokens", c["strong"],
                          "--out", _out(c, f"{c['prefix']}.seed_slugs.json")]
                         # web isolates the slug cache per scan (mirrors the crawl step) so a public
@@ -286,6 +287,7 @@ STEPS = [
               "recovery_keep.txt, vision-vetted via recovery_demo.py); merge into crawl.json so "
               "clean/gallery/report pick them up. No recovery_hosts.txt at all -> skipped.",
          cmd=lambda c: ([PY, "seed_url_crawl.py", "--campaign", os.path.basename(c["prefix"]),
+                         "--prefix", c["prefix"],
                          "--name", c["name"], "--tokens", c["strong"],
                          "--crawl", f"{c['prefix']}.crawl.json"]
                         + (["--keep-file", _keep_file(c)] if _keep_file(c) else [])
@@ -311,7 +313,9 @@ STEPS = [
               "echoes AND crawl found 0 handle-carrying files. Non-destructive artifact; feeds "
               "export_dmca --triage so echo-only domains (xxbrits) never reach the DMCA form.",
          cmd=lambda c: ([PY, "slug_triage.py", "--campaign", os.path.basename(c["prefix"]),
-                         "--name", c["name"], "--render", "off"]
+                         "--prefix", c["prefix"], "--scan", f"{c['prefix']}-scan.json",
+                         "--name", c["name"], "--render", "off",
+                         "--politeness", "0.4", "--workers", "8", "--timeout", "8"]
                         if os.path.exists(_p(c, "slug_triage.py"))
                         and os.path.exists(_p(c, f"{c['prefix']}-scan.json")) else None),
          optional=True),
