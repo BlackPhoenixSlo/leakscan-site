@@ -2094,7 +2094,7 @@ class LiveSession:
         self.hub = Hub()
         self.scan = ScanJob()
         self.readonly = readonly            # lazily rebuilt from disk (a done link) — no live scan
-        self.auto = True                    # False on LANDING under legacy --mode replay/watch/auto
+        self.auto = True                    # False = the caller feeds the hub itself (tests)
         self.created = time.time()
         self.last_used = self.created
         self.viewers = 0
@@ -2112,7 +2112,7 @@ class LiveSession:
                                  slim=slim, for_batch=for_batch, include_cmd=include_cmd)
 
     def ensure_producer(self):
-        if not self.auto:                   # a legacy replay/watch producer owns this hub instead
+        if not self.auto:
             return
         with self._prod_lock:
             if self._producer and self._producer.is_alive():
