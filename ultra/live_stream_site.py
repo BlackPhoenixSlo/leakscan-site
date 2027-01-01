@@ -3485,7 +3485,7 @@ _JS_MANGLE_SYMS = (
     "WALL_DRIP", "CSE_DRIP", "SS_PER", "SS_MIN", "MILES", "G_LOGO",
     "_IC_SIG", "_IC_WIFI", "_IC_BATT", "_IC_MAG", "_IC_MIC", "_IC_LENS", "_IC_BELL",
     "_byDom", "_doms", "_domSig", "_odoA", "_wasScan", "_pollId", "_pollTick", "_stopPoll", "_armPoll", "_maybeStopPoll",
-    "_scanTimers", "_scanT", "_wireCancel", "_sGen", "_lastSeq", "_wallIn", "_scanAC",
+    "_scanTimers", "_scanT", "_wireCancel", "_sGen", "_lastSeq", "_wallIn", "_scanAC", "_flushLog", "_trimLog", "_logN", "LOG_CAP", "_ssHC",
     "_frOn", "_frRaf", "_schedCommit", "_flushFrame", "_flushNow", "_flushParts", "_flushScan", "_scanDirty", "_flushExp", "_flushFeed", "_flushWall", "_flushShots", "_tx", "_stW",
     "_pSt", "_pFeed", "_pWall", "_pShot", "_pAst", "_pEnd", "_pLog", "_pLogR", "_pScM", "_wSS", "_wGD", "_pPulse", "_pMile", "_pTst", "_pExp",
     "_barMap", "_grpMap", "_topMap", "_barsSig", "_grpSig", "_topSig", "_galsoSig", "_megaSig", "_progSig", "_wallCnt",
@@ -5538,23 +5538,7 @@ let _pEnd=null,_pLogR=null,_pScM=null,_pMile=null;const _pLog=[],_pFeed=[];
 function _scanDirty(){return Boolean(_pEnd||_pLog.length||_pFeed.length||_pLogR!==null||_pScM||_pMile);}
 function _flushScan(post){
   if(!post){
-    if(_pLogR!==null||_pLog.length){
-      const log=$('scanlog');
-      if(log){
-        if(_pLogR!==null){
-          if(typeof D.createTextNode==='function'){log.textContent='';if(_pLogR)log.appendChild(D.createTextNode(_pLogR));}
-          else log.textContent=_pLogR;
-          _pLogR=null;
-        }
-        if(_pLog.length){
-          const chunk=_pLog.join('\n')+'\n';_pLog.length=0;
-          const fc=log.firstChild;
-          if(fc&&fc.nodeType===3&&typeof fc.appendData==='function')fc.appendData(chunk);
-          else if(typeof D.createTextNode==='function')log.appendChild(D.createTextNode(chunk));
-          else log.textContent+=chunk;
-        }
-      }else{_pLogR=null;_pLog.length=0;}
-    }
+    if(_pLogR!==null||_pLog.length)_flushLog();
     if(_pScM){
       const sc=_pScM;_pScM=null;
       if(sc.status!=null){_tx($('scanpill'),sc.status);_tx($('scanpill2'),sc.status);}
@@ -5663,8 +5647,11 @@ function applyAssets(a){
   _wSS=true;_wGD=true;_schedCommit();
 }
 
-const _ssPool=[],_ssSeen=new Set(),SS_PER=12,SS_MIN=5,SS_MAXPANELS=18;
-function feedSiteShot(t){if(t&&t.src&&!_ssSeen.has(t.src)){_ssSeen.add(t.src);_ssPool.push(t);}}
+const _ssPool=[],_ssSeen=new Set(),_ssHC={},SS_PER=12,SS_MIN=5,SS_MAXPANELS=18;
+const PREF=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','nudogram.com','leakgallery.com','thefappening.plus','fapeza.com','fapexy.com'];
+const prefIx=h=>{const p=nw(h).split('.');return PREF.indexOf(p.length>=2?p.slice(-2).join('.'):h);};
+// _ssHC counts every image: the panels are ordered by it, not by the capped pool
+function feedSiteShot(t){if(!t||!t.src||_ssSeen.has(t.src))return;const h=nw(t.host)||'?';if((_ssHC[h]=(_ssHC[h]||0)+1)>SS_PER||_ssPool.length>=720&&prefIx(h)<0)return;_ssSeen.add(t.src);_ssPool.push(t);}
 let _ssTimer=null,_ssChunkTimer=null;
 function scheduleSiteShot(){if(!_ssTimer)_ssTimer=setTimeout(()=>{_ssTimer=null;_wSS=true;_schedCommit();},1200);}
 function fillPanel(lead,pool){
@@ -5718,10 +5705,8 @@ function renderSiteShotGrids(){
   const handle=(_lastRep&&_lastRep.handle)||'';
   if(_ssPool.length<SS_PER){if(strip.querySelector('.gspanel')&&strip.hidden)strip.hidden=false;return;}
   const bh={};_ssPool.forEach(t=>{const h=nw(t.host);if(h)(bh[h]=bh[h]||[]).push(t);});
-  const PREF=['fapelloleaks.com','nudostar.tv','leakedmodels.com','fapello.com','nudogram.com','leakgallery.com','thefappening.plus','fapeza.com','fapexy.com'];
-  const ix=h=>{const p=nw(h).split('.');return PREF.indexOf(p.length>=2?p.slice(-2).join('.'):h);};
   const ok=h=>bh[h].length>=SS_MIN&&!strip.querySelector('.gspanel[data-host="'+CSS.escape(h)+'"]');
-  const ks=Object.keys(bh),pref=ks.filter(h=>ix(h)>=0&&ok(h)).sort((a,b)=>ix(a)-ix(b)),rest=ks.filter(h=>ix(h)<0&&ok(h)).sort((a,b)=>bh[b].length-bh[a].length);
+  const ks=Object.keys(bh),pref=ks.filter(h=>prefIx(h)>=0&&ok(h)).sort((a,b)=>prefIx(a)-prefIx(b)),rest=ks.filter(h=>prefIx(h)<0&&ok(h)).sort((a,b)=>_ssHC[b]-_ssHC[a]);
   const room=Math.max(0,SS_MAXPANELS-strip.querySelectorAll('.gspanel:not(.cseshot)').length);
   const order=rest.slice(0,Math.max(0,room-pref.length)).concat(pref);
   if(order.length){
@@ -6010,10 +5995,12 @@ function _flushWall(list){
     if(it.img){feedSiteShot({src:it.u||it.im.dataset.full||it.im.getAttribute('src')||'',host:it.ev.domain||'',page:it.ev.url||''});scheduleSiteShot();}
   }
 }
+// Google image keys stay: every assets update offers those images again
+function _wallMark(k){wallSeen.add(k);if(wallSeen.size>4000)for(const x of wallSeen)if(!x.startsWith('cse:')){wallSeen.delete(x);break;}}
 function pushWall(ev){
   if((PHASE!=='scanning'&&!REPLAY)||!ev)return;
   if(!ev.imgsrc&&(!ev.url||ev.kind==='page'||ev.kind==='video'))return;
-  const k=ev.imgsrc?'cse:'+ev.imgsrc:wallKey(ev.url);if(wallSeen.has(k))return;wallSeen.add(k);
+  const k=ev.imgsrc?'cse:'+ev.imgsrc:wallKey(ev.url);if(wallSeen.has(k))return;_wallMark(k);
   if(ev.imgsrc)_wallQ.unshift(ev);else _wallQ.push(ev);
   if(_wallQ.length>2000)_wallQ.length=2000;
   pumpWall();
@@ -6024,7 +6011,11 @@ function buildWallTile(ev,im){
   t.insertAdjacentHTML('beforeend',`<div class=stamp>${ev.imgsrc?'CSE':'LEAK'}</div><div class=rv>🔒</div><div class=cap><span>${hostLink(ev.domain,ev.url)||(ev.domain||'')}</span></div>`);
   t.onclick=()=>{const on=t.classList.toggle('show');if(on)_revealEl(im);};return t;
 }
-function addWallImg(ev,im,u){_pWall.push({ev,im,u:u||im.dataset.full||im.getAttribute('src')||'',img:true});_schedCommit();}
+function addWallImg(ev,im,u){
+  _pWall.push({ev,im,u:u||(im.dataset&&im.dataset.full)||(im.getAttribute&&im.getAttribute('src'))||im.src||'',img:true});
+  if(_pWall.length>60){const o=_pWall.shift();if(o&&o.img)feedSiteShot({src:o.u||'',host:o.ev.domain||'',page:o.ev.url||''});}
+  _schedCommit();
+}
 function replayWants(ev){
   if(_replayDone.length<REPLAY_MEDIA_CAP)return true;
   const p=[...$('siteshotgrids').querySelectorAll('.gspanel:not(.cseshot)')],h=nw(ev.domain);
@@ -6036,7 +6027,7 @@ function _topReplay(arm){
     const nx=_replayRest.shift();
     if(nx&&replayWants(nx)){
       const k=nx.imgsrc?'cse:'+nx.imgsrc:wallKey(nx.url);
-      if(!wallSeen.has(k)){wallSeen.add(k);_wallQ.push(nx);if(arm)pumpWall();return;}
+      if(!wallSeen.has(k)){_wallMark(k);_wallQ.push(nx);if(arm)pumpWall();return;}
     }
   }
 }
@@ -6055,7 +6046,7 @@ function pumpWall(){
     }else if(PHASE!=='scanning'&&!replayWants(ev)){
       const d=_replayDone[_replayNext++%_replayDone.length],el=ce('img'),c=_imgC.get(d.u);
       el.decoding='async';el.dataset.full=d.u;el.src=_isRev()?_fullSrc(d.u):((c&&c.b)||d.u);
-      _pWall.push({ev:d.ev,im:el,u:d.u,img:false});_schedCommit();
+      _pWall.push({ev:d.ev,im:el,u:d.u,img:false});if(_pWall.length>60)_pWall.shift();_schedCommit();
     }else{
       const u=`/media?u=${encodeURIComponent(ev.url)}&w=360`,g=_sGen;
       const onFail=()=>{if(_sGen!==g)return;wallSeen.delete(wallKey(ev.url));if(PHASE!=='scanning'&&_replayRest.length){
@@ -6065,7 +6056,7 @@ function pumpWall(){
         const el=ce('img');el.decoding='async';el.dataset.full=u;el.src=_isRev()?_fullSrc(u):src;
         addWallImg(ev,el,u);if(PHASE!=='scanning')_topReplay(1);}};
       if(!_isRev()&&_hasCv())_bmpBlur(u).then(onOk,onFail);
-      else{const im=new Image();im.decoding='async';im.onload=()=>onOk(u);im.onerror=onFail;im.src=u;_wallIn=_wallIn.filter(x=>!x.complete);_wallIn.push(im);}
+      else{const im=new Image();im.decoding='async';im.onload=()=>{im.onload=im.onerror=null;onOk(u);};im.onerror=()=>{im.onload=im.onerror=null;onFail();};im.src=u;_wallIn=_wallIn.filter(x=>!x.complete);_wallIn.push(im);}
     }
     if(PHASE!=='scanning')_topReplay(0);
     if(PHASE!=='scanning'||_wallQ.length>40)delay=Math.min(delay,45);
@@ -6401,6 +6392,41 @@ function renderCmd(scan){if(!scan||!scan.cmd)return;const pre=$('scancmdpre');
 $('cmdcopy').onclick=()=>{const t=$('scancmdpre').textContent;if(!t)return;
   navigator.clipboard.writeText(t).then(()=>toast('Command copied — paste it to reproduce the run'))
     .catch(()=>toast('Select the command to copy'));};
+const LOG_CAP=800;let _logN=0;
+// a reader who scrolled back keeps the text in place: trim once they are at the newest line again, or when lines were skipped (all)
+function _trimLog(log,all){
+  if(_logN<=LOG_CAP||!all&&log.scrollTop<-4&&_logN<8000)return;
+  const fc=log.firstChild,useFc=fc&&fc.nodeType===3,s=useFc?fc.data:(log.textContent||'');
+  let drop=_logN-LOG_CAP,i=0;
+  while(drop>0&&i>=0){i=s.indexOf('\n',i);if(i<0)break;i++;drop--;}
+  if(i>0){
+    if(useFc){if(typeof fc.deleteData==='function')fc.deleteData(0,i);else fc.data=s.slice(i);}
+    else log.textContent=s.slice(i);
+    _logN=LOG_CAP;
+  }
+}
+function _flushLog(){
+  const log=$('scanlog');
+  if(!log){_pLogR=null;_pLog.length=0;return;}
+  if(_pLogR!==null){
+    let ls=_pLogR.split('\n');if(ls.length&&!ls[ls.length-1])ls.pop();
+    if(ls.length>LOG_CAP)ls=ls.slice(-LOG_CAP);
+    const txt=ls.length?ls.join('\n')+'\n':'';
+    if(typeof D.createTextNode==='function'){log.textContent='';if(txt)log.appendChild(D.createTextNode(txt));}
+    else log.textContent=txt;
+    _logN=ls.length;_pLogR=null;
+  }
+  if(_pLog.length){
+    if(_pLog.length>LOG_CAP)_pLog.splice(0,_pLog.length-LOG_CAP);
+    const chunk=_pLog.join('\n')+'\n';_pLog.length=0;
+    let add=0;for(let k=chunk.indexOf('\n');k>=0;k=chunk.indexOf('\n',k+1))add++;
+    const fc=log.firstChild;
+    if(fc&&fc.nodeType===3){if(typeof fc.appendData==='function')fc.appendData(chunk);else fc.data+=chunk;}
+    else if(typeof D.createTextNode==='function')log.appendChild(D.createTextNode(chunk));
+    else log.textContent+=chunk;
+    _logN+=add;_trimLog(log,add>=LOG_CAP);
+  }
+}
 function _wireCancel(){const cx=$('scancancel');if(cx){cx.textContent='■ Cancel';cx.disabled=false;cx.onclick=()=>{cx.textContent='stopping…';fetch(api('/api/scan/cancel'),{method:'POST'});};}}
 _wireCancel();
 function openScan(){document.body.classList.add('scanopen');$('scanpanel').scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>$('scanhandle').focus(),250)}
@@ -6427,7 +6453,7 @@ function resetReportTiles(){
   const ch=$('chips');if(ch){ch.innerHTML='';if(ch.dataset)ch.dataset.k='';}
   const ml=$('megalist');if(ml){ml.innerHTML='';ml._html='';}
   ['gsearchsec','galsosec','megasec'].forEach(id=>{const e=$(id);if(e)e.hidden=true;});
-  $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();
+  $('siteshotgrids').innerHTML='';$('siteshotgrids').hidden=true;_ssPool.length=0;_ssSeen.clear();for(const k in _ssHC)delete _ssHC[k];_logN=0;
   $('herofaces').innerHTML='';_heroSeen.clear();
   $('shotpill').textContent='0 captured';$('exportbox').value='';$('exportpill').textContent='0 links';$('wallcount').textContent='0 shown';$('mailmsg').textContent='';
   _wireCancel();
@@ -6438,7 +6464,7 @@ function streamScan(){
   if(streamScan._es){try{streamScan._es.close()}catch(e){}}
   const se=new EventSource(api('/api/scan/stream'));streamScan._es=se;const log=$('scanlog');
   se.addEventListener('snapshot',e=>{const s=JSON.parse(e.data);if(s.lines&&s.lines.length){_pLog.length=0;_pLogR=s.lines.join('\n')+'\n';}_pScM=s;_schedCommit();});
-  se.addEventListener('lines',e=>{const d=JSON.parse(e.data);if(d.lines&&d.lines.length)_pLog.push(...d.lines);if(d.scan)_pScM=d.scan;_schedCommit();});
+  se.addEventListener('lines',e=>{const d=JSON.parse(e.data);if(d.lines&&d.lines.length){_pLog.push(...d.lines);if(_pLog.length>LOG_CAP)_pLog.splice(0,_pLog.length-LOG_CAP);}if(d.scan)_pScM=d.scan;_schedCommit();});
   se.addEventListener('end',e=>{const s=JSON.parse(e.data);_pScM=s;_pEnd=s;lastScan.running=false;se.close();
     D.body.classList.add('scandone');   // now, not in the frame: 'done' state in the same frame must not start the replay
     _schedCommit();
