@@ -27,6 +27,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
+import leak_crawler
 from leak_evidence import url_shape, norm
 from netloc import newest_path
 from slug_probe import build_target, classify, load_tokens, probe, render_html_batch
@@ -69,14 +70,17 @@ def _url_is_target(u, strong, names):
     return len(names) >= 2 and all(n in ul for n in names)
 
 
-def crawl_media_hosts(campaign, strong, names):
+def crawl_media_hosts(campaign, strong, names, prefix=None):
     """{registrable-domain: count of HANDLE-CARRYING crawl media files}. The reliable
     'this domain hosts her at SOME url even if its search echoes' signal — search-page DROP
     verdicts on these are false-drops; keep the domain and target its model/profile URL."""
     hosts = {}
-    for name in (f'{campaign}.crawl.clean.json', f'{campaign}.crawl.json'):
-        # newest of root (mid-run_az fresh artifact) vs campaigns/ (tidied prior run)
-        f = newest_path(f'campaigns/{campaign}/{name}', name)
+    for suffix in ('.crawl.clean.json', '.crawl.json'):
+        name = f'{campaign}{suffix}'
+        cands = [f'campaigns/{campaign}/{name}', name]
+        if prefix:
+            cands.insert(0, f'{prefix}{suffix}')
+        f = newest_path(*cands)
         if not f:
             continue
         try:
@@ -238,6 +242,7 @@ def main():
     global PRIMARY_HINT
     ap = argparse.ArgumentParser(description="Triage a campaign's leak URLs into DROP/KEEP/REVIEW.")
     ap.add_argument('--campaign', required=True)
+    ap.add_argument('--prefix', default=None, help="optional path prefix, e.g. webscans/webscan_<sha>")
     ap.add_argument('--scan', help="scan json (default campaigns/<c>/<c>-scan.json)")
     ap.add_argument('--tokens', help="extra comma-separated handle tokens")
     ap.add_argument('--name', default='', help='display name for name-token matching')
@@ -250,6 +255,8 @@ def main():
     ap.add_argument('--all-urls', action='store_true', help="probe every URL, not one per (host,shape)")
     ap.add_argument('--limit', type=int, default=0, help="cap number of sites (debug)")
     ap.add_argument('--timeout', type=int, default=15)
+    ap.add_argument('--politeness', type=float, default=0.4,
+                    help="Min seconds between requests to the SAME host (matches leak_crawler).")
     ap.add_argument('--no-harvest', dest='harvest', action='store_false',
                     help="disable learning readable-name alias variants (jane-doe) from the "
                          "scraped tiles — by default ON so a handle-only scan still keeps her "
@@ -262,11 +269,17 @@ def main():
                          "adopt someone else's content)")
     ap.set_defaults(harvest=True)
     a = ap.parse_args()
+    leak_crawler.MIN_INTERVAL = max(0.0, a.politeness)
 
-    scan_path = a.scan or newest_path(f'campaigns/{a.campaign}/{a.campaign}-scan.json',
-                                      f'{a.campaign}-scan.json')
+    cands = [f'campaigns/{a.campaign}/{a.campaign}-scan.json', f'{a.campaign}-scan.json']
+    if a.prefix:
+        cands.insert(0, f'{a.prefix}-scan.json')
+    scan_path = a.scan or newest_path(*cands)
+    if not scan_path or not os.path.exists(scan_path):
+        print(f"slug_triage: no scan file found for {a.prefix or a.campaign} — skipping", file=sys.stderr)
+        return
     scan = json.load(open(scan_path))
-    tokens = load_tokens(a.campaign, a.tokens)
+    tokens = load_tokens(a.campaign, a.tokens, prefix=a.prefix)
     PRIMARY_HINT = norm(tokens[0]) if tokens else a.campaign
     strong, names = build_target(tokens, a.name)
 
@@ -333,13 +346,13 @@ def main():
                 len(harvested), ", ".join(f"{c} ({h} hosts, ~{r})" for c, h, r in harvested)),
                 file=sys.stderr)
 
-    crawl_hosts = crawl_media_hosts(a.campaign, strong, names)
+    crawl_hosts = crawl_media_hosts(a.campaign, strong, names, prefix=a.prefix)
     # second host signal: profile URLs the DISCOVERY stages (Google/CSE/web-search) surfaced for
     # her on a domain. A domain with direct profile hits HOSTS her at those URLs even when its
     # search page echoes and the crawl never reached the (display-name) galleries — the same
     # false-drop the crawl-media guard prevents, one stage earlier. Keyed to _reg for lookup.
     disc_hosts = {}
-    for d, c in harvest_hits(a.campaign, strong, names).items():
+    for d, c in harvest_hits(a.campaign, strong, names, prefix=a.prefix).items():
         disc_hosts[_reg(d)] = disc_hosts.get(_reg(d), 0) + c
     rescued = 0
     buckets = {'DROP': [], 'KEEP': [], 'REVIEW': []}

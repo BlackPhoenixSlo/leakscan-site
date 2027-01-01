@@ -106,6 +106,12 @@ _HOST_NEXT = {}
 # ---- slug memory: slugs confirmed on past runs, seeded into discovery (set in main) ----
 KNOWN_SLUGS = {}             # domain -> [slug, ...] (already stem-filtered to the aliases)
 
+# ---- discovery seeds (--seed-slugs): walked AFTER the domain's own slugs, so they can only add ----
+SEED_SLUGS = {}              # domain -> [slug, ...], each exactly an alias + optional number
+SEED_MAX = 4                 # extra slugs per domain
+SEED_BUDGET = 20.0           # extra seconds per domain (inside --per-domain-budget)
+_SEEDED = set()              # (domain, slug) walked only because of a seed: kept out of the slug cache
+
 # ---- blocked hosts: registrable domain -> the <title> the refusal came back with ----
 # A crawl that is REFUSED yields the same empty record as a crawl of a domain the creator
 # genuinely is not on, and `hit = [r for r in results if r["media"] or r["pages"]]` then
@@ -638,6 +644,9 @@ def crawl_domain(domain, info, aliases, args):
     # Numbered slugs, highest index first; then non-numbered handle slugs.
     slugs = sorted(discover_slugs(domain, info, aliases, args.timeout, deadline),
                    key=_slug_priority)[: args.max_profiles]
+    n_main = len(slugs)
+    slugs += [s for s in sorted(SEED_SLUGS.get(domain, []), key=_slug_priority) if s not in slugs][:SEED_MAX]
+    _SEEDED.update((domain, s) for s in slugs[n_main:])
     out["slugs"] = slugs
 
     def harvest(url, st_s, post=False):
@@ -681,7 +690,9 @@ def crawl_domain(domain, info, aliases, args):
 
     stop = getattr(args, "early_stop", False)
     item_depth = getattr(args, "item_depth", 400)
-    for slug in slugs:
+    for n, slug in enumerate(slugs):
+        if n == n_main:
+            deadline = min(deadline or float("inf"), time.time() + SEED_BUDGET)
         st_s = stem(slug)
         posts_done = set()    # (canonical-host, id) already fetched — so mirrors/pass-2 don't refetch
         # pass 1a: listing/grid + search pages. The 10%-tail early-stop lives HERE, where a
@@ -842,7 +853,7 @@ def main():
         if args.per_domain_budget in (0.0, 150.0):
             args.per_domain_budget = 60.0
 
-    global MIN_INTERVAL, KNOWN_SLUGS
+    global MIN_INTERVAL, KNOWN_SLUGS, SEED_SLUGS
     MIN_INTERVAL = max(0.0, args.politeness)
 
     aliases = list(args.names)
@@ -894,23 +905,19 @@ def main():
               f"across {len(KNOWN_SLUGS)} domains.", file=sys.stderr)
 
     # frontier injection: profile slugs the discovery stages surfaced but this crawl's own
-    # echo-page discovery can't reach (display-name galleries on JS-search sites). Same
-    # alias-stem filter as the cache. The Q1 sibling probe then fills the numbered family.
+    # echo-page discovery can't reach (numbered galleries on JS-search sites). Stricter than the
+    # cache: the whole slug must be an alias + optional number, or 'janedoee' adopts janedoee-eva.
     if args.seed_slugs and os.path.exists(args.seed_slugs):
         try:
             seed = json.load(open(args.seed_slugs, encoding="utf-8"))
         except Exception:
             seed = {}
-        added = 0
         for d, sl in (seed.items() if isinstance(seed, dict) else []):
-            keep = [s for s in sl if any(st in norm(s) for st in alias_stems)]
-            if not keep:
-                continue
-            before = set(KNOWN_SLUGS.get(d, []))
-            KNOWN_SLUGS[d] = sorted(before | set(keep))
-            added += len(KNOWN_SLUGS[d]) - len(before)
-        if added:
-            print(f"Seed slugs: injected {added} discovered profile slug(s) into the frontier "
+            keep = [s for s in sl if isinstance(s, str) and stem(s) in alias_stems] if isinstance(sl, list) else []
+            if keep:
+                SEED_SLUGS[d] = sorted(set(keep))
+        if SEED_SLUGS:
+            print(f"Seed slugs: {sum(len(v) for v in SEED_SLUGS.values())} discovered profile slug(s) "
                   f"from {os.path.basename(args.seed_slugs)}.", file=sys.stderr)
 
     def run_pass(alias_set, carry=None):
@@ -1022,7 +1029,9 @@ def main():
     if not args.no_slug_cache:
         for r in results:
             if r.get("slugs"):
-                slug_cache[r["domain"]] = sorted(set(slug_cache.get(r["domain"], [])) | set(r["slugs"]))
+                own = {s for s in r["slugs"] if (r["domain"], s) not in _SEEDED}
+                if own:
+                    slug_cache[r["domain"]] = sorted(set(slug_cache.get(r["domain"], [])) | own)
         try:
             json.dump(slug_cache, open(args.slug_cache, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
             print(f"Slug cache updated: {sum(len(v) for v in slug_cache.values())} slugs "

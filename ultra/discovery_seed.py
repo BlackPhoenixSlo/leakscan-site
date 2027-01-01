@@ -67,11 +67,18 @@ def _urls_from_json(obj):
                 yield u
 
 
-def _iter_source_urls(cdir, prefix):
-    """Yield every candidate URL across all present discovery artifacts (root or campaigns/)."""
+def _iter_source_urls(cdir, campaign, prefix=None):
+    """Yield every candidate URL across all present discovery artifacts (prefix, root, or campaigns/)."""
+    def _cands(tmpl):
+        name = tmpl.format(p=campaign)
+        cands = [os.path.join(cdir, name), os.path.join(HERE, name)]
+        if prefix:
+            pname = tmpl.format(p=prefix)
+            cands.insert(0, pname if os.path.isabs(pname) else os.path.join(HERE, pname))
+        return cands
+
     for tmpl in _JSON_SOURCES:
-        name = tmpl.format(p=prefix)
-        f = newest_path(os.path.join(cdir, name), os.path.join(HERE, name))
+        f = newest_path(*_cands(tmpl))
         if not f or not os.path.exists(f):
             continue
         try:
@@ -80,8 +87,7 @@ def _iter_source_urls(cdir, prefix):
             continue
         yield from _urls_from_json(obj)
     for tmpl in _TEXT_SOURCES:
-        name = tmpl.format(p=prefix)
-        f = newest_path(os.path.join(cdir, name), os.path.join(HERE, name))
+        f = newest_path(*_cands(tmpl))
         if not f or not os.path.exists(f):
             continue
         try:
@@ -122,14 +128,14 @@ def _slug_from_url(url, strong, names):
     return None
 
 
-def harvest(cdir, prefix, strong, names):
+def harvest(cdir, campaign, strong, names, prefix=None):
     """Return (slugs_by_domain, hits_by_domain).
 
     slugs_by_domain: {registrable_domain: sorted[slug]}   — for the crawl frontier
     hits_by_domain:  {registrable_domain: count}          — distinct profile URLs (triage guard)
     """
     slugs, hits, seen = {}, {}, {}
-    for url in _iter_source_urls(cdir, prefix):
+    for url in _iter_source_urls(cdir, campaign, prefix=prefix):
         if url_shape(url) != "profile":       # search/tag/google shapes carry no on-site slug
             continue
         dom = registrable_domain(url)
@@ -148,10 +154,10 @@ def harvest(cdir, prefix, strong, names):
             hits)
 
 
-def harvest_hits(campaign, strong, names, cdir=None):
+def harvest_hits(campaign, strong, names, cdir=None, prefix=None):
     """Just {registrable_domain: distinct-profile-URL count} — for slug_triage's domain guard."""
     cdir = cdir or os.path.join(HERE, "campaigns", campaign)
-    return harvest(cdir, campaign, strong, names)[1]
+    return harvest(cdir, campaign, strong, names, prefix=prefix)[1]
 
 
 def _merge_cache(cache_path, slugs_by_domain):
@@ -180,6 +186,7 @@ def _merge_cache(cache_path, slugs_by_domain):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--campaign", required=True, help="prefix, e.g. creatorj")
+    ap.add_argument("--prefix", default=None, help="optional path prefix, e.g. webscans/webscan_<sha>")
     ap.add_argument("--name", default="", help="display name (adds name tokens)")
     ap.add_argument("--tokens", default="", help="extra comma handle tokens (beyond the alias file)")
     ap.add_argument("--out", default=None, help="seed file (default campaigns/<c>/<c>.seed_slugs.json)")
@@ -189,12 +196,12 @@ def main():
 
     pre = a.campaign
     cdir = os.path.join(HERE, "campaigns", pre)
-    tokens = load_tokens(pre, a.tokens)
+    tokens = load_tokens(pre, a.tokens, prefix=a.prefix)
     strong, names = build_target(tokens, a.name)
     if not strong and not names:
         ap.error(f"no handle tokens for {pre} (need --tokens or an alias file)")
 
-    slugs_by_domain, hits = harvest(cdir, pre, strong, names)
+    slugs_by_domain, hits = harvest(cdir, pre, strong, names, prefix=a.prefix)
     out = a.out or os.path.join(cdir, f"{pre}.seed_slugs.json")
     outdir = os.path.dirname(out)
     if outdir:
