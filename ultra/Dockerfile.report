@@ -1,6 +1,7 @@
 # Live leak REPORT site (live_stream_site.py) — a report-styled, auto-updating view of a
 # campaign's leak data. Needs Pillow for the server-side thumbnail cache (grid PNGs are
-# ~2.5 MB each → ~90 KB), otherwise pure stdlib. Built on the VPS from rsynced files
+# ~2.5 MB each → ~90 KB) and curl_cffi (fetch_common.py: without it leak sites block the
+# server's Python TLS), otherwise pure stdlib. Built on the VPS from rsynced files
 # (see deploy_report.sh). Isolated from the leakscan stack (own project/container/port).
 FROM python:3.13-slim
 
@@ -10,7 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \
     PORT=8090
 
-RUN pip install --no-cache-dir Pillow qrcode
+RUN pip install --no-cache-dir Pillow qrcode curl_cffi==0.16.3
 
 COPY . /app
 EXPOSE 8090
