@@ -908,7 +908,7 @@ def browser_steps(g, *, handle, ig, profile, leak, deadline, want_google, want_g
         st["ok"] = False
         return st
     st["session"] = True
-    log(f"media browserbase session created proxies={int(proxies)} secs={time.monotonic() - t0:.1f}")  # one-project: proxy split
+    log(f"media browserbase session created proxies={int(bool(proxies))} secs={time.monotonic() - t0:.1f}")  # one-project: proxy split
     try:
         with _cdp_page(sess["connectUrl"], deadline) as page:
             if want_google:
@@ -1180,13 +1180,126 @@ def google_web_retry(st, raw, page, handle, profile, ig, leak, deadline):
         log(f"media google web retry failed: {type(e).__name__}")
 
 
+import webshare_isp
+
+_DEFAULT_PAGE_OPEN = page_open
+_UPSTREAM_IG_EMBED_GRID = ig_embed_grid
+_UPSTREAM_GRID_FROM_PAGE = grid_from_page
+_IG_GRID_BLOCKED = threading.local()
+_WS_MAX_TRIES = 2
+
+
+def ig_embed_grid(handle, timeout=IG_EMBED_TIMEOUT):
+    """GET instagram.com/<handle>/embed/: try direct (no proxy) first, then rotate Webshare ISP on block/empty."""
+    if page_open is not _DEFAULT_PAGE_OPEN or not webshare_isp.enabled():
+        return _UPSTREAM_IG_EMBED_GRID(handle, timeout=timeout)
+    if not HANDLE_RE.match(handle or ""):
+        return []
+    req = urllib.request.Request(f"https://www.instagram.com/{handle}/embed/", headers=_EMBED_HEADERS)
+    # Tier 1: no proxy (direct) first.
+    direct_err = None
+    try:
+        with _DEFAULT_PAGE_OPEN(req, timeout=timeout) as r:
+            page = r.read(IG_EMBED_CAP + 1)
+        if len(page) <= IG_EMBED_CAP:
+            urls = parse_embed(page.decode("utf-8", "replace"))
+            if urls:
+                return urls
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            log("media ig embed not found: http 404")
+            return []
+        direct_err = e
+    except Exception as e:
+        direct_err = e
+
+    # Tier 2: Webshare ISP fallback when direct returned empty shell, 3xx wall, or error.
+    exclude, last_err = set(), None
+    for _ in range(_WS_MAX_TRIES):
+        proxy = webshare_isp.next_proxy(exclude=exclude)
+        if not proxy:
+            break
+        exclude.add(proxy["key"])
+        try:
+            with webshare_isp.http_open(req, timeout=timeout, proxy=proxy) as r:
+                page = r.read(IG_EMBED_CAP + 1)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                log("media ig embed not found: http 404")
+                return []
+            if 300 <= e.code < 400 or e.code in (403, 429):
+                webshare_isp.mark_cooldown(proxy["key"], f"embed_http_{e.code}")
+                log(f"media ig embed proxy cooled down {webshare_isp.safe_tag(proxy)} http={e.code}")
+                last_err = e
+                continue
+            webshare_isp.mark_cooldown(proxy["key"], f"embed_http_{e.code}")
+            last_err = e
+            continue
+        except Exception as e:
+            webshare_isp.mark_cooldown(proxy["key"], f"embed_{type(e).__name__}")
+            last_err = e
+            continue
+        if len(page) > IG_EMBED_CAP:
+            log("media ig embed not found: page over cap")
+            return []
+        urls = parse_embed(page.decode("utf-8", "replace"))
+        if not urls:
+            log("media ig embed not found")
+        return urls
+    err = last_err or direct_err
+    if err is not None and not (isinstance(err, urllib.error.HTTPError) and 300 <= err.code < 400):
+        raise err
+    log("media ig embed not found")
+    return []
+
+
+def grid_from_page(page, handle, deadline):
+    _IG_GRID_BLOCKED.flag = False
+    try:
+        out = _UPSTREAM_GRID_FROM_PAGE(page, handle, deadline)
+    except Exception:
+        _IG_GRID_BLOCKED.flag = True
+        raise
+    if not out and "/accounts/login" in (getattr(page, "url", "") or "").lower():
+        _IG_GRID_BLOCKED.flag = True
+    return out
+
+
+def _run_grid_session(g, *, deadline, **kw):
+    if not webshare_isp.enabled():
+        return browser_steps(g, deadline=deadline, want_google=False, want_grid=True, proxies=BB_PROXIES, **kw)
+    exclude, any_session, last_st = set(), False, None
+    for attempt in range(_WS_MAX_TRIES):
+        proxy = webshare_isp.next_proxy(exclude=exclude)
+        if not proxy:
+            break
+        exclude.add(proxy["key"])
+        _IG_GRID_BLOCKED.flag = False
+        log(f"media instagram grid using webshare isp {webshare_isp.safe_tag(proxy)}")
+        s2 = browser_steps(g, deadline=deadline, want_google=False, want_grid=True,
+                           proxies=webshare_isp.bb_proxy_rules(proxy), **kw)
+        any_session = any_session or s2["session"]
+        last_st = s2
+        blocked = (not s2["session"]) or bool(getattr(_IG_GRID_BLOCKED, "flag", False))
+        if blocked:
+            webshare_isp.mark_cooldown(proxy["key"], "ig_grid_blocked")
+            log(f"media instagram grid proxy cooled down {webshare_isp.safe_tag(proxy)}")
+            if attempt + 1 < _WS_MAX_TRIES and deadline - time.monotonic() > 20:
+                continue
+        break
+    if last_st is None:
+        return browser_steps(g, deadline=deadline, want_google=False, want_grid=True, proxies=BB_PROXIES, **kw)
+    last_st["session"] = any_session
+    return last_st
+
+
 def browser_split(g, *, deadline, want_google, want_grid, **kw):
     """Google steps then the IG grid, each in its own session (only the wanted ones). -> browser_steps' st, merged."""
     st = {"session": False, "google": 0, "instagram": 0, "snippets": [], "ok": True}
     if want_google:
         st = browser_steps(g, deadline=deadline, want_google=True, want_grid=False, proxies=False, **kw)
     if want_grid and not g.full and deadline - time.monotonic() > 8:
-        s2 = browser_steps(g, deadline=deadline, want_google=False, want_grid=True, proxies=BB_PROXIES, **kw)
+        s2 = _run_grid_session(g, deadline=deadline, **kw)
         st.update(session=st["session"] or s2["session"], instagram=s2["instagram"], ok=st["ok"] and s2["ok"])
     return st
 
