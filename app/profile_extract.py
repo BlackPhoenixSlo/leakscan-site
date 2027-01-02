@@ -739,4 +739,51 @@ def refine_profile(old, sources, web, *, platform="", handle="", socials=None, l
         new["display_name"] = old["display_name"]
     new["refined"] = True
     return new
+
+
+import webshare_isp
+
+_DEFAULT_URLOPEN = urlopen
+_UPSTREAM_IG_HTML = _ig_html
+
+
+def _ig_html(fetch, handle):
+    """Crawler-UA IG profile fetch: try direct (no proxy) first, then rotate Webshare ISP on block."""
+    got = _UPSTREAM_IG_HTML(fetch, handle)
+    if got is not None or fetch is not _DEFAULT_URLOPEN or not webshare_isp.enabled():
+        return got
+    url = f"https://www.instagram.com/{handle}/"
+    if not _host_ok(url, hosts=FETCH_HOSTS):
+        return None
+    req = urllib.request.Request(url, headers={"User-Agent": CRAWLER_UA, "Accept": "text/html"})
+    exclude = set()
+    for _ in range(2):
+        proxy = webshare_isp.next_proxy(exclude=exclude)
+        if not proxy:
+            break
+        exclude.add(proxy["key"])
+        try:
+            with webshare_isp.http_open(req, timeout=FETCH_TIMEOUT, proxy=proxy) as r:
+                status = getattr(r, "status", None) or r.getcode()
+                if status != 200:
+                    if 300 <= status < 400 or status in (403, 429):
+                        webshare_isp.mark_cooldown(proxy["key"], f"ig_og_{status}")
+                    continue
+                body = r.read(HTML_CAP + 1)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if 300 <= e.code < 400 or e.code in (403, 429):
+                webshare_isp.mark_cooldown(proxy["key"], f"ig_og_{e.code}")
+            continue
+        except Exception:
+            webshare_isp.mark_cooldown(proxy["key"], "ig_og_err")
+            continue
+        og = parse_og(body[:HTML_CAP].decode("utf-8", "replace"))
+        if not og.get("title") or not _names_handle(og, handle):
+            return None
+        return {"full_name": name_from_title(og.get("title"), handle),
+                "followers": parse_followers(og.get("description")),
+                "avatar_url": og.get("image"), "biography": None, "bio_links": []}
+    return None
 # <<< one-project patch <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<

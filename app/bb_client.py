@@ -29,7 +29,10 @@ def call(method, path, key, body, timeout=15):
 def create(key, proj, timeout, deadline, proxies=False, *, call=call, log=_stderr, who="browserbase"):
     """-> {id, connectUrl} or None."""
     body = {"projectId": proj, "browserSettings": {"solveCaptchas": True}, "timeout": timeout}
-    if proxies:
+    if isinstance(proxies, list):
+        if proxies:
+            body["proxies"] = proxies
+    elif proxies:
         body["proxies"] = True
     for attempt in (0, 1):
         try:
